@@ -1,7 +1,19 @@
 """Fast end-to-end regression suite for Velta."""
 
 from pathlib import Path
+import numpy as np
 import velta
+from velta.quant import (
+    BITS_PER_ELEM,
+    FP4_E2M1_LUT,
+    GROUP_SIZE,
+    bf16_bits_to_fp32,
+    bf16_round,
+    dequantize,
+    fp32_to_bf16_bits,
+    matmul_golden,
+    quantize,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -36,8 +48,65 @@ def test_isa_spec_present() -> None:
         assert f"`{op}`" in isa, f"Missing {op} in docs/isa.md"
 
 
+def test_bf16_round_to_nearest_even() -> None:
+    # Exact tie-to-even check on BF16 boundary: 1.0 + 2^-8 rounds to even (1.0),
+    # while (1.0 + 2^-7) + 2^-8 rounds up to even (1.0 + 2^-6).
+    x = np.array([1.0 + 2**-8, (1.0 + 2**-7) + 2**-8, -3.5, 0.0], dtype=np.float32)
+    got = bf16_round(x)
+    expected = np.array([1.0, 1.0 + 2**-6, -3.5, 0.0], dtype=np.float32)
+    assert np.array_equal(got, expected), f"{got} != {expected}"
+    assert np.array_equal(bf16_bits_to_fp32(fp32_to_bf16_bits(expected)), expected)
+
+
+def test_quant_pack_sizes_and_zeros() -> None:
+    zeros = np.zeros((4, 64), dtype=np.float32)
+    for fmt, expected_bpw in BITS_PER_ELEM.items():
+        q = quantize(zeros, fmt)
+        assert abs(q.bits_per_elem - expected_bpw) < 1e-6, (fmt, q.bits_per_elem)
+        dq = dequantize(q)
+        assert dq.shape == zeros.shape
+        assert np.all(dq == 0.0), f"Zero block failed for {fmt}"
+
+
+def test_mx4_exact_grid_roundtrip() -> None:
+    # A block made strictly of exact E2M1 grid values scaled by 2^-3 must round-trip bit-exact.
+    vals = np.tile(FP4_E2M1_LUT, 2).astype(np.float32) * (2.0 ** -3)
+    q = quantize(vals, "mx4")
+    dq = dequantize(q)
+    assert np.array_equal(dq, vals), f"MX4 grid mismatch: max diff {np.max(np.abs(dq - vals))}"
+
+
+def test_quant_accuracy_and_matmul_golden() -> None:
+    rng = np.random.default_rng(42)
+    w = (rng.standard_normal((64, 128)) * 0.05).astype(np.float32)
+    a = (rng.standard_normal((4, 128)) * 0.5).astype(np.float32)
+    ref = a @ w.T
+
+    cos_thresholds = {"mx4": 0.985, "int4": 0.990, "mx8": 0.9999, "int8": 0.9999, "bf16": 0.99999}
+    for fmt, min_cos in cos_thresholds.items():
+        w_q = quantize(w, fmt, group_size=GROUP_SIZE)
+        out = matmul_golden(a, w_q, out_bf16=True)
+        assert out.shape == (4, 64)
+        cos = float(np.dot(out.ravel(), ref.ravel()) / (np.linalg.norm(out) * np.linalg.norm(ref)))
+        assert cos >= min_cos, f"{fmt} cosine {cos:.6f} < {min_cos}"
+
+    # Verify value idempotence: re-quantizing dequantized values is bit-exact.
+    for fmt in ("mx4", "int4", "mx8", "int8", "bf16"):
+        q1 = quantize(w, fmt)
+        dq1 = dequantize(q1)
+        dq2 = dequantize(quantize(dq1, fmt))
+        assert np.array_equal(dq1, dq2), f"Non-idempotent values for {fmt}: max diff {np.max(np.abs(dq1 - dq2))}"
+
+
 def main() -> None:
-    tests = [test_package_metadata, test_isa_spec_present]
+    tests = [
+        test_package_metadata,
+        test_isa_spec_present,
+        test_bf16_round_to_nearest_even,
+        test_quant_pack_sizes_and_zeros,
+        test_mx4_exact_grid_roundtrip,
+        test_quant_accuracy_and_matmul_golden,
+    ]
     for fn in tests:
         fn()
     print(f"OK ({len(tests)} tests passed)")
