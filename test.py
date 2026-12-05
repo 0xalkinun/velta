@@ -1805,8 +1805,17 @@ def test_fp32_deltanet_state_and_pytorch_parity() -> None:
         toks = [760, 1234, 567, 890, 42, 999, 2048, 13]
         mh = CompiledHybridModel(
             store_q, cfg=FPGA_DDR4_CFG, n_layers=4, linear_fmt="bf16", gate_fmt="bf16",
-            include_lm_head=False, max_ctx=4096, state_dtype="fp32",
+            include_lm_head=False, max_ctx=4096,
         )
+        assert mh.state_dtype == "fp32", f"Expected default state_dtype='fp32', got {mh.state_dtype!r}"
+        # Keep explicit state_dtype="bf16" mode covered as well
+        mh_bf16 = CompiledHybridModel(
+            store_q, cfg=FPGA_DDR4_CFG, n_layers=1, linear_fmt="mx4", gate_fmt="mx8",
+            include_lm_head=False, max_ctx=16, state_dtype="bf16",
+        )
+        for pos, tid in enumerate(toks[:2]):
+            yb, resb = mh_bf16.decode_step(tid, pos=pos)
+            assert resb.bank_conflicts == 0 and yb.shape == (mh_bf16.d,) and np.all(np.isfinite(yb))
         outs_a = []
         for pos, tid in enumerate(toks):
             y, res = mh.decode_step(tid, pos=pos)

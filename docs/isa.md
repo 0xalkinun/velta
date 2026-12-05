@@ -38,8 +38,8 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 | `0x3` | **DMA** | `DMA_STORE` | Async store from SRAM to DRAM |
 | `0x4` | **Matrix** | `MATMUL_MX4` | Block-scaled 4-bit GEMV / GEMM (`MX4`, or `INT4` with `flags&1`; `FP32` acc) |
 | `0x5` | **Matrix** | `MATMUL_MX8` | Block-scaled 8-bit GEMV / GEMM (`MX8`, or `INT8` with `flags&1`; `FP32` acc) |
-| `0x6` | **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc; `flags&2` = transpose B `[K,N]` for attention V) |
-| `0x7` | **Vector** | `VEC_ELEMWISE` | Elementwise `BF16`/`FP32` ops (`ADD, SUB, MUL, SCALE, SILU, GELU, RELU, SIGMOID, EXP, COPY`) |
+| `0x6` | **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc; `flags&1` = FP32 `src1`, `flags&2` = transpose B `[K,N]` for attention V / state) |
+| `0x7` | **Vector** | `VEC_ELEMWISE` | Elementwise `BF16`/`FP32` ops (`ADD, SUB, MUL, SCALE, SILU, GELU, RELU, SIGMOID, EXP, COPY`; `flags[2:0]` = FP32 `dst`/`src1`/`src0`) |
 | `0x8` | **Vector** | `VEC_REDUCE` | Row reductions (`RMSNORM, SOFTMAX, SUM, MAX, MEAN`) |
 | `0x9` | **Vector** | `ROPE` | Rotary positional embedding update in SRAM |
 | `0xA` | **State** | `CONV_STEP` | Causal short-conv / depthwise conv step with in-SRAM state |

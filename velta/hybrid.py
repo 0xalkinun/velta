@@ -99,7 +99,7 @@ class CompiledHybridModel:
         n_tile: int = 256,
         include_lm_head: bool = True,
         vocab_limit: int | None = None,
-        state_dtype: str = "bf16",
+        state_dtype: str = "fp32",
     ):
         tcfg = store.config.get("text_config", store.config)
         self.mc = tcfg
