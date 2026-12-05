@@ -155,8 +155,10 @@ class DoubleBufferScheduler:
             cur_slot, cur_buf = self._issue_load(w_dram + n0 * rbytes, tn * rbytes, fmt)
 
         for idx, (n0, tn) in enumerate(tiles):
-            # Wait only for the current tile's DMA slot
+            # Wait for current tile's DMA slot + ensure previous MAC finished reading the opposite bank
+            # (0 stall cycles when DRAM-bound; guarantees zero WAR hazard on any MAC/DMA ratio).
             self.prog.append(wait_dma(1 << cur_slot))
+            self.prog.append(wait_comp())
             # Immediately launch next tile (or next projection's tile 0) into the opposite bank!
             if idx + 1 < len(tiles):
                 n1, tn1 = tiles[idx + 1]
