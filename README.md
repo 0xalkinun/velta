@@ -1,12 +1,12 @@
 # Velta
 
-Open software stack (`Apache-2.0`) for **Velta**, a compiler-first on-device AI accelerator targeting commodity DRAM (`LPDDR5X` / `GDDR6` / `DDR4`) across LLMs, hybrid SSMs (`Liquid LFM2`), sparse MoEs, vision/CNNs, `DiT`/world models, and deterministic robotics/automotive (`FSD`/`VLA`).
+Open software stack (`Apache-2.0`) for **Velta**, a compiler-first on-device AI accelerator targeting commodity DRAM (`LPDDR5X` / `GDDR6` / `DDR4`) across LLMs, hybrid SSMs (`Liquid LFM2` / `Qwen3.5`), sparse MoEs, vision/CNNs, `DiT`/world models, and deterministic robotics/automotive (`FSD`/`VLA`).
 
 ## Principles
 
-- **Minimal ISA & Compiler:** 16 frozen orthogonal opcodes (128-bit fixed word) and a tiny Python compiler (`<3,000` LOC) sustaining **>94% commodity DRAM bandwidth** (`[sim]`).
+- **Minimal ISA & Compiler:** 16 frozen orthogonal opcodes (128-bit fixed word) and a minimal Python stack (`<2,000` LOC core compiler; `~3.1K` LOC including simulator, mesh, runtime & CLI) sustaining **94.1% LPDDR5X bandwidth** (`[sim]`).
 - **Production Block Formats:** Native `G=32` block-scaled `MX4`/`INT4`, `MX8`/`INT8`, and `BF16` with `FP32` accumulation — zero retraining required.
-- **Deterministic Execution:** Explicit async DMA, bank-separated SRAM tiling, and static double-buffered scheduling for zero-jitter `p99` latency.
+- **Deterministic Execution:** Explicit async DMA, bank-separated SRAM tiling, and static double-buffered scheduling for zero bank conflicts and zero-jitter `p99` latency.
 - **Real Models from Day 1:** Every milestone verifies real HuggingFace `safetensors` / `GGUF` weights bit-exact end-to-end.
 
 ## Layout
@@ -18,12 +18,13 @@ velta/
 │   ├── isa.py         # 16-opcode 128-bit binary instruction encoder/decoder
 │   ├── quant.py       # G=32 MX4/INT4/MX8/INT8/BF16 block quantizer & golden math
 │   ├── ir.py          # Minimal tensor graph IR (zero-dep safetensors / GGUF loaders)
-│   ├── compile.py     # Dual-regime tiler, static SRAM layout, double-buffered DMA scheduler
+│   ├── compile.py     # Dual-regime tiler, SRAM banking, async double-buffer & MoE/ViT/SSM/DiT compilers
 │   ├── sim.py         # Bit-exact functional + cycle-accurate sim & co-sim exporter
+│   ├── mesh.py        # Multi-tile tensor-parallel sharding & Ring NoC AllReduce(SUM)
 │   ├── runtime.py     # Unified host runtime (SimBackend / VerilatorAXIBackend / FPGAMmioBackend)
 │   └── __main__.py    # CLI (`python3 -m velta run ...`)
 ├── bench/             # Analytical roofline, RTX 3090 baseline & real-weight quant sweep
-└── test.py            # Fast end-to-end regression suite
+└── test.py            # Fast end-to-end regression suite (23 tests)
 ```
 
 ## Quickstart

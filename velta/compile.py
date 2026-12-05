@@ -1110,9 +1110,11 @@ def compile_sparse_moe_block(
     s_u = sram.alloc(inter * 2)
     s_eout = sram.alloc(d * 2)
     s_acc = sram.alloc(d * 2)
-    s_idx_gu = sram.alloc(inter * 4)
-    s_idx_dn = sram.alloc(d * 4)
     s_gw = sram.alloc(64)
+    # Place DMA_GATHER index tables in Bank 3 so async gather never conflicts with Bank 0 activations
+    s_idx_gu = sram.act_limit - sim.cfg.sram_bank_bytes
+    s_idx_dn = _align(s_idx_gu + inter * 4, 64)
+    assert sram._cursor <= s_idx_gu and s_idx_dn + d * 4 <= sram.act_limit
 
     w_ping, w_pong = sram.w_ping, sram.w_pong
     prog: list[Inst] = [
