@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from velta.compile import CompiledTransformer
+from velta.hybrid import CompiledHybridModel
 from velta.ir import GGUFStore, SafetensorsStore
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG
@@ -16,7 +17,6 @@ def _resolve_model(path_str: str) -> Path:
     p = Path(path_str).expanduser()
     if p.exists():
         return p
-    # Also resolve HuggingFace repo IDs directly from local HF cache
     slug = "models--" + path_str.replace("/", "--")
     snaps = Path.home() / ".cache" / "huggingface" / "hub" / slug / "snapshots"
     if snaps.exists():
@@ -46,10 +46,12 @@ def main() -> None:
     model_path = _resolve_model(args.model)
     store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
     cfg = EDGE_LPDDR5X_CFG if args.profile == "edge" else FPGA_DDR4_CFG
+    is_hybrid = isinstance(store, SafetensorsStore) and "layer_types" in store.config.get("text_config", store.config)
 
     backend: VeltaBackend
     if args.backend == "sim":
-        backend = SimBackend(dram_mb=256, cfg=cfg)
+        dram_mb = 1600 if is_hybrid else 256
+        backend = SimBackend(dram_mb=dram_mb, cfg=cfg)
     elif args.backend == "verilator-axi4":
         backend = VerilatorAXIBackend(axi_bin=args.axi_bin, dram_mb=128, cfg=FPGA_DDR4_CFG)
     else:
@@ -58,24 +60,40 @@ def main() -> None:
     from transformers import AutoTokenizer
     tok_src = str(model_path if model_path.is_dir() else model_path.parent)
     tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
-    prompt_ids = tok.encode(args.prompt)
+    prompt_ids = tok.encode(args.prompt, add_special_tokens=False)
 
-    cm = CompiledTransformer(
-        store,
-        backend=backend,
-        linear_fmt=args.fmt,
-        head_fmt="mx8",
-        max_ctx=len(prompt_ids) + args.tokens + 8,
-        n_layers=args.layers,
-    )
+    max_ctx = len(prompt_ids) + args.tokens + 8
+    if is_hybrid:
+        cm = CompiledHybridModel(
+            store,
+            backend=backend,
+            linear_fmt=args.fmt,
+            gate_fmt="mx8",
+            head_fmt="mx8",
+            max_ctx=max_ctx,
+            n_layers=args.layers,
+        )
+    else:
+        cm = CompiledTransformer(
+            store,
+            backend=backend,
+            linear_fmt=args.fmt,
+            head_fmt="mx8",
+            max_ctx=max_ctx,
+            n_layers=args.layers,
+        )
 
     generated = list(prompt_ids)
     for pos, tid in enumerate(prompt_ids):
-        logits, res = cm.run_token_exec(tid, pos)
-    for _ in range(args.tokens):
+        if is_hybrid:
+            logits, res = cm.run_token_exec(tid, pos, compute_logits=(pos == len(prompt_ids) - 1))
+        else:
+            logits, res = cm.run_token_exec(tid, pos)
+    for step in range(args.tokens):
         nxt = int(np.argmax(logits))
         generated.append(nxt)
-        logits, res = cm.run_token_exec(nxt, len(generated) - 1)
+        if step + 1 < args.tokens:
+            logits, res = cm.run_token_exec(nxt, len(generated) - 1)
 
     print(f"Model:   {args.model} (layers={cm.n_layers}, fmt={args.fmt.upper()}, dram={cm.dram_used_bytes/1e6:.1f} MB)")
     print(f"Output:  {tok.decode(generated)!r}")

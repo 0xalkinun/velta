@@ -315,6 +315,7 @@ class TileSim:
     def _exec_dma(self, inst: Inst) -> None:
         if inst.op == Op.DMA_LOAD:
             n = inst.size
+            assert inst.dram_addr + n <= len(self.dram) and inst.sram_addr + n <= len(self.sram), f"DMA_LOAD OOB: dram={inst.dram_addr}+{n}/{len(self.dram)} sram={inst.sram_addr}+{n}/{len(self.sram)}"
             self.sram[inst.sram_addr : inst.sram_addr + n] = self.dram[inst.dram_addr : inst.dram_addr + n]
             self.stats.dma_bytes_read += n
             self._schedule_dma(inst.slot, n, inst.sram_addr)

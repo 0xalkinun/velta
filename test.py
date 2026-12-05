@@ -876,6 +876,30 @@ def test_compile_sparse_moe_top2_of_8_bit_exact() -> None:
     assert stats.bank_conflicts == 0 and stats.overlap_cycles > 0
 
 
+def test_compile_hybrid_qwen35_multilayer() -> None:
+    """Real multi-layer Qwen3.5-2B hybrid (3x Gated DeltaNet + 1x Full GQA) decode on frozen 16-op ISA."""
+    from velta.hybrid import CompiledHybridModel
+
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+        return
+    d = sorted(qwen_hub.iterdir())[0]
+    store = SafetensorsStore.open(d)
+    m = CompiledHybridModel(store, n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16)
+    outs = []
+    for pos, tid in enumerate([760, 6511]):
+        out, res = m.decode_step(tid, pos)
+        assert out.shape == (2048,) and np.all(np.isfinite(out)) and np.linalg.norm(out) > 1.0
+        assert res.bank_conflicts == 0
+        outs.append(out.copy())
+    # Persistent conv + DeltaNet recurrent state + KV cache should make pos=1 distinct & deterministic
+    assert not np.array_equal(outs[0], outs[1])
+    assert m.sim.stats.dram_bw_util_pct > 90.0, f"Low hybrid BW util: {m.sim.stats.dram_bw_util_pct}"
+    m.reset_state()
+    out0_again, _ = m.decode_step(760, 0)
+    assert np.array_equal(outs[0], out0_again), "Non-deterministic hybrid reset/replay"
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -901,6 +925,7 @@ def main() -> None:
         test_fpga_mmio_backend_and_gguf_compiled_decode,
         test_multitile_ring_noc_scaling_real_weights,
         test_compile_sparse_moe_top2_of_8_bit_exact,
+        test_compile_hybrid_qwen35_multilayer,
     ]
     for fn in tests:
         fn()
