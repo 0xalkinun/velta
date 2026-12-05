@@ -25,7 +25,21 @@ from .compile import (
     wait_dma,
 )
 from .ir import SafetensorsStore
-from .isa import FMT_TO_CODE, MM_TRANSPOSE_B, Inst, Op, ReduceOp, VecOp, encode_program
+from .isa import (
+    FMT_TO_CODE,
+    MM_ACCUMULATE,
+    MM_OUT_FP32,
+    MM_SRC1_FP32,
+    MM_TRANSPOSE_B,
+    VEC_DST_FP32,
+    VEC_SRC0_FP32,
+    VEC_SRC1_FP32,
+    Inst,
+    Op,
+    ReduceOp,
+    VecOp,
+    encode_program,
+)
 from .quant import QuantTensor, bf16_round, quantize
 from .runtime import ExecResult, SimBackend, VeltaBackend
 from .sim import EDGE_LPDDR5X_CFG, SimStats, TileConfig
@@ -42,7 +56,7 @@ class _LinearAttnAddr:
     conv_chunks_dram: list[int]  # 3 chunks of contiguous [conv_w(2048,4), conv_state(2048,3)]
     neg_a_dram: int              # -exp(A_log) [16]
     dt_bias_dram: int            # dt_bias [16]
-    rec_state_dram: int          # [16, 128, 128] BF16 persistent recurrent state (512 KB)
+    rec_state_dram: int          # [16, 128, 128] BF16 (512 KB) or FP32 (1 MB) persistent recurrent state
     gnorm_w_dram: int            # linear_attn.norm.weight [128] (no +1)
     out_dram: int
     gate_dram: int
@@ -85,6 +99,7 @@ class CompiledHybridModel:
         n_tile: int = 256,
         include_lm_head: bool = True,
         vocab_limit: int | None = None,
+        state_dtype: str = "bf16",
     ):
         tcfg = store.config.get("text_config", store.config)
         self.mc = tcfg
@@ -115,6 +130,10 @@ class CompiledHybridModel:
         self.conv_chunk = min(2048, self.lin_qkv_dim)
         self.down_chunk = min(2048, self.inter)
 
+        if state_dtype not in ("bf16", "fp32"):
+            raise ValueError(f"Unsupported state_dtype={state_dtype!r}; expected 'bf16' or 'fp32'")
+        self.state_dtype = state_dtype
+        self.state_elem_bytes = 4 if state_dtype == "fp32" else 2
         self.linear_fmt = linear_fmt
         self.gate_fmt = gate_fmt
         self.head_fmt = head_fmt
@@ -122,11 +141,13 @@ class CompiledHybridModel:
         self.n_tile = n_tile
         self.include_lm_head = include_lm_head
 
-        # Estimate DRAM needed (weights + KV cache + RoPE + generous headroom)
+        # Estimate DRAM needed (weights + KV cache + recurrent state + RoPE + generous headroom)
         n_full_layers = sum(1 for lt in self.layer_types if lt != "linear_attention")
+        n_lin_layers = self.n_layers - n_full_layers
         kv_total_bytes = n_full_layers * 2 * self.n_kv * max_ctx * self.hd * 2
+        rec_total_bytes = n_lin_layers * self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes
         rope_total_bytes = max_ctx * _align(self.rot_dim * 2, 64)
-        extra_ctx_mb = (kv_total_bytes + rope_total_bytes + (1 << 20) - 1) >> 20
+        extra_ctx_mb = (kv_total_bytes + rec_total_bytes + rope_total_bytes + (1 << 20) - 1) >> 20
         mb_per_layer = 140 if linear_fmt == "bf16" else (72 if linear_fmt in ("mx8", "int8") else 40)
         est_mb = max(64, int(self.n_layers * mb_per_layer + extra_ctx_mb + (560 if include_lm_head and vocab_limit is None else 64)))
         self.backend: VeltaBackend = backend if backend is not None else SimBackend(dram_mb=est_mb, cfg=cfg)
@@ -203,7 +224,7 @@ class CompiledHybridModel:
                     conv_chunks.append(w_addr)
                 neg_a = -np.exp(store.load(f"{lp}.linear_attn.A_log").astype(np.float32))
                 dt_b = store.load(f"{lp}.linear_attn.dt_bias")
-                rec_bytes = self.lin_vh * self.lin_kd * self.lin_vd * 2
+                rec_bytes = self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes
                 self.layers.append(_LinearAttnAddr(
                     norm1_dram=n1,
                     norm2_dram=n2,
@@ -269,7 +290,7 @@ class CompiledHybridModel:
             if isinstance(la, _LinearAttnAddr):
                 for cc in la.conv_chunks_dram:
                     self.backend.write_dram(cc + self.conv_chunk * self.conv_k * 2, bytes(self.conv_chunk * (self.conv_k - 1) * 2))
-                self.backend.write_dram(la.rec_state_dram, bytes(self.lin_vh * self.lin_kd * self.lin_vd * 2))
+                self.backend.write_dram(la.rec_state_dram, bytes(self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes))
             else:
                 kv_b = self.n_kv * self.max_ctx * self.hd * 2
                 self.backend.write_dram(la.k_cache_dram, bytes(kv_b))
@@ -336,7 +357,7 @@ class CompiledHybridModel:
         sram = SRAMPlan.for_cfg(self.cfg)
         bank = self.cfg.sram_bank_bytes
         d, inter = self.d, self.inter
-        nh, kd = self.lin_vh, self.lin_kd
+        nh, kd, vd = self.lin_vh, self.lin_kd, self.lin_vd
 
         # Bank 0: activations, norms, constants, small scratch (< 128 KB)
         s_x = sram.alloc(d * 2)
@@ -365,15 +386,17 @@ class CompiledHybridModel:
         s_t2 = sram.alloc(64)
         s_beta = sram.alloc(64)
         s_decay = sram.alloc(64)
-        s_kv_mem = sram.alloc(kd * 2)
-        s_delta = sram.alloc(kd * 2)
+        s_kv_mem = sram.alloc(vd * self.state_elem_bytes)
+        s_delta = sram.alloc(vd * 2)
+        s_delta_fp32 = sram.alloc(vd * 4) if self.state_dtype == "fp32" else 0
         s_conv = sram.alloc(self.conv_chunk * (2 * self.conv_k - 1) * 2)  # 28 KB
         fa = alloc_flash_attn_sram(sram, self.cfg, hd=self.hd, group=self.n_h // self.n_kv, b_kv=self.fa_b_kv)
         assert sram._cursor <= bank, f"Bank 0 overflow: {sram._cursor} > {bank}"
 
-        # Bank 1: DeltaNet outer-product scratch [128, 128] BF16 (32 KB) — disjoint in time from full_attn KV ping/pong
+        # Bank 1: BF16-state outer-product scratch [128, 128] BF16 (32 KB; unused in FP32 in-place mode)
         s_state_tmp = bank
-        assert s_state_tmp + kd * kd * 2 <= 2 * bank
+        if self.state_dtype == "bf16":
+            assert s_state_tmp + kd * vd * 2 <= 2 * bank
 
         # Softplus constant offsets inside s_sp_c
         s_vp0 = s_sp_c
@@ -475,9 +498,11 @@ class CompiledHybridModel:
                 ])
 
                 # 4. Gated Delta Rule Recurrence across 16 heads (S_h ping-pong in w_ping / w_pong -> 0 bank conflicts!)
-                st_bytes = kd * kd * 2  # 32 KB per head
+                st_bytes = kd * vd * self.state_elem_bytes  # 32 KB (BF16) or 64 KB (FP32) per head
+                assert st_bytes <= sram.w_slot_bytes, f"DeltaNet state {st_bytes}B exceeds weight slot {sram.w_slot_bytes}B"
+                st_fmt = int(FMT_TO_CODE[self.state_dtype])
                 bufs = (sram.w_ping, sram.w_pong)
-                sched.prog.append(Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=bufs[0], dram_addr=la.rec_state_dram, size=st_bytes))
+                sched.prog.append(Inst(op=Op.DMA_LOAD, slot=0, fmt=st_fmt, sram_addr=bufs[0], dram_addr=la.rec_state_dram, size=st_bytes))
                 for h in range(nh):
                     cs = h & 1
                     ns = cs ^ 1
@@ -487,28 +512,44 @@ class CompiledHybridModel:
                         if h >= 1:
                             sched.prog.append(wait_dma(1 << ns))
                         sched.prog.append(
-                            Inst(op=Op.DMA_LOAD, slot=ns, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=nbuf, dram_addr=la.rec_state_dram + (h + 1) * st_bytes, size=st_bytes)
+                            Inst(op=Op.DMA_LOAD, slot=ns, fmt=st_fmt, sram_addr=nbuf, dram_addr=la.rec_state_dram + (h + 1) * st_bytes, size=st_bytes)
                         )
                     qh = s_q_lin + h * kd * 2
                     kh = s_k_lin + h * kd * 2
-                    vh = s_v_lin + h * kd * 2
-                    oh = s_o + h * kd * 2
-                    sched.prog.extend([
-                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=cbuf, src0=cbuf, src1=s_decay + h * 2, dim0=kd, dim1=kd),
-                        wait_comp(),
-                        Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=s_kv_mem, src0=kh, src1=cbuf, dim0=1, dim1=kd, dim2=kd),
-                        wait_comp(),
-                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=s_delta, src0=vh, src1=s_kv_mem, dim0=1, dim1=kd),
-                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_delta, src0=s_delta, src1=s_beta + h * 2, dim0=1, dim1=kd),
-                        wait_comp(),
-                        Inst(op=Op.MATMUL_BF16, dst=s_state_tmp, src0=kh, src1=s_delta, dim0=kd, dim1=kd, dim2=1),
-                        wait_comp(),
-                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=cbuf, src0=cbuf, src1=s_state_tmp, dim0=kd, dim1=kd),
-                        wait_comp(),
-                        Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=oh, src0=qh, src1=cbuf, dim0=1, dim1=kd, dim2=kd),
-                        wait_comp(),
-                        Inst(op=Op.DMA_STORE, slot=cs, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=cbuf, dram_addr=la.rec_state_dram + h * st_bytes, size=st_bytes),
-                    ])
+                    vh = s_v_lin + h * vd * 2
+                    oh = s_o + h * vd * 2
+                    if self.state_dtype == "fp32":
+                        sched.prog.extend([
+                            Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_DST_FP32, subop=VecOp.SCALE, dst=cbuf, src0=cbuf, src1=s_decay + h * 2, dim0=kd, dim1=vd),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_TRANSPOSE_B | MM_OUT_FP32, dst=s_kv_mem, src0=kh, src1=cbuf, dim0=1, dim1=vd, dim2=kd),
+                            wait_comp(),
+                            Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC1_FP32 | VEC_DST_FP32, subop=VecOp.SUB, dst=s_delta_fp32, src0=vh, src1=s_kv_mem, dim0=1, dim1=vd),
+                            Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32, subop=VecOp.SCALE, dst=s_delta, src0=s_delta_fp32, src1=s_beta + h * 2, dim0=1, dim1=vd),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, flags=MM_ACCUMULATE | MM_OUT_FP32, dst=cbuf, src0=kh, src1=s_delta, dim0=kd, dim1=vd, dim2=1),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_TRANSPOSE_B, dst=oh, src0=qh, src1=cbuf, dim0=1, dim1=vd, dim2=kd),
+                            wait_comp(),
+                            Inst(op=Op.DMA_STORE, slot=cs, fmt=st_fmt, sram_addr=cbuf, dram_addr=la.rec_state_dram + h * st_bytes, size=st_bytes),
+                        ])
+                    else:
+                        sched.prog.extend([
+                            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=cbuf, src0=cbuf, src1=s_decay + h * 2, dim0=kd, dim1=vd),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=s_kv_mem, src0=kh, src1=cbuf, dim0=1, dim1=vd, dim2=kd),
+                            wait_comp(),
+                            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=s_delta, src0=vh, src1=s_kv_mem, dim0=1, dim1=vd),
+                            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_delta, src0=s_delta, src1=s_beta + h * 2, dim0=1, dim1=vd),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, dst=s_state_tmp, src0=kh, src1=s_delta, dim0=kd, dim1=vd, dim2=1),
+                            wait_comp(),
+                            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=cbuf, src0=cbuf, src1=s_state_tmp, dim0=kd, dim1=vd),
+                            wait_comp(),
+                            Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=oh, src0=qh, src1=cbuf, dim0=1, dim1=vd, dim2=kd),
+                            wait_comp(),
+                            Inst(op=Op.DMA_STORE, slot=cs, fmt=st_fmt, sram_addr=cbuf, dram_addr=la.rec_state_dram + h * st_bytes, size=st_bytes),
+                        ])
                 sched.prog.append(wait_dma((1 << 0) | (1 << 1)))
 
                 # 5. Gated RMSNorm (RMSNorm(o) * silu(z)) + out_proj + residual

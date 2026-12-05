@@ -100,9 +100,16 @@ WAIT_ALL = 0x3
 
 # MATMUL flags
 MM_SUBFMT_ALT = 0x1  # INT4 for MATMUL_MX4, INT8 for MATMUL_MX8
-MM_TRANSPOSE_B = 0x2 # B stored as [K, N] in SRAM (MATMUL_BF16 attention V)
+MM_SRC1_FP32 = 0x1   # src1 (B) is IEEE-754 FP32 (4B/elem) on MATMUL_BF16 (alias of MM_SUBFMT_ALT)
+MM_TRANSPOSE_B = 0x2 # B stored as [K, N] in SRAM (MATMUL_BF16 attention V / recurrent state)
 MM_ACCUMULATE = 0x4  # Accumulate into existing FP32 dst buffer
 MM_OUT_FP32 = 0x8    # Keep output in FP32 (otherwise round to BF16)
+
+# VEC_ELEMWISE flags (orthogonal FP32 operand/output precision)
+VEC_SRC0_FP32 = 0x1  # src0 is IEEE-754 FP32 (4B/elem) instead of BF16
+VEC_SRC1_FP32 = 0x2  # src1 is IEEE-754 FP32 (4B/elem) instead of BF16
+VEC_DST_FP32 = 0x4   # dst is IEEE-754 FP32 (4B/elem) instead of BF16
+VEC_FP32 = VEC_SRC0_FP32 | VEC_SRC1_FP32 | VEC_DST_FP32
 
 DMA_OPS = frozenset({Op.DMA_LOAD, Op.DMA_LOAD_2D, Op.DMA_GATHER, Op.DMA_STORE})
 

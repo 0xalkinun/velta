@@ -15,9 +15,15 @@ from velta.isa import (
     Inst,
     MM_ACCUMULATE,
     MM_OUT_FP32,
+    MM_SRC1_FP32,
+    MM_TRANSPOSE_B,
     Op,
     PoolOp,
     ReduceOp,
+    VEC_DST_FP32,
+    VEC_FP32,
+    VEC_SRC0_FP32,
+    VEC_SRC1_FP32,
     VecOp,
     decode_program,
     encode_program,
@@ -1609,6 +1615,299 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
         assert cos_qwen > 0.999, f"Qwen3.5-2B 4K (pos=512) cosine vs single-pass ref too low: {cos_qwen:.6f}"
 
 
+
+def test_fp32_deltanet_state_and_pytorch_parity() -> None:
+    """VEL-10 Slice 2: Orthogonal FP32 ISA flags + 512-step DeltaNet drift + Qwen3.5-2B parity."""
+    # 1. Unit tests for orthogonal FP32 flags on MATMUL_BF16 and VEC_ELEMWISE
+    assert MM_SRC1_FP32 == 0x1
+    assert VEC_SRC0_FP32 == 0x1 and VEC_SRC1_FP32 == 0x2 and VEC_DST_FP32 == 0x4 and VEC_FP32 == 0x7
+
+    rng = np.random.default_rng(2026)
+    sim = TileSim(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    bank = FPGA_DDR4_CFG.sram_bank_bytes
+
+    # 1a. MATMUL_BF16 with MM_SRC1_FP32 (non-transposed, transposed, BF16/FP32 out, and MM_ACCUMULATE)
+    a_nt = bf16_round((rng.standard_normal((2, 16)) * 0.5).astype(np.float32))
+    b_nt = (rng.standard_normal((8, 16)) * 0.3 + 1e-4).astype(np.float32)
+    a_tr = bf16_round((rng.standard_normal((1, 16)) * 0.5).astype(np.float32))
+    b_tr = (rng.standard_normal((16, 8)) * 0.3 + 1e-4).astype(np.float32)
+    k_vec = bf16_round((rng.standard_normal((16, 1)) * 0.4).astype(np.float32))
+    d_vec = bf16_round((rng.standard_normal((8, 1)) * 0.4).astype(np.float32))
+    s_init = (rng.standard_normal((16, 8)) * 0.25 + 1e-4).astype(np.float32)
+
+    sim.sram_write_bf16(0x0000, a_nt)
+    sim.sram_write_fp32(0x0200, b_nt)
+    sim.sram_write_bf16(0x0600, a_tr)
+    sim.sram_write_fp32(0x0800, b_tr)
+    sim.sram_write_bf16(0x0C00, k_vec)
+    sim.sram_write_bf16(0x0D00, d_vec)
+    sim.sram_write_fp32(bank, s_init)
+
+    prog_mm = [
+        Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_OUT_FP32, dst=0x1000, src0=0x0000, src1=0x0200, dim0=2, dim1=8, dim2=16),
+        Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32, dst=0x1100, src0=0x0000, src1=0x0200, dim0=2, dim1=8, dim2=16),
+        Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_TRANSPOSE_B | MM_OUT_FP32, dst=0x1200, src0=0x0600, src1=0x0800, dim0=1, dim1=8, dim2=16),
+        Inst(op=Op.MATMUL_BF16, flags=MM_ACCUMULATE | MM_OUT_FP32, dst=bank, src0=0x0C00, src1=0x0D00, dim0=16, dim1=8, dim2=1),
+        wait_comp(),
+        Inst(op=Op.HALT),
+    ]
+    st_mm = sim.run(prog_mm)
+    assert st_mm.bank_conflicts == 0
+    ref_nt = (a_nt @ b_nt.T).astype(np.float32)
+    ref_tr = (a_tr @ b_tr).astype(np.float32)
+    ref_acc = (s_init + (k_vec @ d_vec.T)).astype(np.float32)
+    assert np.array_equal(sim.sram_read_fp32(0x1000, (2, 8)), ref_nt)
+    assert np.array_equal(sim.sram_read_bf16(0x1100, (2, 8)), bf16_round(ref_nt))
+    assert np.array_equal(sim.sram_read_fp32(0x1200, (1, 8)), ref_tr)
+    assert np.array_equal(sim.sram_read_fp32(bank, (16, 8)), ref_acc)
+
+    # 1b. VEC_ELEMWISE FP32 flag combinations (ADD, SUB, MUL, SCALE, COPY, EXP)
+    v0_f32 = (rng.standard_normal((32,)) * 0.7 + 1e-4).astype(np.float32)
+    v1_f32 = (rng.standard_normal((32,)) * 0.5 - 2e-4).astype(np.float32)
+    v0_bf16 = bf16_round(v0_f32)
+    sc_bf16 = bf16_round(np.array([0.9921875], dtype=np.float32))
+    sc_f32 = np.array([0.9975123], dtype=np.float32)
+
+    sim.sram_write_fp32(0x2000, v0_f32)
+    sim.sram_write_fp32(0x2100, v1_f32)
+    sim.sram_write_bf16(0x2200, v0_bf16)
+    sim.sram_write_bf16(0x2300, sc_bf16)
+    sim.sram_write_fp32(0x2340, sc_f32)
+
+    prog_vec = [
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_FP32, subop=VecOp.ADD, dst=0x3000, src0=0x2000, src1=0x2100, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC1_FP32 | VEC_DST_FP32, subop=VecOp.SUB, dst=0x3100, src0=0x2200, src1=0x2100, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_SRC1_FP32, subop=VecOp.MUL, dst=0x3200, src0=0x2000, src1=0x2100, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_DST_FP32, subop=VecOp.SCALE, dst=0x3300, src0=0x2000, src1=0x2300, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_FP32, subop=VecOp.SCALE, dst=0x3400, src0=0x2000, src1=0x2340, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_DST_FP32, subop=VecOp.COPY, dst=0x3500, src0=0x2000, dim0=1, dim1=32),
+        Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_DST_FP32, subop=VecOp.EXP, dst=0x3600, src0=0x2000, dim0=1, dim1=32),
+        wait_comp(),
+        Inst(op=Op.HALT),
+    ]
+    st_vec = sim.run(prog_vec)
+    assert st_vec.bank_conflicts == 0
+    assert np.array_equal(sim.sram_read_fp32(0x3000, (32,)), (v0_f32 + v1_f32).astype(np.float32))
+    assert np.array_equal(sim.sram_read_fp32(0x3100, (32,)), (v0_bf16 - v1_f32).astype(np.float32))
+    assert np.array_equal(sim.sram_read_bf16(0x3200, (32,)), bf16_round((v0_f32 * v1_f32).astype(np.float32)))
+    assert np.array_equal(sim.sram_read_fp32(0x3300, (32,)), (v0_f32 * sc_bf16[0]).astype(np.float32))
+    assert np.array_equal(sim.sram_read_fp32(0x3400, (32,)), (v0_f32 * sc_f32[0]).astype(np.float32))
+    assert np.array_equal(sim.sram_read_fp32(0x3500, (32,)), v0_f32)
+    assert np.allclose(sim.sram_read_fp32(0x3600, (32,)), np.exp(v0_f32), rtol=0.0, atol=1e-6)
+
+    # 2. Long-sequence (seq_len=512) Gated DeltaNet FP32 vs BF16 state drift vs exact FP32 reference
+    seq_len, kd = 512, 64
+    rng_seq = np.random.default_rng(7331)
+    q_seq = rng_seq.standard_normal((seq_len, kd)).astype(np.float32)
+    k_seq = rng_seq.standard_normal((seq_len, kd)).astype(np.float32)
+    q_seq = (q_seq / (np.linalg.norm(q_seq, axis=-1, keepdims=True) + 1e-6)) / math.sqrt(kd)
+    k_seq = k_seq / (np.linalg.norm(k_seq, axis=-1, keepdims=True) + 1e-6)
+    v_seq = (rng_seq.standard_normal((seq_len, kd)) * 0.5).astype(np.float32)
+    g_seq = -rng_seq.uniform(0.001, 0.008, size=(seq_len,)).astype(np.float32)
+    decay_seq = np.exp(g_seq).astype(np.float32)
+    beta_seq = rng_seq.uniform(0.04, 0.16, size=(seq_len,)).astype(np.float32)
+
+    # Exact FP32 reference recurrence (matches PyTorch torch_recurrent_gated_delta_rule)
+    s_ref = np.zeros((kd, kd), dtype=np.float32)
+    out_ref = np.zeros((seq_len, kd), dtype=np.float32)
+    for t in range(seq_len):
+        s_ref = s_ref * decay_seq[t]
+        kv_mem = k_seq[t : t + 1] @ s_ref
+        delta = (v_seq[t : t + 1] - kv_mem) * beta_seq[t]
+        s_ref = s_ref + k_seq[t : t + 1].T @ delta
+        out_ref[t] = (q_seq[t : t + 1] @ s_ref)[0]
+
+    def _run_deltanet_sim(use_fp32_state: bool) -> tuple[np.ndarray, int]:
+        tsim = TileSim(dram_mb=4, cfg=FPGA_DDR4_CFG)
+        s_q_a, s_k_a, s_v_a, s_o_a = 0x0000, 0x0200, 0x0400, 0x0600
+        s_dec_a, s_bet_a = 0x0800, 0x0840
+        s_kv_a, s_del_a, s_del32_a = 0x0900, 0x0B00, 0x0D00
+        s_st_a = 4 * bank  # w_ping bank
+        s_st_tmp_a = bank  # Bank 1 (BF16 mode only)
+        if use_fp32_state:
+            tsim.sram_write_fp32(s_st_a, np.zeros((kd, kd), dtype=np.float32))
+            step_prog = encode_program([
+                Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32 | VEC_DST_FP32, subop=VecOp.SCALE, dst=s_st_a, src0=s_st_a, src1=s_dec_a, dim0=kd, dim1=kd),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_TRANSPOSE_B | MM_OUT_FP32, dst=s_kv_a, src0=s_k_a, src1=s_st_a, dim0=1, dim1=kd, dim2=kd),
+                wait_comp(),
+                Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC1_FP32 | VEC_DST_FP32, subop=VecOp.SUB, dst=s_del32_a, src0=s_v_a, src1=s_kv_a, dim0=1, dim1=kd),
+                Inst(op=Op.VEC_ELEMWISE, flags=VEC_SRC0_FP32, subop=VecOp.SCALE, dst=s_del_a, src0=s_del32_a, src1=s_bet_a, dim0=1, dim1=kd),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, flags=MM_ACCUMULATE | MM_OUT_FP32, dst=s_st_a, src0=s_k_a, src1=s_del_a, dim0=kd, dim1=kd, dim2=1),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32 | MM_TRANSPOSE_B, dst=s_o_a, src0=s_q_a, src1=s_st_a, dim0=1, dim1=kd, dim2=kd),
+                wait_comp(),
+                Inst(op=Op.HALT),
+            ])
+        else:
+            tsim.sram_write_bf16(s_st_a, np.zeros((kd, kd), dtype=np.float32))
+            step_prog = encode_program([
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_st_a, src0=s_st_a, src1=s_dec_a, dim0=kd, dim1=kd),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=s_kv_a, src0=s_k_a, src1=s_st_a, dim0=1, dim1=kd, dim2=kd),
+                wait_comp(),
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=s_del_a, src0=s_v_a, src1=s_kv_a, dim0=1, dim1=kd),
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_del_a, src0=s_del_a, src1=s_bet_a, dim0=1, dim1=kd),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, dst=s_st_tmp_a, src0=s_k_a, src1=s_del_a, dim0=kd, dim1=kd, dim2=1),
+                wait_comp(),
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_st_a, src0=s_st_a, src1=s_st_tmp_a, dim0=kd, dim1=kd),
+                wait_comp(),
+                Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=s_o_a, src0=s_q_a, src1=s_st_a, dim0=1, dim1=kd, dim2=kd),
+                wait_comp(),
+                Inst(op=Op.HALT),
+            ])
+        outs = np.zeros((seq_len, kd), dtype=np.float32)
+        conflicts = 0
+        for t in range(seq_len):
+            tsim.sram_write_bf16(s_q_a, q_seq[t : t + 1])
+            tsim.sram_write_bf16(s_k_a, k_seq[t : t + 1])
+            tsim.sram_write_bf16(s_v_a, v_seq[t : t + 1])
+            tsim.sram_write_bf16(s_dec_a, decay_seq[t : t + 1])
+            tsim.sram_write_bf16(s_bet_a, beta_seq[t : t + 1])
+            st = tsim.run(step_prog)
+            conflicts += st.bank_conflicts
+            outs[t] = tsim.sram_read_bf16(s_o_a, (kd,))
+        return outs, conflicts
+
+    out_fp32_st, conf_fp32 = _run_deltanet_sim(True)
+    out_bf16_st, conf_bf16 = _run_deltanet_sim(False)
+    assert conf_fp32 == 0 and conf_bf16 == 0
+
+    def _cos(x: np.ndarray, y: np.ndarray) -> float:
+        xf, yf = x.ravel().astype(np.float64), y.ravel().astype(np.float64)
+        return float(np.dot(xf, yf) / (np.linalg.norm(xf) * np.linalg.norm(yf) + 1e-12))
+
+    cos_fp32_512 = _cos(out_fp32_st[-1], out_ref[-1])
+    cos_bf16_512 = _cos(out_bf16_st[-1], out_ref[-1])
+    err_fp32_all = float(np.linalg.norm(out_fp32_st - out_ref))
+    err_bf16_all = float(np.linalg.norm(out_bf16_st - out_ref))
+    assert cos_fp32_512 > 0.999, f"512-step FP32 DeltaNet state cos too low: {cos_fp32_512:.6f}"
+    assert err_fp32_all < err_bf16_all and cos_fp32_512 > cos_bf16_512, (
+        f"Expected FP32 state to beat BF16 state at seq_len=512: "
+        f"fp32(cos={cos_fp32_512:.6f}, err={err_fp32_all:.4f}) vs bf16(cos={cos_bf16_512:.6f}, err={err_bf16_all:.4f})"
+    )
+
+    # 3. Real-weight Qwen/Qwen3.5-2B multi-token CompiledHybridModel(..., state_dtype="fp32") on 1 MB FPGA
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+        from velta.hybrid import CompiledHybridModel
+
+        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        try:
+            CompiledHybridModel(store_q, n_layers=1, include_lm_head=False, state_dtype="fp16")
+            raise AssertionError("Expected ValueError for invalid state_dtype")
+        except ValueError:
+            pass
+
+        # 3a. 4-layer (3 linear_attention + 1 full_attention) max_ctx=4096 on 1 MB FPGA + reset_state() + PyTorch FP32 parity
+        toks = [760, 1234, 567, 890, 42, 999, 2048, 13]
+        mh = CompiledHybridModel(
+            store_q, cfg=FPGA_DDR4_CFG, n_layers=4, linear_fmt="bf16", gate_fmt="bf16",
+            include_lm_head=False, max_ctx=4096, state_dtype="fp32",
+        )
+        outs_a = []
+        for pos, tid in enumerate(toks):
+            y, res = mh.decode_step(tid, pos=pos)
+            assert res.bank_conflicts == 0, f"Qwen3.5-2B fp32-state pos={pos} bank_conflicts={res.bank_conflicts}"
+            assert y.shape == (mh.d,) and np.all(np.isfinite(y)) and np.linalg.norm(y) > 1.0
+            outs_a.append(y)
+        mh.reset_state()
+        for pos, tid in enumerate(toks[:2]):
+            y2, res2 = mh.decode_step(tid, pos=pos)
+            assert res2.bank_conflicts == 0
+            assert np.array_equal(y2, outs_a[pos]), f"reset_state() non-deterministic at pos={pos}"
+
+        # 3b. Exact pure-PyTorch FP32 4-layer reference parity across all 8 tokens
+        try:
+            import torch
+            import torch.nn.functional as F
+        except ImportError:
+            torch = None  # type: ignore[assignment]
+
+        if torch is not None:
+            pref = mh.prefix
+            eps = 10.0 ** (-mh.eps_pow)
+
+            def _t(name: str) -> torch.Tensor:
+                return torch.from_numpy(store_q.load(name).astype(np.float32))
+
+            def _rms(x: torch.Tensor, w: torch.Tensor, e: float = eps) -> torch.Tensor:
+                return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + e) * w
+
+            w_emb = _t(f"{pref}.embed_tokens.weight")
+            w_fn = 1.0 + _t(f"{pref}.norm.weight")
+            lin_d = mh.lin_kh * mh.lin_kd
+            inv_freq = 1.0 / (mh.rope_theta ** (torch.arange(0, mh.rot_dim, 2, dtype=torch.float32) / mh.rot_dim))
+
+            with torch.no_grad():
+                xs = w_emb[torch.tensor(toks, dtype=torch.long)]  # [T, d]
+                for li in range(mh.n_layers):
+                    lp = f"{pref}.layers.{li}"
+                    w_n1 = 1.0 + _t(f"{lp}.input_layernorm.weight")
+                    w_n2 = 1.0 + _t(f"{lp}.post_attention_layernorm.weight")
+                    h1 = _rms(xs, w_n1)
+                    if mh.layer_types[li] == "linear_attention":
+                        qkv_all = F.linear(h1, _t(f"{lp}.linear_attn.in_proj_qkv.weight"))
+                        z_all = F.linear(h1, _t(f"{lp}.linear_attn.in_proj_z.weight"))
+                        a_all = F.linear(h1, _t(f"{lp}.linear_attn.in_proj_a.weight"))
+                        b_all = F.linear(h1, _t(f"{lp}.linear_attn.in_proj_b.weight"))
+                        w_conv = _t(f"{lp}.linear_attn.conv1d.weight").squeeze(1)
+                        neg_a = -torch.exp(_t(f"{lp}.linear_attn.A_log"))
+                        dt_b = _t(f"{lp}.linear_attn.dt_bias")
+                        w_gn = _t(f"{lp}.linear_attn.norm.weight")
+                        conv_st = torch.zeros((mh.lin_qkv_dim, mh.conv_k - 1), dtype=torch.float32)
+                        rec_st = torch.zeros((mh.lin_vh, mh.lin_kd, mh.lin_vd), dtype=torch.float32)
+                        o_steps = []
+                        for t in range(len(toks)):
+                            win = torch.cat([conv_st, qkv_all[t : t + 1].T], dim=1)
+                            conv_st = win[:, 1:]
+                            qkv_c = F.silu((win * w_conv).sum(dim=1))
+                            q_t = qkv_c[:lin_d].view(mh.lin_kh, mh.lin_kd)
+                            k_t = qkv_c[lin_d : 2 * lin_d].view(mh.lin_kh, mh.lin_kd)
+                            v_t = qkv_c[2 * lin_d :].view(mh.lin_vh, mh.lin_vd)
+                            q_t = (q_t * torch.rsqrt(q_t.pow(2).sum(dim=-1, keepdim=True) + 1e-6)) / math.sqrt(mh.lin_kd)
+                            k_t = k_t * torch.rsqrt(k_t.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                            beta_t = torch.sigmoid(b_all[t])
+                            decay_t = torch.exp(neg_a * F.softplus(a_all[t] + dt_b))
+                            rec_st = rec_st * decay_t[:, None, None]
+                            kv_mem = torch.einsum("hk,hkv->hv", k_t, rec_st)
+                            delta = (v_t - kv_mem) * beta_t[:, None]
+                            rec_st = rec_st + torch.einsum("hk,hv->hkv", k_t, delta)
+                            o_t = torch.einsum("hk,hkv->hv", q_t, rec_st)
+                            o_t = (_rms(o_t, w_gn) * F.silu(z_all[t].view(mh.lin_vh, mh.lin_vd))).reshape(-1)
+                            o_steps.append(o_t)
+                        xs = xs + F.linear(torch.stack(o_steps, dim=0), _t(f"{lp}.linear_attn.out_proj.weight"))
+                    else:
+                        qp = F.linear(h1, _t(f"{lp}.self_attn.q_proj.weight")).view(len(toks), mh.n_h, 2, mh.hd)
+                        q_f = _rms(qp[:, :, 0, :], 1.0 + _t(f"{lp}.self_attn.q_norm.weight"))
+                        g_f = qp[:, :, 1, :].reshape(len(toks), mh.n_h * mh.hd)
+                        k_f = _rms(F.linear(h1, _t(f"{lp}.self_attn.k_proj.weight")).view(len(toks), mh.n_kv, mh.hd), 1.0 + _t(f"{lp}.self_attn.k_norm.weight"))
+                        v_f = F.linear(h1, _t(f"{lp}.self_attn.v_proj.weight")).view(len(toks), mh.n_kv, mh.hd)
+                        ang = torch.arange(len(toks), dtype=torch.float32)[:, None] * inv_freq[None, :]
+                        ct, st_r = torch.cos(ang)[:, None, :], torch.sin(ang)[:, None, :]
+                        half = mh.rot_dim // 2
+                        q_rot = torch.cat([q_f[..., :half] * ct - q_f[..., half : mh.rot_dim] * st_r, q_f[..., half : mh.rot_dim] * ct + q_f[..., :half] * st_r], dim=-1)
+                        k_rot = torch.cat([k_f[..., :half] * ct - k_f[..., half : mh.rot_dim] * st_r, k_f[..., half : mh.rot_dim] * ct + k_f[..., :half] * st_r], dim=-1)
+                        q_f = torch.cat([q_rot, q_f[..., mh.rot_dim :]], dim=-1)
+                        k_f = torch.cat([k_rot, k_f[..., mh.rot_dim :]], dim=-1)
+                        grp = mh.n_h // mh.n_kv
+                        k_rep = k_f.repeat_interleave(grp, dim=1)
+                        v_rep = v_f.repeat_interleave(grp, dim=1)
+                        scores = torch.einsum("th d,sh d->hts", q_f, k_rep) / math.sqrt(mh.hd)
+                        mask = torch.triu(torch.full((len(toks), len(toks)), float("-inf")), diagonal=1)
+                        probs = torch.softmax(scores + mask[None, :, :], dim=-1)
+                        o_f = torch.einsum("hts,shd->thd", probs, v_rep).reshape(len(toks), mh.n_h * mh.hd) * torch.sigmoid(g_f)
+                        xs = xs + F.linear(o_f, _t(f"{lp}.self_attn.o_proj.weight"))
+                    h2 = _rms(xs, w_n2)
+                    xs = xs + F.linear(F.silu(F.linear(h2, _t(f"{lp}.mlp.gate_proj.weight"))) * F.linear(h2, _t(f"{lp}.mlp.up_proj.weight")), _t(f"{lp}.mlp.down_proj.weight"))
+                ys_ref = _rms(xs, w_fn).numpy()
+
+            for pos in range(len(toks)):
+                c_tok = _cos(outs_a[pos], ys_ref[pos])
+                assert c_tok > 0.999, f"Qwen3.5-2B 4-layer fp32-state pos={pos} cos vs PyTorch FP32 too low: {c_tok:.6f}"
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -1640,6 +1939,7 @@ def main() -> None:
         test_runtime_and_cli_bounds_checks,
         test_scheduler_emit_loop_bit_exact_and_guards,
         test_tiled_flash_attention_4k_ctx_1mb_sram,
+        test_fp32_deltanet_state_and_pytorch_parity,
     ]
     for fn in tests:
         fn()

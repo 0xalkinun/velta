@@ -20,11 +20,15 @@ from velta.isa import (
     Inst,
     MM_ACCUMULATE,
     MM_OUT_FP32,
+    MM_SRC1_FP32,
     MM_SUBFMT_ALT,
     MM_TRANSPOSE_B,
     Op,
     PoolOp,
     ReduceOp,
+    VEC_DST_FP32,
+    VEC_SRC0_FP32,
+    VEC_SRC1_FP32,
     WAIT_COMP,
     WAIT_DMA,
     VecOp,
@@ -349,6 +353,7 @@ class TileSim:
 
     def _exec_matmul(self, inst: Inst) -> None:
         m, n, k = inst.dim0, inst.dim1, inst.dim2
+        src1_fp32 = (inst.op == Op.MATMUL_BF16) and bool(inst.flags & MM_SRC1_FP32)
         if inst.op == Op.MATMUL_MX4:
             fmt = "int4" if (inst.flags & MM_SUBFMT_ALT) else "mx4"
         elif inst.op == Op.MATMUL_MX8:
@@ -357,16 +362,25 @@ class TileSim:
             fmt = "bf16"
 
         a = self.sram_read_bf16(inst.src0, (m, k))
-        w_nbytes = (n * k * 2) if fmt == "bf16" else ((n * k) // GROUP_SIZE) * BLOCK_NBYTES[fmt]
-        if fmt == "bf16" and (inst.flags & MM_TRANSPOSE_B):
-            b = self.sram_read_bf16(inst.src1, (k, n))
-            out = a @ b
+        if src1_fp32:
+            w_nbytes = n * k * 4
+            if inst.flags & MM_TRANSPOSE_B:
+                b = self.sram_read_fp32(inst.src1, (k, n))
+                out = (a @ b).astype(np.float32)
+            else:
+                b = self.sram_read_fp32(inst.src1, (n, k))
+                out = (a @ b.T).astype(np.float32)
         else:
-            w_q = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
-            out = matmul_golden(a, w_q, out_bf16=False)
+            w_nbytes = (n * k * 2) if fmt == "bf16" else ((n * k) // GROUP_SIZE) * BLOCK_NBYTES[fmt]
+            if fmt == "bf16" and (inst.flags & MM_TRANSPOSE_B):
+                b = self.sram_read_bf16(inst.src1, (k, n))
+                out = (a @ b).astype(np.float32)
+            else:
+                w_q = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
+                out = matmul_golden(a, w_q, out_bf16=False)
 
         if inst.flags & MM_ACCUMULATE:
-            out = out + self.sram_read_fp32(inst.dst, (m, n))
+            out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
 
         out_bytes = m * n * (4 if (inst.flags & MM_OUT_FP32) else 2)
         if inst.flags & MM_OUT_FP32:
@@ -381,9 +395,10 @@ class TileSim:
         end = start + dur
         self._mac_free = end
         self.stats.mac_busy_cycles += dur
-        self._sram_bytes_moved += m * k * 2 + w_nbytes + out_bytes
+        dst_acc_bytes = (m * n * 4) if (inst.flags & MM_ACCUMULATE) else 0
+        self._sram_bytes_moved += m * k * 2 + w_nbytes + out_bytes + dst_acc_bytes
         self._check_dma_overlap_and_conflicts(
-            start, end, [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, out_bytes)]
+            start, end, [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, max(out_bytes, dst_acc_bytes))]
         )
 
     def _schedule_vec(self, ops: int, sram_ranges: list[tuple[int, int]]) -> None:
@@ -398,26 +413,34 @@ class TileSim:
 
     def _exec_vec_elemwise(self, inst: Inst) -> None:
         n_elem = inst.dim0 * max(inst.dim1, 1)
-        x = self.sram_read_bf16(inst.src0, (n_elem,))
+        src0_fp32 = bool(inst.flags & VEC_SRC0_FP32)
+        src1_fp32 = bool(inst.flags & VEC_SRC1_FP32)
+        dst_fp32 = bool(inst.flags & VEC_DST_FP32)
+        x = self.sram_read_fp32(inst.src0, (n_elem,)) if src0_fp32 else self.sram_read_bf16(inst.src0, (n_elem,))
         sub = VecOp(inst.subop)
 
         if sub == VecOp.ADD:
-            y = x + self.sram_read_bf16(inst.src1, (n_elem,))
+            b = self.sram_read_fp32(inst.src1, (n_elem,)) if src1_fp32 else self.sram_read_bf16(inst.src1, (n_elem,))
+            y = x + b
         elif sub == VecOp.SUB:
-            y = x - self.sram_read_bf16(inst.src1, (n_elem,))
+            b = self.sram_read_fp32(inst.src1, (n_elem,)) if src1_fp32 else self.sram_read_bf16(inst.src1, (n_elem,))
+            y = x - b
         elif sub == VecOp.MUL:
-            y = x * self.sram_read_bf16(inst.src1, (n_elem,))
+            b = self.sram_read_fp32(inst.src1, (n_elem,)) if src1_fp32 else self.sram_read_bf16(inst.src1, (n_elem,))
+            y = x * b
         elif sub == VecOp.SCALE:
-            scalar = float(self.sram_read_bf16(inst.src1, (1,))[0])
+            scalar = np.float32(
+                self.sram_read_fp32(inst.src1, (1,))[0] if src1_fp32 else self.sram_read_bf16(inst.src1, (1,))[0]
+            )
             y = x * scalar
         elif sub == VecOp.SILU:
-            y = x / (1.0 + np.exp(-x))
+            y = x / (np.float32(1.0) + np.exp(-x))
         elif sub == VecOp.GELU:
             y = 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * (x ** 3))))
         elif sub == VecOp.RELU:
-            y = np.maximum(x, 0.0)
+            y = np.maximum(x, np.float32(0.0))
         elif sub == VecOp.SIGMOID:
-            y = 1.0 / (1.0 + np.exp(-x))
+            y = np.float32(1.0) / (np.float32(1.0) + np.exp(-x))
         elif sub == VecOp.EXP:
             y = np.exp(x)
         elif sub == VecOp.COPY:
@@ -425,8 +448,20 @@ class TileSim:
         else:
             raise ValueError(f"Unsupported VecOp: {sub}")
 
-        self.sram_write_bf16(inst.dst, y)
-        self._schedule_vec(n_elem, [(inst.src0, n_elem * 2), (inst.dst, n_elem * 2)])
+        if dst_fp32:
+            self.sram_write_fp32(inst.dst, y)
+        else:
+            self.sram_write_bf16(inst.dst, y)
+
+        src0_b = 4 if src0_fp32 else 2
+        src1_b = 4 if src1_fp32 else 2
+        dst_b = 4 if dst_fp32 else 2
+        sram_ranges = [(inst.src0, n_elem * src0_b), (inst.dst, n_elem * dst_b)]
+        if sub in (VecOp.ADD, VecOp.SUB, VecOp.MUL):
+            sram_ranges.append((inst.src1, n_elem * src1_b))
+        elif sub == VecOp.SCALE:
+            sram_ranges.append((inst.src1, src1_b))
+        self._schedule_vec(n_elem, sram_ranges)
 
     def _exec_vec_reduce(self, inst: Inst) -> None:
         rows, cols = inst.dim0, inst.dim1
