@@ -25,7 +25,6 @@ FP4_E2M1_LUT = np.array(
     ],
     dtype=np.float32,
 )
-_FP4_POS_MAG = FP4_E2M1_LUT[:8]
 _FP4_MIDPOINTS = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
 
 BITS_PER_ELEM = {
@@ -103,6 +102,16 @@ def _e8m0_to_scale(exp: np.ndarray) -> np.ndarray:
     return out
 
 
+def _encode_fp4_e2m1(blocks: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Encode float32 blocks into canonical 4-bit E2M1 codes and return (codes, dequant)."""
+    scaled = blocks / scale[..., None]
+    sign = (scaled < 0.0).astype(np.uint8) << np.uint8(3)
+    mag_idx = np.searchsorted(_FP4_MIDPOINTS, np.abs(scaled), side="right").astype(np.uint8)
+    codes = np.where(mag_idx == 0, np.uint8(0), sign | mag_idx)
+    dq = FP4_E2M1_LUT[codes] * scale[..., None]
+    return codes, dq
+
+
 def _pack_nibbles(codes: np.ndarray) -> np.ndarray:
     """Pack 4-bit unsigned codes along last dim: even -> low nibble, odd -> high nibble."""
     c = codes.astype(np.uint8) & np.uint8(0x0F)
@@ -133,11 +142,21 @@ def quantize(x: np.ndarray, fmt: str, group_size: int = GROUP_SIZE) -> QuantTens
     amax = np.max(np.abs(blocks), axis=-1)
 
     if fmt == "mx4":
-        exp, scale = _e8m0_from_amax(amax, 6.0)
-        scaled = blocks / scale[..., None]
-        sign = (scaled < 0.0).astype(np.uint8) << np.uint8(3)
-        mag_idx = np.searchsorted(_FP4_MIDPOINTS, np.abs(scaled), side="right").astype(np.uint8)
-        codes = np.where(mag_idx == 0, np.uint8(0), sign | mag_idx)
+        # Choose MSE-optimal power-of-2 E8M0 scale between e_ceil and e_ceil - 1
+        # (offline quantizer optimization; zero hardware/dequant cost).
+        exp_hi, scale_hi = _e8m0_from_amax(amax, 6.0)
+        codes_hi, dq_hi = _encode_fp4_e2m1(blocks, scale_hi)
+        err_hi = np.sum((blocks - dq_hi) ** 2, axis=-1)
+
+        exp_lo = np.where(exp_hi > 1, exp_hi - np.uint8(1), exp_hi)
+        scale_lo = np.where(exp_lo > 0, _e8m0_to_scale(exp_lo), 1.0)
+        codes_lo, dq_lo = _encode_fp4_e2m1(blocks, scale_lo)
+        err_lo = np.sum((blocks - dq_lo) ** 2, axis=-1)
+
+        use_lo = (exp_hi > 1) & (err_lo < err_hi)
+        exp = np.where(use_lo, exp_lo, exp_hi).astype(np.uint8)
+        codes = np.where(use_lo[..., None], codes_lo, codes_hi)
+        codes = np.where((amax > 0.0)[..., None], codes, np.uint8(0))
         return QuantTensor("mx4", arr.shape, _pack_nibbles(codes), exp, group_size)
 
     if fmt == "int4":
