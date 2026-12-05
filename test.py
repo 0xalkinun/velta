@@ -3,6 +3,7 @@
 from pathlib import Path
 import numpy as np
 import velta
+from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
 from velta.quant import (
     BITS_PER_ELEM,
     FP4_E2M1_LUT,
@@ -98,6 +99,17 @@ def test_quant_accuracy_and_matmul_golden() -> None:
         assert np.array_equal(dq1, dq2), f"Non-idempotent values for {fmt}: max diff {np.max(np.abs(dq1 - dq2))}"
 
 
+def test_roofline_analytical_invariants() -> None:
+    sram = eval_tile_sram_budget()
+    assert sram["total_kb"] < 512.0, f"Working set too large for 1MB FPGA BRAM: {sram}"
+    for dev in DEVICES:
+        if dev.tag != "[analytical]":
+            continue
+        for model in MODELS:
+            r = eval_decode(dev, model, fmt="mx4", ctx_len=2048)
+            assert r["tok_s"] > 0 and r["mem_bound"] == 1.0, (dev.name, model.name, r)
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -106,6 +118,7 @@ def main() -> None:
         test_quant_pack_sizes_and_zeros,
         test_mx4_exact_grid_roundtrip,
         test_quant_accuracy_and_matmul_golden,
+        test_roofline_analytical_invariants,
     ]
     for fn in tests:
         fn()
