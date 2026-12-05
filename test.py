@@ -8,7 +8,21 @@ import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
 from velta.ir import GGUFStore, SafetensorsStore, build_transformer_layer_graph
-from velta.isa import FmtCode, Inst, Op, VecOp, decode_program, encode_program, wait_comp, wait_dma
+from velta.isa import (
+    FmtCode,
+    Inst,
+    MM_ACCUMULATE,
+    MM_OUT_FP32,
+    Op,
+    PoolOp,
+    ReduceOp,
+    VecOp,
+    decode_program,
+    encode_program,
+    wait_comp,
+    wait_dma,
+)
+from velta.sim import TileSim
 from velta.quant import (
     BLOCK_NBYTES,
     pack_blocks,
@@ -221,6 +235,269 @@ def test_real_cached_safetensors_ir() -> None:
     assert g.weights["q_proj"].fmt == "mx4"
 
 
+def test_sim_dma_state_pool_and_loop() -> None:
+    sim = TileSim(dram_mb=4, sram_kb=256)
+    rng = np.random.default_rng(11)
+
+    # 1. DMA_LOAD_2D: extract 4x8 bytes from stride-16 DRAM matrix
+    mat = np.arange(64, dtype=np.uint8).reshape(4, 16)
+    sim.dram_write(0, mat.tobytes())
+    # 2. DMA_GATHER: gather rows [3, 1, 0] of 16 bytes each
+    sim.sram[0x1000 : 0x100C] = np.array([3, 1, 0], dtype="<u4").tobytes()
+    # 3. CONV_STEP: C=8, K=3 causal depthwise conv (2 steps via LOOP)
+    x_conv = bf16_round(rng.standard_normal((8,)).astype(np.float32))
+    w_conv = bf16_round(rng.standard_normal((8, 3)).astype(np.float32))
+    sim.sram_write_bf16(0x2000, x_conv)
+    sim.sram_write_bf16(0x2100, w_conv)
+    sim.sram_write_bf16(0x2100 + 8 * 3 * 2, np.zeros((8, 2), dtype=np.float32))
+    # 4. SSM_STEP: D=8 gated recurrence (2 steps)
+    ssm_p = bf16_round(rng.standard_normal((4, 8)).astype(np.float32) * 0.5)
+    sim.sram_write_bf16(0x3000, ssm_p)
+    sim.sram_write_fp32(0x3100, np.zeros((8,), dtype=np.float32))
+    # 5. RESIZE_POOL: 4x4 maxpool k=2
+    img = bf16_round(rng.standard_normal((4, 4)).astype(np.float32))
+    sim.sram_write_bf16(0x4000, img)
+
+    prog = [
+        Inst(op=Op.DMA_LOAD_2D, slot=0, sram_addr=0x0, dram_addr=0, size=(4 << 12) | 8, stride=16),
+        Inst(op=Op.DMA_GATHER, slot=1, sram_addr=0x400, dram_addr=0, size=(3 << 12) | 16, stride=0x1000),
+        wait_dma(0x3),
+        # PC=3: 2-iteration loop running CONV_STEP + SSM_STEP
+        Inst(op=Op.CONV_STEP, dst=0x2200, src0=0x2000, src1=0x2100, dim0=8, dim1=3),
+        Inst(op=Op.SSM_STEP, dst=0x3200, src0=0x3000, src1=0x3100, dim0=8),
+        Inst(op=Op.LOOP, dst=3, dim0=2),
+        Inst(op=Op.RESIZE_POOL, subop=PoolOp.MAXPOOL, dst=0x4100, src0=0x4000, dim0=4, dim1=4, dim2=2),
+        wait_comp(),
+        Inst(op=Op.DMA_STORE, slot=0, sram_addr=0x4100, dram_addr=0x1000, size=2 * 2 * 2),
+        wait_dma(0x1),
+        Inst(op=Op.HALT),
+    ]
+    stats = sim.run(encode_program(prog))
+    assert stats.insts_executed > len(prog)
+
+    # Verify 2D load and gather
+    assert bytes(sim.sram[0:32]) == mat[:, :8].tobytes()
+    assert bytes(sim.sram[0x400 : 0x430]) == mat[[3, 1, 0]].tobytes()
+
+    # Verify 2-step causal conv bit-exact
+    st = np.zeros((8, 2), dtype=np.float32)
+    for _ in range(2):
+        win = np.concatenate([st, x_conv[:, None]], axis=1)
+        y_conv_ref = bf16_round(np.sum(win * w_conv, axis=1))
+        st = bf16_round(win[:, 1:])
+    assert np.array_equal(sim.sram_read_bf16(0x2200, (8,)), y_conv_ref)
+
+    # Verify 2-step SSM bit-exact
+    h = np.zeros((8,), dtype=np.float32)
+    for _ in range(2):
+        h = ssm_p[1] * h + ssm_p[2] * ssm_p[0]
+        y_ssm_ref = bf16_round(ssm_p[3] * h)
+    assert np.array_equal(sim.sram_read_bf16(0x3200, (8,)), y_ssm_ref)
+
+    # Verify MAXPOOL + DMA_STORE bit-exact
+    pool_ref = bf16_round(img.reshape(2, 2, 2, 2).max(axis=(1, 3)))
+    assert np.array_equal(sim.dram_read_bf16(0x1000, (2, 2)), pool_ref)
+
+
+def test_sim_full_real_transformer_layer_bit_exact() -> None:
+    """Week-2 exit gate: full real Transformer layer via 16-opcode binary ISA -> TileSim, bit-exact."""
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    assert hub.exists(), "Expected cached SmolLM-135M snapshot for real-weight layer verification"
+    snap = sorted(hub.iterdir())[0]
+    store = SafetensorsStore.open(snap)
+    g = build_transformer_layer_graph(store, layer_idx=0, linear_fmt="mx4")
+
+    d = g.config["hidden_size"]         # 576
+    n_h = g.config["num_attention_heads"]  # 9
+    n_kv = g.config["num_key_value_heads"] # 3
+    hd = g.config["head_dim"]           # 64
+    kv_dim = n_kv * hd                  # 192
+    inter = g.weights["gate_proj"].shape[0] # 1536
+    eps_pow = 5                         # 1e-5
+    eps = 10.0 ** (-eps_pow)
+
+    rng = np.random.default_rng(2026)
+    x = bf16_round((rng.standard_normal((1, d)) * 0.5).astype(np.float32))
+    # Single-token decode with a 4-token KV cache (3 cached + 1 current = 4 total)
+    seq_len = 4
+    pos = seq_len - 1
+    k_cache_prev = bf16_round((rng.standard_normal((n_kv, seq_len - 1, hd)) * 0.3).astype(np.float32))
+    v_cache_prev = bf16_round((rng.standard_normal((n_kv, seq_len - 1, hd)) * 0.3).astype(np.float32))
+
+    # Precompute RoPE [cos, sin] for current pos
+    inv_freq = 1.0 / (g.config["rope_theta"] ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
+    angles = pos * inv_freq
+    rope_cs = bf16_round(np.stack([np.cos(angles), np.sin(angles)], axis=0))
+    inv_sqrt_hd = bf16_round(np.array([1.0 / np.sqrt(hd)], dtype=np.float32))
+
+    # --- Place weights + inputs in DRAM ---
+    sim = TileSim(dram_mb=16, sram_kb=4096)
+    dram_ptr = 0
+    def alloc_dram_bytes(n: int) -> int:
+        nonlocal dram_ptr
+        addr = dram_ptr
+        dram_ptr = (dram_ptr + n + 63) & ~63
+        return addr
+
+    x_dram = alloc_dram_bytes(d * 2)
+    sim.dram_write_bf16(x_dram, x)
+    y_dram = alloc_dram_bytes(d * 2)
+
+    w_dram: dict[str, tuple[int, int]] = {}
+    for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+        raw = pack_blocks(g.weights[k])
+        addr = alloc_dram_bytes(len(raw))
+        sim.dram_write(addr, raw)
+        w_dram[k] = (addr, len(raw))
+
+    # Small norms, RoPE table, and scale placed in DRAM and DMA-loaded into SRAM
+    norm1_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm1_dram, g.weights["input_layernorm.weight"])
+    norm2_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm2_dram, g.weights["post_attention_layernorm.weight"])
+    rope_dram = alloc_dram_bytes(rope_cs.size * 2); sim.dram_write_bf16(rope_dram, rope_cs)
+    scale_dram = alloc_dram_bytes(2); sim.dram_write_bf16(scale_dram, inv_sqrt_hd)
+
+    # --- Static SRAM scratchpad map ---
+    S_X      = 0x00000
+    S_HNORM  = 0x01000
+    S_NORM1  = 0x02000
+    S_NORM2  = 0x03000
+    S_ROPE   = 0x04000
+    S_SCALE  = 0x04200
+    S_Q      = 0x05000
+    S_K      = 0x06000
+    S_V      = 0x07000
+    S_ATTN   = 0x08000
+    S_OOUT   = 0x09000
+    S_X1     = 0x0A000
+    S_H2     = 0x0B000
+    S_GATE   = 0x0C000
+    S_UP     = 0x0E000
+    S_MID    = 0x10000
+    S_MLPOUT = 0x12000
+    S_Y      = 0x13000
+    S_KCACHE = 0x20000  # [n_kv, seq_len, hd] BF16 (resident KV slice for attention)
+    S_VCACHE = 0x30000  # [n_kv, seq_len, hd] BF16 (transposed [n_kv, hd, seq_len] for MATMUL_BF16)
+    S_SCORES = 0x40000
+    S_WBUF   = 0x100000 # 1 MB+ weight streaming buffer in SRAM
+
+    # Seed previous KV cache entries in SRAM (for pos 0..seq_len-2)
+    for h_kv in range(n_kv):
+        sim.sram_write_bf16(S_KCACHE + h_kv * seq_len * hd * 2, k_cache_prev[h_kv])
+        # V stored per head as [hd, seq_len] for direct MATMUL_BF16(probs[1, L], V_T[hd, L]^T)
+        v_t = np.zeros((hd, seq_len), dtype=np.float32)
+        v_t[:, : seq_len - 1] = v_cache_prev[h_kv].T
+        sim.sram_write_bf16(S_VCACHE + h_kv * hd * seq_len * 2, v_t)
+
+    # --- Emit pure 16-opcode ISA program (ZERO host CPU ops) ---
+    prog: list[Inst] = [
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.BF16, sram_addr=S_X, dram_addr=x_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=1, fmt=FmtCode.BF16, sram_addr=S_NORM1, dram_addr=norm1_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=FmtCode.BF16, sram_addr=S_NORM2, dram_addr=norm2_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=3, fmt=FmtCode.BF16, sram_addr=S_ROPE, dram_addr=rope_dram, size=rope_cs.size * 2),
+        wait_dma(0xF),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.BF16, sram_addr=S_SCALE, dram_addr=scale_dram, size=2),
+        wait_dma(0x1),
+        # RMSNorm 1
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=S_HNORM, src0=S_X, src1=S_NORM1, dim0=1, dim1=d, dim2=eps_pow),
+        # Q, K, V projections (MX4)
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["q_proj"][0], size=w_dram["q_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_Q, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=d, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["k_proj"][0], size=w_dram["k_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_K, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=kv_dim, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["v_proj"][0], size=w_dram["v_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_V, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=kv_dim, dim2=d),
+        # RoPE on Q and K
+        Inst(op=Op.ROPE, dst=S_Q, src0=S_Q, src1=S_ROPE, dim0=n_h, dim1=hd, dim2=pos),
+        Inst(op=Op.ROPE, dst=S_K, src0=S_K, src1=S_ROPE, dim0=n_kv, dim1=hd, dim2=pos),
+    ]
+    # Append new K and V into resident KV cache slots using VEC COPY
+    for h_kv in range(n_kv):
+        k_dst = S_KCACHE + (h_kv * seq_len + pos) * hd * 2
+        prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=k_dst, src0=S_K + h_kv * hd * 2, dim0=1, dim1=hd))
+    # GQA Attention over all heads (using K_cache and V_cache_T in SRAM; for pos=3, copy new V via strided writes)
+    # Write new V into V_T[:, pos] via DMA_STORE -> DMA_LOAD_2D or exact 1-elem copies (kept in ISA!)
+    for h_kv in range(n_kv):
+        for j in range(hd):
+            v_src = S_V + (h_kv * hd + j) * 2
+            v_dst = S_VCACHE + (h_kv * hd * seq_len + j * seq_len + pos) * 2
+            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=v_dst, src0=v_src, dim0=1, dim1=1))
+    group = n_h // n_kv
+    for h in range(n_h):
+        h_kv = h // group
+        q_addr = S_Q + h * hd * 2
+        kc_addr = S_KCACHE + h_kv * seq_len * hd * 2
+        vc_addr = S_VCACHE + h_kv * hd * seq_len * 2
+        out_addr = S_ATTN + h * hd * 2
+        prog.extend([
+            Inst(op=Op.MATMUL_BF16, dst=S_SCORES, src0=q_addr, src1=kc_addr, dim0=1, dim1=seq_len, dim2=hd),
+            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=S_SCORES, src0=S_SCORES, src1=S_SCALE, dim0=1, dim1=seq_len),
+            Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=S_SCORES, src0=S_SCORES, dim0=1, dim1=seq_len),
+            Inst(op=Op.MATMUL_BF16, dst=out_addr, src0=S_SCORES, src1=vc_addr, dim0=1, dim1=hd, dim2=seq_len),
+        ])
+    # O_proj + Residual + RMSNorm2 + SwiGLU MLP + Residual + DMA_STORE + HALT
+    prog.extend([
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["o_proj"][0], size=w_dram["o_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_OOUT, src0=S_ATTN, src1=S_WBUF, dim0=1, dim1=d, dim2=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=S_X1, src0=S_X, src1=S_OOUT, dim0=1, dim1=d),
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=S_H2, src0=S_X1, src1=S_NORM2, dim0=1, dim1=d, dim2=eps_pow),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["gate_proj"][0], size=w_dram["gate_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_GATE, src0=S_H2, src1=S_WBUF, dim0=1, dim1=inter, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["up_proj"][0], size=w_dram["up_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_UP, src0=S_H2, src1=S_WBUF, dim0=1, dim1=inter, dim2=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=S_GATE, src0=S_GATE, dim0=1, dim1=inter),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=S_MID, src0=S_GATE, src1=S_UP, dim0=1, dim1=inter),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["down_proj"][0], size=w_dram["down_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_MLPOUT, src0=S_MID, src1=S_WBUF, dim0=1, dim1=d, dim2=inter),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=S_Y, src0=S_X1, src1=S_MLPOUT, dim0=1, dim1=d),
+        wait_comp(),
+        Inst(op=Op.DMA_STORE, slot=0, sram_addr=S_Y, dram_addr=y_dram, size=d * 2),
+        wait_dma(0x1),
+        Inst(op=Op.HALT),
+    ])
+
+    stats = sim.run(encode_program(prog))
+    y_sim = sim.dram_read_bf16(y_dram, (1, d))
+
+    # --- Independent golden NumPy reference for the exact quantized layer ---
+    def rmsnorm(v: np.ndarray, w: np.ndarray) -> np.ndarray:
+        return bf16_round(v / np.sqrt(np.mean(v * v, axis=-1, keepdims=True) + eps) * bf16_round(w))
+
+    def apply_rope(v: np.ndarray) -> np.ndarray:
+        half = hd // 2
+        return bf16_round(np.concatenate([v[:, :half] * rope_cs[0] - v[:, half:] * rope_cs[1], v[:, half:] * rope_cs[0] + v[:, :half] * rope_cs[1]], axis=-1))
+
+    h1 = rmsnorm(x, g.weights["input_layernorm.weight"])
+    q = apply_rope(matmul_golden(h1, g.weights["q_proj"]).reshape(n_h, hd))
+    k = apply_rope(matmul_golden(h1, g.weights["k_proj"]).reshape(n_kv, hd))
+    v = matmul_golden(h1, g.weights["v_proj"]).reshape(n_kv, hd)
+    k_all = np.concatenate([k_cache_prev, k[:, None, :]], axis=1)
+    v_all = np.concatenate([v_cache_prev, v[:, None, :]], axis=1)
+    attn_heads = []
+    for h in range(n_h):
+        h_kv = h // group
+        sc = bf16_round((q[h : h + 1] @ k_all[h_kv].T) * inv_sqrt_hd[0])
+        sc = bf16_round(np.exp(sc - np.max(sc)) / np.sum(np.exp(sc - np.max(sc))))
+        attn_heads.append(bf16_round(sc @ v_all[h_kv]))
+    attn_cat = np.concatenate(attn_heads, axis=-1)
+    x1 = bf16_round(x + matmul_golden(attn_cat, g.weights["o_proj"]))
+    h2 = rmsnorm(x1, g.weights["post_attention_layernorm.weight"])
+    gate = matmul_golden(h2, g.weights["gate_proj"])
+    up = matmul_golden(h2, g.weights["up_proj"])
+    silu = bf16_round(gate / (1.0 + np.exp(-gate)))
+    mid = bf16_round(silu * up)
+    y_ref = bf16_round(x1 + matmul_golden(mid, g.weights["down_proj"]))
+
+    assert np.array_equal(y_sim, y_ref), f"NOT BIT-EXACT! max diff = {np.max(np.abs(y_sim - y_ref))}"
+    assert stats.dma_bytes_read > 1_000_000 and stats.mac_ops > 3_000_000
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -235,6 +512,8 @@ def main() -> None:
         test_quant_block_pack_roundtrip,
         test_safetensors_and_gguf_loaders,
         test_real_cached_safetensors_ir,
+        test_sim_dma_state_pool_and_loop,
+        test_sim_full_real_transformer_layer_bit_exact,
     ]
     for fn in tests:
         fn()
