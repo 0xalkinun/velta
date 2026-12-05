@@ -900,6 +900,18 @@ def test_compile_hybrid_qwen35_multilayer() -> None:
     assert np.array_equal(outs[0], out0_again), "Non-deterministic hybrid reset/replay"
 
 
+def test_vla_robotics_pipeline_determinism() -> None:
+    """Chained Vision (Qwen3.5 ViT MX8) -> Hybrid Core -> 7-DoF Action Head hits 0-jitter & 0 bank conflicts."""
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+        return
+    from bench.vla_pipeline import run_vla_benchmark
+
+    res = run_vla_benchmark(n_layers=2, frames=2)
+    assert res["jitter_cyc"] == 0 and res["bank_conflicts"] == 0
+    assert res["bw_pct"] > 90.0 and res["p99_ms"] < 2.0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -926,6 +938,7 @@ def main() -> None:
         test_multitile_ring_noc_scaling_real_weights,
         test_compile_sparse_moe_top2_of_8_bit_exact,
         test_compile_hybrid_qwen35_multilayer,
+        test_vla_robotics_pipeline_determinism,
     ]
     for fn in tests:
         fn()

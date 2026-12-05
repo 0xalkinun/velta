@@ -24,14 +24,14 @@ velta/
 │   ├── mesh.py        # Multi-tile tensor-parallel sharding & Ring NoC AllReduce(SUM)
 │   ├── runtime.py     # Unified host runtime (SimBackend / VerilatorAXIBackend / FPGAMmioBackend)
 │   └── __main__.py    # CLI (`python3 -m velta run ...`)
-├── bench/             # Analytical roofline, RTX 3090 baseline & real-weight quant sweep
-└── test.py            # Fast end-to-end regression suite (24 tests)
+├── bench/             # Analytical roofline, RTX 3090 baseline, quant sweep Analytical roofline, RTX 3090 baseline & real-weight quant sweep VLA robotics pipeline
+└── test.py            # Fast end-to-end regression suite (25 tests)
 ```
 
 ## Quickstart
 
 ```bash
-# Run full regression suite (24 tests)
+# Run full regression suite (25 tests)
 python3 test.py
 
 # Run real Transformers, GGUF, or full 24-layer Hybrid SSMs (Qwen3.5-2B)
