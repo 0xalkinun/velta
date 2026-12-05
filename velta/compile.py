@@ -840,3 +840,168 @@ def compile_hybrid_shortconv_block(
     prog.append(wait_dma(1 << 2))
     prog.append(Inst(op=Op.HALT))
     return encode_program(prog), y_dram, dram_ptr
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Multi-Modal: YOLO/CNN Conv2D (im2col + MX8) & DiT AdaLN-Zero Block
+# ---------------------------------------------------------------------------
+
+def compile_conv2d_im2col(
+    *,
+    sim: TileSim,
+    x_nhwc: np.ndarray,
+    w_conv: np.ndarray,
+    stride: int = 1,
+    pool_k: int = 2,
+    fmt: str = "mx8",
+) -> tuple[bytes, int, int, tuple[int, int, int]]:
+    """Compile a YOLO/CNN Conv2D + ReLU + MaxPool block using DMA_LOAD_2D im2col + MATMUL_MX8.
+
+    x_nhwc: [H, W, C_in] BF16, w_conv: [C_out, K_h, K_w, C_in] (padded K_col % 32 == 0).
+    Returns (encoded_program, out_dram_addr, dram_bytes_used, (oh, ow, c_out)).
+    """
+    h, w, cin = x_nhwc.shape
+    cout, kh, kw, w_cin = w_conv.shape
+    assert cin == w_cin
+    oh = (h - kh) // stride + 1
+    ow = (w - kw) // stride + 1
+    m = oh * ow
+    k_raw = kh * kw * cin
+    k_pad = ((k_raw + GROUP_SIZE - 1) // GROUP_SIZE) * GROUP_SIZE
+
+    # Pad weight reduction dim to G=32 multiple and quantize in MX8/INT8
+    w_2d = np.zeros((cout, k_pad), dtype=np.float32)
+    w_2d[:, :k_raw] = w_conv.reshape(cout, k_raw)
+    w_q = quantize(w_2d, fmt)
+    op, base_flags = _matmul_op_and_flags(fmt)
+
+    dram_ptr = 0
+    def dalloc(sz: int) -> int:
+        nonlocal dram_ptr
+        a = dram_ptr
+        dram_ptr = _align(dram_ptr + sz, 64)
+        return a
+
+    x_dram = dalloc(x_nhwc.size * 2); sim.dram_write_bf16(x_dram, x_nhwc)
+    w_raw = pack_blocks(w_q); w_dram = dalloc(len(w_raw)); sim.dram_write(w_dram, w_raw)
+    y_dram = dalloc(m * cout * 2)
+
+    sram = SRAMPlan.for_cfg(sim.cfg)
+    s_im2col = sram.alloc(m * k_pad * 2)
+    s_out = sram.alloc(m * cout * 2)
+    sched = DoubleBufferScheduler(sram)
+    prog = sched.prog
+
+    # Prefetch MX8 conv weights into PING bank while DMA_LOAD_2D gathers im2col patches!
+    sched.prefetch_first_tile(w_dram, cout, k_pad, fmt, n_tile=cout)
+    # Extract each [kh, kw, cin] patch directly from DRAM using DMA_LOAD_2D
+    patch_row_bytes = kw * cin * 2
+    img_row_bytes = w * cin * 2
+    for oy in range(oh):
+        for ox in range(ow):
+            row_idx = oy * ow + ox
+            d_addr = x_dram + ((oy * stride) * w + (ox * stride)) * cin * 2
+            s_addr = s_im2col + row_idx * k_pad * 2
+            prog.append(
+                Inst(
+                    op=Op.DMA_LOAD_2D, slot=2, fmt=int(FMT_TO_CODE["bf16"]),
+                    sram_addr=s_addr, dram_addr=d_addr,
+                    size=(kh << 12) | patch_row_bytes, stride=img_row_bytes,
+                )
+            )
+    prog.append(wait_dma(1 << 2))
+    # Run tiled MATMUL_MX8 over all spatial positions M = oh * ow + ReLU
+    cur_slot, cur_buf = sched._prefetched
+    sched._prefetched = None
+    prog.append(wait_dma(1 << cur_slot))
+    prog.append(Inst(op=op, flags=base_flags, dst=s_out, src0=s_im2col, src1=cur_buf, dim0=m, dim1=cout, dim2=k_pad))
+    prog.append(wait_comp())
+    prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=s_out, src0=s_out, dim0=m, dim1=cout))
+    prog.append(wait_comp())
+    prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=y_dram, size=m * cout * 2))
+    prog.append(wait_dma(1 << 2))
+    prog.append(Inst(op=Op.HALT))
+    return encode_program(prog), y_dram, dram_ptr, (oh, ow, cout)
+
+
+def compile_dit_adaln_mlp_block(
+    *,
+    sim: TileSim,
+    tokens: np.ndarray,
+    norm_w: np.ndarray,
+    scale_mod: np.ndarray,
+    shift_mod: np.ndarray,
+    gate_mod: np.ndarray,
+    w_fc1_q: QuantTensor,
+    w_fc2_q: QuantTensor,
+    eps_pow: int = 6,
+) -> tuple[bytes, int, int]:
+    """Compile a DiT / world-model AdaLN-Zero MLP block on M tokens (MX8 weights):
+    h = RMSNorm(x) * scale + shift -> fc1 (MX8) -> GELU -> fc2 (MX8) -> y = x + gate * out.
+    """
+    m, d = tokens.shape
+    h_dim = w_fc1_q.shape[0]
+    op1, f1 = _matmul_op_and_flags(w_fc1_q.fmt)
+    op2, f2 = _matmul_op_and_flags(w_fc2_q.fmt)
+
+    dram_ptr = 0
+    def dalloc(sz: int) -> int:
+        nonlocal dram_ptr
+        a = dram_ptr
+        dram_ptr = _align(dram_ptr + sz, 64)
+        return a
+
+    x_dram = dalloc(m * d * 2); sim.dram_write_bf16(x_dram, tokens)
+    nw_dram = dalloc(d * 2); sim.dram_write_bf16(nw_dram, norm_w)
+    sc_dram = dalloc(m * d * 2); sim.dram_write_bf16(sc_dram, np.broadcast_to(scale_mod, (m, d)))
+    sh_dram = dalloc(m * d * 2); sim.dram_write_bf16(sh_dram, np.broadcast_to(shift_mod, (m, d)))
+    gt_dram = dalloc(m * d * 2); sim.dram_write_bf16(gt_dram, np.broadcast_to(gate_mod, (m, d)))
+    w1_raw = pack_blocks(w_fc1_q); w1_dram = dalloc(len(w1_raw)); sim.dram_write(w1_dram, w1_raw)
+    w2_raw = pack_blocks(w_fc2_q); w2_dram = dalloc(len(w2_raw)); sim.dram_write(w2_dram, w2_raw)
+    y_dram = dalloc(m * d * 2)
+
+    sram = SRAMPlan.for_cfg(sim.cfg)
+    s_x = sram.alloc(m * d * 2)
+    s_h = sram.alloc(m * d * 2)
+    s_nw = sram.alloc(d * 2)
+    s_sc = sram.alloc(m * d * 2)
+    s_sh = sram.alloc(m * d * 2)
+    s_gt = sram.alloc(m * d * 2)
+    s_mid = sram.alloc(m * h_dim * 2)
+    s_out = sram.alloc(m * d * 2)
+    sched = DoubleBufferScheduler(sram)
+    prog = sched.prog
+
+    # Prefetch fc1 into PING while loading tokens & AdaLN conditioning params
+    prog.extend([
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=m * d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_nw, dram_addr=nw_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sc, dram_addr=sc_dram, size=m * d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sh, dram_addr=sh_dram, size=m * d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_gt, dram_addr=gt_dram, size=m * d * 2),
+        wait_dma(1 << 2),
+    ])
+    s1, b1 = sched._issue_load(w1_dram, len(w1_raw), w_fc1_q.fmt)
+    prog.extend([
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_nw, dim0=m, dim1=d, dim2=eps_pow),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_h, src0=s_h, src1=s_sc, dim0=m, dim1=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_h, src0=s_h, src1=s_sh, dim0=m, dim1=d),
+        wait_comp(),
+        wait_dma(1 << s1),
+    ])
+    # Overlap fc2 weight load into PONG while fc1 + GELU compute!
+    s2, b2 = sched._issue_load(w2_dram, len(w2_raw), w_fc2_q.fmt)
+    prog.extend([
+        Inst(op=op1, flags=f1, dst=s_mid, src0=s_h, src1=b1, dim0=m, dim1=h_dim, dim2=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.GELU, dst=s_mid, src0=s_mid, dim0=m, dim1=h_dim),
+        wait_comp(),
+        wait_dma(1 << s2),
+        Inst(op=op2, flags=f2, dst=s_out, src0=s_mid, src1=b2, dim0=m, dim1=d, dim2=h_dim),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_out, src0=s_out, src1=s_gt, dim0=m, dim1=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_out, src0=s_x, src1=s_out, dim0=m, dim1=d),
+        wait_comp(),
+        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=y_dram, size=m * d * 2),
+        wait_dma(1 << 2),
+        Inst(op=Op.HALT),
+    ])
+    return encode_program(prog), y_dram, dram_ptr

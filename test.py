@@ -27,6 +27,8 @@ from velta.compile import (
     compile_hybrid_shortconv_block,
     compile_paged_kv_attention,
     compile_tiled_gemm,
+    compile_conv2d_im2col,
+    compile_dit_adaln_mlp_block,
     compile_vision_mlp_and_pool,
 )
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim, export_cosim_bundle, verify_cosim_bundle
@@ -657,6 +659,53 @@ def test_cosim_bundle_export_and_verify() -> None:
         assert manifest["sim_stats"]["bank_conflicts"] == 0
 
 
+def test_compile_yolo_conv2d_and_dit_adaln_bit_exact() -> None:
+    rng = np.random.default_rng(2027)
+    # 1. YOLO/CNN Conv2D 3x3 (H=6, W=6, Cin=4 -> Oh=4, Ow=4, Cout=16, MX8 via DMA_LOAD_2D im2col)
+    x_img = bf16_round((rng.standard_normal((6, 6, 4)) * 0.5).astype(np.float32))
+    w_conv = (rng.standard_normal((16, 3, 3, 4)) * 0.1).astype(np.float32)
+    sim_c = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog_c, y_c, _, (oh, ow, cout) = compile_conv2d_im2col(sim=sim_c, x_nhwc=x_img, w_conv=w_conv, fmt="mx8")
+    stats_c = sim_c.run(prog_c)
+    got_c = sim_c.dram_read_bf16(y_c, (oh * ow, cout))
+
+    # Golden Conv2D reference
+    k_raw = 3 * 3 * 4
+    w_2d = np.zeros((16, 64), dtype=np.float32); w_2d[:, :k_raw] = w_conv.reshape(16, k_raw)
+    w_q = quantize(w_2d, "mx8")
+    im2col = np.zeros((oh * ow, 64), dtype=np.float32)
+    for oy in range(oh):
+        for ox in range(ow):
+            im2col[oy * ow + ox, :k_raw] = x_img[oy : oy + 3, ox : ox + 3, :].ravel()
+    ref_c = bf16_round(np.maximum(matmul_golden(im2col, w_q), 0.0))
+    assert np.array_equal(got_c, ref_c), f"YOLO Conv2D mismatch: max={np.max(np.abs(got_c - ref_c))}"
+    assert stats_c.bank_conflicts == 0
+
+    # 2. DiT / World-Model AdaLN-Zero MLP block (M=16 latent tokens, d=64, h=128, MX8)
+    tok = bf16_round((rng.standard_normal((16, 64)) * 0.4).astype(np.float32))
+    nw = bf16_round((rng.standard_normal((64,)) * 0.2 + 1.0).astype(np.float32))
+    sc = bf16_round((rng.standard_normal((1, 64)) * 0.2 + 1.0).astype(np.float32))
+    sh = bf16_round((rng.standard_normal((1, 64)) * 0.1).astype(np.float32))
+    gt = bf16_round((rng.standard_normal((1, 64)) * 0.3).astype(np.float32))
+    w1_q = quantize((rng.standard_normal((128, 64)) * 0.1).astype(np.float32), "mx8")
+    w2_q = quantize((rng.standard_normal((64, 128)) * 0.1).astype(np.float32), "mx8")
+
+    sim_d = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog_d, y_d, _ = compile_dit_adaln_mlp_block(
+        sim=sim_d, tokens=tok, norm_w=nw, scale_mod=sc, shift_mod=sh, gate_mod=gt, w_fc1_q=w1_q, w_fc2_q=w2_q
+    )
+    stats_d = sim_d.run(prog_d)
+    got_d = sim_d.dram_read_bf16(y_d, (16, 64))
+
+    h = bf16_round(tok * (1.0 / np.sqrt(np.mean(tok * tok, axis=-1, keepdims=True) + 1e-6)) * nw)
+    h = bf16_round(bf16_round(h * sc) + sh)
+    mid = matmul_golden(h, w1_q)
+    mid = bf16_round(0.5 * mid * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (mid + 0.044715 * (mid ** 3)))))
+    out = bf16_round(tok + bf16_round(matmul_golden(mid, w2_q) * gt))
+    assert np.array_equal(got_d, out), f"DiT AdaLN mismatch: max={np.max(np.abs(got_d - out))}"
+    assert stats_d.bank_conflicts == 0 and stats_d.overlap_cycles > 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -678,6 +727,7 @@ def main() -> None:
         test_compile_paged_kv_gather_bit_exact,
         test_compile_real_vision_and_hybrid_ssm_blocks,
         test_cosim_bundle_export_and_verify,
+        test_compile_yolo_conv2d_and_dit_adaln_bit_exact,
     ]
     for fn in tests:
         fn()
