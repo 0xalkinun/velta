@@ -8,6 +8,7 @@ import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
 from velta.ir import GGUFStore, SafetensorsStore, build_transformer_layer_graph
+from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
 from velta.isa import (
     FmtCode,
     Inst,
@@ -810,6 +811,29 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
             assert np.array_equal(logits_sim, logits_rtl), f"GGUF Sim vs Verilator-AXI4 mismatch: max={np.max(np.abs(logits_sim - logits_rtl))}"
 
 
+def test_multitile_ring_noc_scaling_real_weights() -> None:
+    """Verify 1 -> 2 -> 4 -> 8 tile tensor-parallel scaling & accuracy on real Qwen3.5-2B MLP."""
+    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not hub.exists():
+        return
+    st = SafetensorsStore.open(sorted(hub.iterdir())[0])
+    w_g = st.load("model.language_model.layers.0.mlp.gate_proj.weight") # [6144, 2048]
+    w_u = st.load("model.language_model.layers.0.mlp.up_proj.weight")
+    w_d = st.load("model.language_model.layers.0.mlp.down_proj.weight")
+    rng = np.random.default_rng(1337)
+    x = bf16_round((rng.standard_normal((1, 2048)) * 0.3).astype(np.float32))
+
+    y1, s1 = run_sharded_swiglu_mlp(x=x, w_gate=w_g, w_up=w_u, w_down=w_d, mesh_cfg=MeshConfig(n_tiles=1))
+    assert s1.dram_bw_util_pct >= 90.0 and s1.bank_conflicts == 0
+    for nt in (2, 4, 8):
+        yt, st_t = run_sharded_swiglu_mlp(x=x, w_gate=w_g, w_up=w_u, w_down=w_d, mesh_cfg=MeshConfig(n_tiles=nt))
+        cos = float(np.dot(yt.ravel(), y1.ravel()) / (np.linalg.norm(yt) * np.linalg.norm(y1)))
+        assert cos > 0.99999, f"T={nt} cosine vs T=1 too low: {cos}"
+        speedup = s1.total_cycles / st_t.total_cycles
+        assert speedup >= nt * 0.88, f"T={nt} scaling {speedup:.2f}x < {nt*0.88:.2f}x"
+        assert st_t.dram_bw_util_pct >= 85.0 and st_t.bank_conflicts == 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -833,6 +857,7 @@ def main() -> None:
         test_cosim_bundle_export_and_verify,
         test_compile_yolo_conv2d_and_dit_adaln_bit_exact,
         test_fpga_mmio_backend_and_gguf_compiled_decode,
+        test_multitile_ring_noc_scaling_real_weights,
     ]
     for fn in tests:
         fn()

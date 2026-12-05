@@ -142,6 +142,8 @@ class Inst:
                 + (self.size & 0xFFFFFF).to_bytes(3, "little")
                 + (self.stride & 0xFFFFFF).to_bytes(3, "little")
             )
+        if not (0 <= self.dim0 <= 0xFFFF and 0 <= self.dim1 <= 0xFFF and 0 <= self.dim2 <= 0xFFF):
+            raise ValueError(f"ISA dim overflow for {self.op.name}: dim0={self.dim0}, dim1={self.dim1}, dim2={self.dim2}")
         b1 = (self.subop & 0xFF).to_bytes(1, "little")
         dims_12 = (self.dim1 & 0xFFF) | ((self.dim2 & 0xFFF) << 12)
         return (
