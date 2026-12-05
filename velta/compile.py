@@ -254,6 +254,8 @@ def compile_tiled_gemm(
             cur_slot, cur_buf = sched._issue_load(w_addr0, w_sz0, fmt)
             for ki, k0 in enumerate(k_steps):
                 tk = min(k_tile, k - k0)
+                if ki > 0:
+                    sched.prog.append(wait_comp())
                 # Load A[m0:m0+tm, k0:k0+tk] via 2D DMA into activation bank
                 sched.prog.append(
                     Inst(
@@ -726,6 +728,8 @@ def compile_vision_mlp_and_pool(
         cur_slot, cur_buf = sched._issue_load(w0_a, w0_sz, w_fc1_q.fmt)
         for ki, k0 in enumerate(k_steps):
             tk = min(k_tile, k - k0)
+            if ki > 0:
+                sched.prog.append(wait_comp())
             sched.prog.append(
                 Inst(
                     op=Op.DMA_LOAD_2D, slot=2, fmt=int(FMT_TO_CODE["bf16"]),
