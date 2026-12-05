@@ -1,0 +1,256 @@
+"""Unified host runtime for Velta with pluggable execution backends.
+
+Supports three drop-in backends behind one minimal interface:
+  - SimBackend          : cycle-accurate Python TileSim [sim]
+  - VerilatorAXIBackend : live Vvelta_axi_top RTL over AXI4-Lite + 1KB AXI4-MM [verilator-axi4]
+  - FPGAMmioBackend     : Linux mmap AXI4-Lite + DDR4/HBM driver for Zynq/Kria/Alveo [fpga]
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import mmap
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import numpy as np
+
+from velta.quant import QuantTensor, bf16_bits_to_fp32, fp32_to_bf16_bits, pack_blocks
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim
+
+# Frozen AXI4-Lite register map (matches velta-rtl/rtl/velta_axi_top.sv)
+REG_CTRL           = 0x00
+REG_STATUS         = 0x04
+REG_CYCLE_COUNT    = 0x08
+REG_INST_COUNT     = 0x0C
+REG_DMA_BUSY_CYC   = 0x10
+REG_MAC_BUSY_CYC   = 0x14
+REG_VEC_BUSY_CYC   = 0x18
+REG_OVERLAP_CYC    = 0x1C
+REG_BANK_CONFLICTS = 0x20
+REG_AXI_RD_BEATS   = 0x24
+REG_AXI_RD_BURSTS  = 0x28
+REG_IMEM_WR_PC     = 0x30
+REG_IMEM_W0        = 0x34
+REG_IMEM_W1        = 0x38
+REG_IMEM_W2        = 0x3C
+REG_IMEM_W3        = 0x40
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    """Provenance-tagged execution telemetry returned by any VeltaBackend."""
+
+    tag: str
+    cycles: int
+    insts: int
+    dma_cycles: int = 0
+    overlap_cycles: int = 0
+    bank_conflicts: int = 0
+    eff_dram_bw_gbs: float = 0.0
+    dram_bw_util_pct: float = 0.0
+    energy_mj: float = 0.0
+    axi_bursts: int = 0
+    axi_avg_beats: float = 0.0
+
+
+class VeltaBackend:
+    """Minimal device abstraction shared across simulator, Verilator, and live FPGA."""
+
+    cfg: TileConfig
+    tag: str
+
+    def write_dram(self, addr: int, data: bytes) -> None:
+        raise NotImplementedError
+
+    def read_dram(self, addr: int, size: int) -> bytes:
+        raise NotImplementedError
+
+    def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        raise NotImplementedError
+
+    def write_bf16(self, addr: int, arr: np.ndarray) -> int:
+        raw = np.ascontiguousarray(fp32_to_bf16_bits(arr), dtype="<u2").tobytes()
+        self.write_dram(addr, raw)
+        return len(raw)
+
+    def read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
+        nbytes = int(np.prod(shape)) * 2
+        raw = self.read_dram(addr, nbytes)
+        bits = np.frombuffer(raw, dtype="<u2").reshape(shape).copy()
+        return bf16_bits_to_fp32(bits)
+
+    def write_quant(self, addr: int, q: QuantTensor) -> int:
+        raw = pack_blocks(q)
+        self.write_dram(addr, raw)
+        return len(raw)
+
+
+class SimBackend(VeltaBackend):
+    """Cycle-accurate Python TileSim backend [sim]."""
+
+    def __init__(self, dram_mb: int = 256, cfg: TileConfig = EDGE_LPDDR5X_CFG):
+        self.cfg = cfg
+        self.tag = "[sim]"
+        self.sim = TileSim(dram_mb=dram_mb, cfg=cfg)
+        self.last_sim_stats = None
+
+    def write_dram(self, addr: int, data: bytes) -> None:
+        self.sim.dram_write(addr, data)
+
+    def read_dram(self, addr: int, size: int) -> bytes:
+        return bytes(self.sim.dram[addr : addr + size])
+
+    def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        st = self.sim.run(program)
+        self.last_sim_stats = st
+        return ExecResult(
+            tag=self.tag,
+            cycles=st.total_cycles,
+            insts=st.insts_executed,
+            dma_cycles=st.dma_busy_cycles,
+            overlap_cycles=st.overlap_cycles,
+            bank_conflicts=st.bank_conflicts,
+            eff_dram_bw_gbs=st.eff_dram_bw_gbs,
+            dram_bw_util_pct=st.dram_bw_util_pct,
+            energy_mj=st.energy_mj,
+        )
+
+
+class VerilatorAXIBackend(VeltaBackend):
+    """Drives the compiled velta-rtl AXI4-Lite + 1KB AXI4-MM Verilator binary [verilator-axi4]."""
+
+    _TELEM_RE = re.compile(
+        r"cycles=(\d+)\s+insts=(\d+)\s+dma_cyc=(\d+)\s+overlap=(\d+)\s+"
+        r"bursts=(\d+)\s+avg_beats=([\d.]+)\s+bank_conflicts=(\d+)"
+    )
+
+    def __init__(
+        self,
+        axi_bin: str | Path | None = None,
+        *,
+        dram_mb: int = 128,
+        cfg: TileConfig = FPGA_DDR4_CFG,
+    ):
+        self.cfg = cfg
+        self.tag = "[verilator-axi4]"
+        default_bin = Path(__file__).resolve().parent.parent.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+        self.axi_bin = Path(axi_bin) if axi_bin is not None else default_bin
+        if not self.axi_bin.exists():
+            raise FileNotFoundError(f"Verilator AXI4 binary not found: {self.axi_bin} (run `make build` in velta-rtl)")
+        self.dram = bytearray(dram_mb * 1024 * 1024)
+
+    def write_dram(self, addr: int, data: bytes) -> None:
+        self.dram[addr : addr + len(data)] = data
+
+    def read_dram(self, addr: int, size: int) -> bytes:
+        return bytes(self.dram[addr : addr + size])
+
+    def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "program.vbin").write_bytes(program)
+            (tdir / "dram_init.bin").write_bytes(self.dram[:dram_used])
+            res = subprocess.run([str(self.axi_bin), td], capture_output=True, text=True, check=True)
+            out_dram = (tdir / "dram_rtl.bin").read_bytes()
+            self.dram[: len(out_dram)] = out_dram
+            m = self._TELEM_RE.search(res.stdout)
+            if not m:
+                raise RuntimeError(f"Unexpected Verilator AXI4 output: {res.stdout!r}")
+            cyc, insts, dma_c, ov, bursts, avg_b, bc = (
+                int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                int(m.group(4)), int(m.group(5)), float(m.group(6)), int(m.group(7)),
+            )
+            return ExecResult(
+                tag=self.tag,
+                cycles=cyc,
+                insts=insts,
+                dma_cycles=dma_c,
+                overlap_cycles=ov,
+                bank_conflicts=bc,
+                axi_bursts=bursts,
+                axi_avg_beats=avg_b,
+            )
+
+
+class FPGAMmioBackend(VeltaBackend):
+    """Production Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM FPGA bitstreams [fpga].
+
+    Works out-of-the-box with Zynq/Kria UIO (`/dev/uio0`) + reserved DDR4 buffer or
+    PCIe XDMA BAR (`/dev/xdma0_user`), plus mmap-backed files for host unit tests.
+    """
+
+    def __init__(
+        self,
+        ctrl_path: str | Path,
+        dram_path: str | Path,
+        *,
+        ctrl_size: int = 4096,
+        dram_size: int = 64 * 1024 * 1024,
+        dram_offset: int = 0,
+        cfg: TileConfig = FPGA_DDR4_CFG,
+    ):
+        self.cfg = cfg
+        self.tag = "[fpga]"
+        self._ctrl_fd = os.open(str(ctrl_path), os.O_RDWR | os.O_SYNC)
+        self._dram_fd = os.open(str(dram_path), os.O_RDWR | os.O_SYNC)
+        self._ctrl_mm = mmap.mmap(self._ctrl_fd, ctrl_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        self._dram_mm = mmap.mmap(
+            self._dram_fd, dram_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=dram_offset
+        )
+
+    def close(self) -> None:
+        self._ctrl_mm.close()
+        self._dram_mm.close()
+        os.close(self._ctrl_fd)
+        os.close(self._dram_fd)
+
+    def _reg_w(self, off: int, val: int) -> None:
+        self._ctrl_mm[off : off + 4] = struct.pack("<I", val & 0xFFFFFFFF)
+
+    def _reg_r(self, off: int) -> int:
+        return struct.unpack("<I", self._ctrl_mm[off : off + 4])[0]
+
+    def write_dram(self, addr: int, data: bytes) -> None:
+        self._dram_mm[addr : addr + len(data)] = data
+
+    def read_dram(self, addr: int, size: int) -> bytes:
+        return bytes(self._dram_mm[addr : addr + size])
+
+    def load_program(self, program: bytes) -> None:
+        if len(program) % 16 != 0:
+            raise ValueError("Program length must be a multiple of 16 bytes")
+        self._reg_w(REG_IMEM_WR_PC, 0)
+        for i in range(0, len(program), 16):
+            w0, w1, w2, w3 = struct.unpack("<IIII", program[i : i + 16])
+            self._reg_w(REG_IMEM_W0, w0)
+            self._reg_w(REG_IMEM_W1, w1)
+            self._reg_w(REG_IMEM_W2, w2)
+            self._reg_w(REG_IMEM_W3, w3)
+
+    def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        self._reg_w(REG_CTRL, 0x2)  # soft reset tile
+        self.load_program(program)
+        self._reg_w(REG_CTRL, 0x1)  # start pulse
+        while (self._reg_r(REG_STATUS) & 0x1) == 0:
+            pass
+        cyc = self._reg_r(REG_CYCLE_COUNT)
+        insts = self._reg_r(REG_INST_COUNT)
+        dma_c = self._reg_r(REG_DMA_BUSY_CYC)
+        ov = self._reg_r(REG_OVERLAP_CYC)
+        bc = self._reg_r(REG_BANK_CONFLICTS)
+        beats = self._reg_r(REG_AXI_RD_BEATS)
+        bursts = self._reg_r(REG_AXI_RD_BURSTS)
+        return ExecResult(
+            tag=self.tag,
+            cycles=cyc,
+            insts=insts,
+            dma_cycles=dma_c,
+            overlap_cycles=ov,
+            bank_conflicts=bc,
+            axi_bursts=bursts,
+            axi_avg_beats=(beats / bursts) if bursts else 0.0,
+        )

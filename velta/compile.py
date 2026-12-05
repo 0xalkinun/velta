@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import numpy as np
 
-from velta.ir import SafetensorsStore, default_weight_fmt
+from velta.ir import GGUFStore, SafetensorsStore, default_weight_fmt
 from velta.isa import (
     FMT_TO_CODE,
     Inst,
@@ -26,6 +26,7 @@ from velta.isa import (
     wait_dma,
 )
 from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor, bf16_round, pack_blocks, quantize
+from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import EDGE_LPDDR5X_CFG, SimStats, TileConfig, TileSim
 
 
@@ -338,17 +339,43 @@ class CompiledTransformer:
 
     def __init__(
         self,
-        store: SafetensorsStore,
+        store: SafetensorsStore | GGUFStore,
         *,
         cfg: TileConfig = EDGE_LPDDR5X_CFG,
+        backend: VeltaBackend | None = None,
         linear_fmt: str = "mx4",
         head_fmt: str = "mx8",
         max_ctx: int = 128,
         n_layers: int | None = None,
         n_tile: int = 256,
     ):
-        self.cfg = cfg
-        self.mc = store.config
+        self.backend: VeltaBackend = backend if backend is not None else SimBackend(dram_mb=256, cfg=cfg)
+        self.cfg = self.backend.cfg
+        self.sim = self.backend.sim if isinstance(self.backend, SimBackend) else None
+        is_gguf = isinstance(store, GGUFStore)
+
+        if is_gguf:
+            md = store.metadata
+            arch = str(md.get("general.architecture", "llama"))
+            self.mc = {
+                "hidden_size": int(md[f"{arch}.embedding_length"]),
+                "num_hidden_layers": int(md[f"{arch}.block_count"]),
+                "num_attention_heads": int(md[f"{arch}.attention.head_count"]),
+                "num_key_value_heads": int(md.get(f"{arch}.attention.head_count_kv", md[f"{arch}.attention.head_count"])),
+                "intermediate_size": int(md[f"{arch}.feed_forward_length"]),
+                "rms_norm_eps": float(md.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5)),
+                "rope_theta": float(md.get(f"{arch}.rope.freq_base", 10000.0)),
+            }
+            emb = store.load("token_embd.weight")
+            self.mc["vocab_size"] = int(emb.shape[0])
+            lm_w = store.load("output.weight") if "output.weight" in store.keys() else emb
+            final_norm = store.load("output_norm.weight")
+        else:
+            self.mc = store.config
+            emb = store.load("model.embed_tokens.weight")
+            lm_w = store.load("lm_head.weight") if "lm_head.weight" in store else emb
+            final_norm = store.load("model.norm.weight")
+
         self.d = int(self.mc["hidden_size"])
         self.n_layers = int(n_layers if n_layers is not None else self.mc["num_hidden_layers"])
         self.n_h = int(self.mc["num_attention_heads"])
@@ -361,19 +388,13 @@ class CompiledTransformer:
         self.rope_theta = float(self.mc.get("rope_theta", 10000.0))
         self.max_ctx = max_ctx
         self.n_tile = n_tile
-
-        # Size DRAM generously for packed weights + embeddings + KV cache
-        self.sim = TileSim(dram_mb=256, cfg=cfg)
         self._dram_ptr = 0
 
-        # Embeddings (host lookup table or DRAM) + quantized lm_head
-        emb = store.load("model.embed_tokens.weight")
         self.embed_table = bf16_round(emb)
-        lm_w = store.load("lm_head.weight") if "lm_head.weight" in store else emb
         self.head_fmt = head_fmt
         self.lm_head_q = quantize(lm_w, head_fmt)
         self.lm_head_dram = self._write_quant(self.lm_head_q)
-        self.final_norm_dram = self._write_bf16(store.load("model.norm.weight"))
+        self.final_norm_dram = self._write_bf16(final_norm)
 
         # Precompute RoPE [max_ctx, 2, hd//2] in DRAM
         inv_freq = 1.0 / (self.rope_theta ** (np.arange(0, self.hd, 2, dtype=np.float32) / self.hd))
@@ -391,24 +412,33 @@ class CompiledTransformer:
         self.layers: list[CompiledLayerAddr] = []
         self.quant_weights: list[dict[str, QuantTensor | np.ndarray]] = []
         for li in range(self.n_layers):
-            pfx = f"model.layers.{li}"
             wdict: dict[str, QuantTensor | np.ndarray] = {}
-            n1 = store.load(f"{pfx}.input_layernorm.weight")
-            n2 = store.load(f"{pfx}.post_attention_layernorm.weight")
+            if is_gguf:
+                pfx = f"blk.{li}"
+                n1 = store.load(f"{pfx}.attn_norm.weight")
+                n2 = store.load(f"{pfx}.ffn_norm.weight")
+                proj_names = [
+                    ("q_proj", "attn_q.weight"), ("k_proj", "attn_k.weight"),
+                    ("v_proj", "attn_v.weight"), ("o_proj", "attn_output.weight"),
+                    ("gate_proj", "ffn_gate.weight"), ("up_proj", "ffn_up.weight"),
+                    ("down_proj", "ffn_down.weight"),
+                ]
+            else:
+                pfx = f"model.layers.{li}"
+                n1 = store.load(f"{pfx}.input_layernorm.weight")
+                n2 = store.load(f"{pfx}.post_attention_layernorm.weight")
+                proj_names = [
+                    ("q_proj", "self_attn.q_proj.weight"), ("k_proj", "self_attn.k_proj.weight"),
+                    ("v_proj", "self_attn.v_proj.weight"), ("o_proj", "self_attn.o_proj.weight"),
+                    ("gate_proj", "mlp.gate_proj.weight"), ("up_proj", "mlp.up_proj.weight"),
+                    ("down_proj", "mlp.down_proj.weight"),
+                ]
             wdict["norm1"] = n1
             wdict["norm2"] = n2
 
             fmts: dict[str, str] = {}
             addrs: dict[str, int] = {}
-            for short, sub in [
-                ("q_proj", "self_attn.q_proj.weight"),
-                ("k_proj", "self_attn.k_proj.weight"),
-                ("v_proj", "self_attn.v_proj.weight"),
-                ("o_proj", "self_attn.o_proj.weight"),
-                ("gate_proj", "mlp.gate_proj.weight"),
-                ("up_proj", "mlp.up_proj.weight"),
-                ("down_proj", "mlp.down_proj.weight"),
-            ]:
+            for short, sub in proj_names:
                 w = store.load(f"{pfx}.{sub}")
                 fmt = default_weight_fmt(short, w.shape, linear_fmt=linear_fmt)
                 q = quantize(w, fmt)
@@ -446,13 +476,13 @@ class CompiledTransformer:
 
     def _write_bf16(self, arr: np.ndarray) -> int:
         addr = self._alloc_dram(arr.size * 2)
-        self.sim.dram_write_bf16(addr, arr)
+        self.backend.write_bf16(addr, arr)
         return addr
 
     def _write_quant(self, q: QuantTensor) -> int:
         raw = pack_blocks(q)
         addr = self._alloc_dram(len(raw))
-        self.sim.dram_write(addr, raw)
+        self.backend.write_dram(addr, raw)
         return addr
 
     def compile_decode_step(self, pos: int) -> bytes:
@@ -578,11 +608,11 @@ class CompiledTransformer:
             )
             prog.append(wait_comp())
             prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_o, dim0=1, dim1=d))
+            prog.append(wait_comp())
 
         # Final RMSNorm + MX8 lm_head -> DMA_STORE logits -> HALT
         prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_n1, dram_addr=self.final_norm_dram, size=d * 2))
         prog.append(wait_dma(1 << 2))
-        prog.append(wait_comp())
         prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_n1, dim0=1, dim1=d, dim2=self.eps_pow))
         prog.append(wait_comp())
         sched.emit_linear_decode(
@@ -594,13 +624,19 @@ class CompiledTransformer:
         prog.append(Inst(op=Op.HALT))
         return encode_program(prog)
 
-    def run_token(self, token_id: int, pos: int) -> tuple[np.ndarray, SimStats]:
-        """Run one full autoregressive decode step on TileSim and return (logits, stats)."""
-        self.sim.dram_write_bf16(self.x_dram, self.embed_table[token_id : token_id + 1])
+    def run_token_exec(self, token_id: int, pos: int) -> tuple[np.ndarray, ExecResult]:
+        """Run one full decode step through the active VeltaBackend (sim / verilator-axi4 / fpga)."""
+        self.backend.write_bf16(self.x_dram, self.embed_table[token_id : token_id + 1])
         prog = self.compile_decode_step(pos)
-        stats = self.sim.run(prog)
-        logits = self.sim.dram_read_bf16(self.logits_dram, (self.vocab,))
-        return logits, stats
+        res = self.backend.execute(prog, self.dram_used_bytes)
+        logits = self.backend.read_bf16(self.logits_dram, (self.vocab,))
+        return logits, res
+
+    def run_token(self, token_id: int, pos: int) -> tuple[np.ndarray, SimStats]:
+        """Run one full autoregressive decode step on SimBackend and return (logits, SimStats)."""
+        logits, _ = self.run_token_exec(token_id, pos)
+        assert isinstance(self.backend, SimBackend) and self.backend.last_sim_stats is not None
+        return logits, self.backend.last_sim_stats
 
 
 # ---------------------------------------------------------------------------

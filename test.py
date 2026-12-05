@@ -31,6 +31,14 @@ from velta.compile import (
     compile_dit_adaln_mlp_block,
     compile_vision_mlp_and_pool,
 )
+from velta.runtime import (
+    FPGAMmioBackend,
+    REG_CYCLE_COUNT,
+    REG_IMEM_W3,
+    REG_STATUS,
+    SimBackend,
+    VerilatorAXIBackend,
+)
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim, export_cosim_bundle, verify_cosim_bundle
 from velta.quant import (
     BLOCK_NBYTES,
@@ -706,6 +714,102 @@ def test_compile_yolo_conv2d_and_dit_adaln_bit_exact() -> None:
     assert stats_d.bank_conflicts == 0 and stats_d.overlap_cycles > 0
 
 
+def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
+    """Verify FPGAMmioBackend register map via mmap file + end-to-end GGUF CompiledTransformer."""
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        # 1. Test FPGAMmioBackend mmap register offsets & IMEM loader
+        ctrl_f = tdp / "ctrl.bin"
+        dram_f = tdp / "dram.bin"
+        ctrl_f.write_bytes(b"\x00" * 4096)
+        dram_f.write_bytes(b"\x00" * 65536)
+        fpga = FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536)
+        try:
+            # Pre-populate STATUS.halted=1 and CYCLE_COUNT=12345 to test execute() readback
+            fpga._reg_w(REG_STATUS, 1)
+            fpga._reg_w(REG_CYCLE_COUNT, 12345)
+            payload = b"VeltaFPGA!!"
+            fpga.write_dram(64, payload)
+            assert fpga.read_dram(64, len(payload)) == payload
+            prog = encode_program([Inst(op=Op.HALT)])
+            res = fpga.execute(prog, 128)
+            assert res.tag == "[fpga]" and res.cycles == 12345
+            assert fpga._reg_r(REG_IMEM_W3) == struct.unpack("<I", prog[12:16])[0]
+        finally:
+            fpga.close()
+
+        # 2. Test end-to-end GGUF v3 -> CompiledTransformer -> SimBackend decode
+        rng = np.random.default_rng(88)
+        d, inter, vocab, nh, nkv = 64, 128, 32, 2, 2
+        tensors = {
+            "token_embd.weight": (rng.standard_normal((vocab, d)) * 0.2).astype(np.float32),
+            "output_norm.weight": np.ones((d,), dtype=np.float32),
+            "blk.0.attn_norm.weight": np.ones((d,), dtype=np.float32),
+            "blk.0.ffn_norm.weight": np.ones((d,), dtype=np.float32),
+            "blk.0.attn_q.weight": (rng.standard_normal((d, d)) * 0.1).astype(np.float32),
+            "blk.0.attn_k.weight": (rng.standard_normal((d, d)) * 0.1).astype(np.float32),
+            "blk.0.attn_v.weight": (rng.standard_normal((d, d)) * 0.1).astype(np.float32),
+            "blk.0.attn_output.weight": (rng.standard_normal((d, d)) * 0.1).astype(np.float32),
+            "blk.0.ffn_gate.weight": (rng.standard_normal((inter, d)) * 0.1).astype(np.float32),
+            "blk.0.ffn_up.weight": (rng.standard_normal((inter, d)) * 0.1).astype(np.float32),
+            "blk.0.ffn_down.weight": (rng.standard_normal((d, inter)) * 0.1).astype(np.float32),
+        }
+        kv_meta = [
+            ("general.architecture", 8, "llama"),
+            ("general.alignment", 4, 32),
+            ("llama.embedding_length", 4, d),
+            ("llama.block_count", 4, 1),
+            ("llama.attention.head_count", 4, nh),
+            ("llama.attention.head_count_kv", 4, nkv),
+            ("llama.feed_forward_length", 4, inter),
+        ]
+        gguf_f = tdp / "mini.gguf"
+        raw_blobs: list[bytes] = []
+        offsets: list[tuple[str, tuple[int, ...], int]] = []
+        off = 0
+        for name, arr in tensors.items():
+            raw = arr.astype("<f4").tobytes()
+            offsets.append((name, arr.shape, off))
+            raw_blobs.append(raw)
+            off += len(raw)
+        with gguf_f.open("wb") as f:
+            f.write(b"GGUF")
+            f.write(struct.pack("<IQQ", 3, len(tensors), len(kv_meta)))
+            for k, vt, v in kv_meta:
+                kb = k.encode("utf-8")
+                f.write(struct.pack("<Q", len(kb)) + kb + struct.pack("<I", vt))
+                if vt == 8:
+                    vb = v.encode("utf-8")
+                    f.write(struct.pack("<Q", len(vb)) + vb)
+                else:
+                    f.write(struct.pack("<I", v))
+            for name, shape, toff in offsets:
+                nb = name.encode("utf-8")
+                dims_rev = tuple(reversed(shape))
+                f.write(struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(dims_rev)))
+                f.write(struct.pack(f"<{len(dims_rev)}Q", *dims_rev))
+                f.write(struct.pack("<IQ", 0, toff))  # F32
+            pad = (32 - (f.tell() % 32)) % 32
+            f.write(b"\x00" * pad)
+            for b in raw_blobs:
+                f.write(b)
+
+        gg = GGUFStore.open(gguf_f)
+        cm_sim = CompiledTransformer(gg, backend=SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG), linear_fmt="mx4", head_fmt="mx8", max_ctx=8)
+        logits_sim, res_sim = cm_sim.run_token_exec(3, pos=0)
+        assert logits_sim.shape == (vocab,) and res_sim.tag == "[sim]" and res_sim.cycles > 0
+
+        # 3. Opportunistically cross-check VerilatorAXIBackend bit-exact against SimBackend!
+        axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+        if axi_bin.exists():
+            cm_rtl = CompiledTransformer(
+                gg, backend=VerilatorAXIBackend(axi_bin, dram_mb=4, cfg=FPGA_DDR4_CFG), linear_fmt="mx4", head_fmt="mx8", max_ctx=8
+            )
+            logits_rtl, res_rtl = cm_rtl.run_token_exec(3, pos=0)
+            assert res_rtl.tag == "[verilator-axi4]" and res_rtl.bank_conflicts == 0
+            assert np.array_equal(logits_sim, logits_rtl), f"GGUF Sim vs Verilator-AXI4 mismatch: max={np.max(np.abs(logits_sim - logits_rtl))}"
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -728,6 +832,7 @@ def main() -> None:
         test_compile_real_vision_and_hybrid_ssm_blocks,
         test_cosim_bundle_export_and_verify,
         test_compile_yolo_conv2d_and_dit_adaln_bit_exact,
+        test_fpga_mmio_backend_and_gguf_compiled_decode,
     ]
     for fn in tests:
         fn()
