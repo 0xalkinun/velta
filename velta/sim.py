@@ -18,6 +18,7 @@ from velta.isa import (
     MM_ACCUMULATE,
     MM_OUT_FP32,
     MM_SUBFMT_ALT,
+    MM_TRANSPOSE_B,
     Op,
     PoolOp,
     ReduceOp,
@@ -352,8 +353,12 @@ class TileSim:
 
         a = self.sram_read_bf16(inst.src0, (m, k))
         w_nbytes = (n * k * 2) if fmt == "bf16" else ((n * k) // GROUP_SIZE) * BLOCK_NBYTES[fmt]
-        w_q = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
-        out = matmul_golden(a, w_q, out_bf16=False)
+        if fmt == "bf16" and (inst.flags & MM_TRANSPOSE_B):
+            b = self.sram_read_bf16(inst.src1, (k, n))
+            out = a @ b
+        else:
+            w_q = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
+            out = matmul_golden(a, w_q, out_bf16=False)
 
         if inst.flags & MM_ACCUMULATE:
             out = out + self.sram_read_fp32(inst.dst, (m, n))
