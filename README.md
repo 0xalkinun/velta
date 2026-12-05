@@ -13,12 +13,14 @@ Open software stack (`Apache-2.0`) for **Velta**, a compiler-first on-device AI 
 
 ```text
 velta/
-├── docs/isa.md        # Minimal ISA & memory-model specification
+├── docs/isa.md        # Frozen v0.1 16-opcode ISA & memory-model spec
 ├── velta/
+│   ├── isa.py         # 16-opcode 128-bit binary instruction encoder/decoder
 │   ├── quant.py       # G=32 MX4/INT4/MX8/BF16 block quantizer & golden math
 │   ├── ir.py          # Minimal tensor graph IR (safetensors / GGUF loaders)
 │   ├── compile.py     # Tiling, SRAM allocation, double-buffered DMA scheduler
-│   └── sim.py         # Bit-exact functional + cycle-accurate simulator
+│   └── sim.py         # Bit-exact functional + cycle-accurate sim & co-sim exporter
+├── bench/             # Analytical roofline, RTX 3090 baseline & real-weight quant sweep
 └── test.py            # Fast end-to-end regression suite
 ```
 

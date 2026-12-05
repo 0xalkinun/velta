@@ -1,6 +1,6 @@
-# Velta ISA & Memory Model Specification (v0.1 — Draft)
+# Velta ISA & Memory Model Specification (v0.1-frozen)
 
-Status: **Draft** (locks to `v0.1-frozen` at the end of Phase 2).
+Status: **`v0.1-frozen`** — verified bit-exact across LLM decode, prefill GEMM, paged KV gather, real hybrid short-conv/SSM, and real ViT vision blocks.
 
 ## 1. Tile Architecture
 
@@ -55,4 +55,13 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 - [x] Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`)
 - [x] SRAM bank geometry, 64B alignment, and bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`)
 - [x] Formal cycle semantics for `WAIT_DMA` / `WAIT_COMP` and async overlap (`TileSim` in `velta/sim.py`)
-- [ ] Golden co-sim trace format consumed by `velta-rtl`
+- [x] Golden co-sim bundle format (`program.vbin`, `dram_init.bin`, `dram_golden.bin`, `manifest.json`) via `export_cosim_bundle` in `velta/sim.py`
+
+## 5. Golden Co-Sim Bundle Contract (`velta-rtl`)
+
+`velta.sim.export_cosim_bundle(...)` emits a deterministic directory bundle consumed directly by `velta-rtl/tb/` Verilator harnesses:
+
+- `program.vbin` — `N * 16` bytes little-endian 128-bit binary instruction stream.
+- `dram_init.bin` — exact initial DRAM byte image `[0..dram_bytes)`.
+- `dram_golden.bin` — exact post-`HALT` DRAM byte image `[0..dram_bytes)`.
+- `manifest.json` — `isa_version` (`"v0.1-frozen"`), `tile_cfg`, output tensor byte slices, and `[sim]` reference stats.
