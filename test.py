@@ -110,6 +110,14 @@ def test_roofline_analytical_invariants() -> None:
             assert r["tok_s"] > 0 and r["mem_bound"] == 1.0, (dev.name, model.name, r)
 
 
+def test_quant_sweep_torch_parity() -> None:
+    try:
+        from bench.quant_sweep import verify_torch_matches_golden
+    except ImportError:
+        return
+    verify_torch_matches_golden()
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -119,6 +127,7 @@ def main() -> None:
         test_mx4_exact_grid_roundtrip,
         test_quant_accuracy_and_matmul_golden,
         test_roofline_analytical_invariants,
+        test_quant_sweep_torch_parity,
     ]
     for fn in tests:
         fn()
