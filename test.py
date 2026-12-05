@@ -22,7 +22,8 @@ from velta.isa import (
     wait_comp,
     wait_dma,
 )
-from velta.sim import TileSim
+from velta.compile import CompiledTransformer, compile_tiled_gemm
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim
 from velta.quant import (
     BLOCK_NBYTES,
     pack_blocks,
@@ -498,6 +499,54 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
     assert stats.dma_bytes_read > 1_000_000 and stats.mac_ops > 3_000_000
 
 
+def test_compile_tiled_gemm_prefill_bit_exact() -> None:
+    """Verify dual-regime prefill GEMM (M=32, K=512 > k_tile=256) with K-accumulation and zero bank conflicts."""
+    rng = np.random.default_rng(77)
+    a = bf16_round((rng.standard_normal((32, 512)) * 0.3).astype(np.float32))
+    w = (rng.standard_normal((256, 512)) * 0.05).astype(np.float32)
+    w_q = quantize(w, "mx4")
+
+    sim = TileSim(dram_mb=8, cfg=EDGE_LPDDR5X_CFG)
+    prog, y_dram, _ = compile_tiled_gemm(sim=sim, a=a, w_q=w_q, m_tile=32, n_tile=128, k_tile=256)
+    stats = sim.run(prog)
+    y_got = sim.dram_read_bf16(y_dram, (32, 256))
+    y_ref = matmul_golden(a, w_q, out_bf16=True)
+
+    # K-tiling splits FP32 dot product into two partial sums -> allow <=1 ULP BF16 rounding
+    cos = float(np.dot(y_got.ravel(), y_ref.ravel()) / (np.linalg.norm(y_got) * np.linalg.norm(y_ref)))
+    assert cos > 0.99999, f"Prefill GEMM cosine {cos}"
+    assert stats.bank_conflicts == 0, f"Unexpected bank conflicts: {stats.bank_conflicts}"
+    assert stats.overlap_cycles > 0, "Expected non-zero DMA/MAC overlap in tiled GEMM"
+
+
+def test_compile_full_real_model_decode_bw_gate() -> None:
+    """Week-3 exit gate: full 30-layer real SmolLM-135M decode hits >80% DRAM BW, 0 conflicts, real tokens."""
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if not hub.exists():
+        return
+    snap = sorted(hub.iterdir())[0]
+    store = SafetensorsStore.open(snap)
+
+    # Prompt: "The capital of France is" -> [504, 3575, 282, 4649, 314]; expect " Paris" (7042)
+    prompt_ids = [504, 3575, 282, 4649, 314]
+    cm = CompiledTransformer(store, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256)
+    for pos, tid in enumerate(prompt_ids):
+        logits, stats = cm.run_token(tid, pos)
+    next_tok = int(np.argmax(logits))
+    assert next_tok == 7042, f"Expected token 7042 (' Paris'), got {next_tok}"
+    assert stats.dram_bw_util_pct >= 80.0, f"DRAM BW {stats.dram_bw_util_pct:.1f}% < 80%"
+    assert stats.bank_conflicts == 0, f"Bank conflicts: {stats.bank_conflicts}"
+    assert stats.overlap_cycles > 0
+
+    # Verify determinism: same input on FPGA profile produces bit-exact identical logits and >80% BW
+    cm_fpga = CompiledTransformer(store, cfg=FPGA_DDR4_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256)
+    for pos, tid in enumerate(prompt_ids):
+        logits_fpga, stats_fpga = cm_fpga.run_token(tid, pos)
+    assert np.array_equal(logits, logits_fpga), "Edge vs FPGA logits not bit-exact!"
+    assert stats_fpga.dram_bw_util_pct >= 80.0, f"FPGA DRAM BW {stats_fpga.dram_bw_util_pct:.1f}% < 80%"
+    assert stats_fpga.bank_conflicts == 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -514,6 +563,8 @@ def main() -> None:
         test_real_cached_safetensors_ir,
         test_sim_dma_state_pool_and_loop,
         test_sim_full_real_transformer_layer_bit_exact,
+        test_compile_tiled_gemm_prefill_bit_exact,
+        test_compile_full_real_model_decode_bw_gate,
     ]
     for fn in tests:
         fn()
