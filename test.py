@@ -1,9 +1,13 @@
 """Fast end-to-end regression suite for Velta."""
 
+import json
 from pathlib import Path
+import struct
+import tempfile
 import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
+from velta.ir import GGUFStore, SafetensorsStore, build_transformer_layer_graph
 from velta.isa import FmtCode, Inst, Op, VecOp, decode_program, encode_program, wait_comp, wait_dma
 from velta.quant import (
     BLOCK_NBYTES,
@@ -149,6 +153,74 @@ def test_quant_block_pack_roundtrip() -> None:
         assert np.array_equal(dequantize(q), dequantize(q2)), f"pack/unpack mismatch for {fmt}"
 
 
+def test_safetensors_and_gguf_loaders() -> None:
+    rng = np.random.default_rng(9)
+    w_f32 = (rng.standard_normal((8, 64)) * 0.1).astype(np.float32)
+    w_bf16_bits = fp32_to_bf16_bits(w_f32)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        # 1. Synthetic safetensors with BF16 + F32
+        payload = w_bf16_bits.tobytes() + w_f32.tobytes()
+        hdr = json.dumps({
+            "w_bf16": {"dtype": "BF16", "shape": [8, 64], "data_offsets": [0, w_bf16_bits.nbytes]},
+            "w_f32": {"dtype": "F32", "shape": [8, 64], "data_offsets": [w_bf16_bits.nbytes, len(payload)]},
+        }).encode("utf-8")
+        st_file = td_path / "model.safetensors"
+        st_file.write_bytes(struct.pack("<Q", len(hdr)) + hdr + payload)
+
+        st = SafetensorsStore.open(st_file)
+        assert np.array_equal(st.load("w_bf16"), bf16_round(w_f32))
+        assert np.array_equal(st.load("w_f32"), w_f32)
+
+        # 2. Synthetic GGUF v3 with Q8_0 + Q4_0 tensors
+        q8 = quantize(w_f32, "int8")
+        q8_raw = pack_blocks(q8)  # 34B/block, identical to GGUF Q8_0
+        # Build GGUF Q4_0 block manually: 2B f16 scale + 16B nibbles (offset +8, lo=0..15, hi=16..31)
+        blk = w_f32.reshape(-1, 32)
+        sc = (np.max(np.abs(blk), axis=1, keepdims=True) / 7.0).astype(np.float16)
+        q4_i = np.clip(np.rint(blk / sc.astype(np.float32)), -8, 7).astype(np.int8)
+        u4 = (q4_i + 8).astype(np.uint8)
+        q4_qs = (u4[:, :16] | (u4[:, 16:] << np.uint8(4))).astype(np.uint8)
+        q4_raw = np.concatenate([sc.view(np.uint8), q4_qs], axis=1).tobytes()
+
+        gguf_path = td_path / "tiny.gguf"
+        with gguf_path.open("wb") as f:
+            f.write(b"GGUF")
+            f.write(struct.pack("<IQQ", 3, 2, 1))  # v3, 2 tensors, 1 kv
+            k = b"general.alignment"
+            f.write(struct.pack("<Q", len(k)) + k + struct.pack("<II", 4, 32))
+            for name, gtype, off in [(b"w_q8", 8, 0), (b"w_q4", 2, len(q8_raw))]:
+                f.write(struct.pack("<Q", len(name)) + name)
+                f.write(struct.pack("<IQQ", 2, 64, 8))  # inner-most first
+                f.write(struct.pack("<IQ", gtype, off))
+            pad = (32 - (f.tell() % 32)) % 32
+            f.write(b"\x00" * pad)
+            f.write(q8_raw + q4_raw)
+
+        gg = GGUFStore.open(gguf_path)
+        assert gg.metadata["general.alignment"] == 32
+        assert np.array_equal(gg.load("w_q8"), dequantize(q8))
+        w_q4_got = gg.load("w_q4")
+        cos = float(np.dot(w_q4_got.ravel(), w_f32.ravel()) / (np.linalg.norm(w_q4_got) * np.linalg.norm(w_f32)))
+        assert cos > 0.99, f"GGUF Q4_0 cosine too low: {cos}"
+
+
+def test_real_cached_safetensors_ir() -> None:
+    # Opportunistically verify against real cached SmolLM-135M weights if present on host.
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if not hub.exists():
+        return
+    snaps = sorted(hub.iterdir())
+    if not snaps:
+        return
+    store = SafetensorsStore.open(snaps[0])
+    g = build_transformer_layer_graph(store, layer_idx=0, linear_fmt="mx4")
+    assert g.config["hidden_size"] == 576
+    assert len(g.nodes) >= 16
+    assert g.weights["q_proj"].fmt == "mx4"
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -161,6 +233,8 @@ def main() -> None:
         test_quant_sweep_torch_parity,
         test_isa_binary_roundtrip,
         test_quant_block_pack_roundtrip,
+        test_safetensors_and_gguf_loaders,
+        test_real_cached_safetensors_ir,
     ]
     for fn in tests:
         fn()
