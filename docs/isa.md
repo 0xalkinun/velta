@@ -4,52 +4,55 @@ Status: **Draft** (locks to `v0.1-frozen` at the end of Phase 2).
 
 ## 1. Tile Architecture
 
-A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-chip SRAM scratchpad (`2–8 MB` ASIC target; scaled to BRAM/URAM on FPGA):
+A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-chip SRAM scratchpad (`2–8 MB` ASIC target; scaled to `1 MB` BRAM/URAM on FPGA):
 
-1. **Async Double-Buffered DMA + Block Dequant** — Streams packed `G=32` 4-bit/8-bit blocks and shared scales between commodity DRAM and SRAM while overlapping compute.
+1. **Async Double-Buffered DMA + Block Dequant** — Streams packed `G=32` 4-bit/8-bit blocks and shared scales between commodity DRAM and SRAM while overlapping compute across 4 DMA slots (`0..3`).
 2. **Dual-Regime Composable MAC Engine (`MX4` / `MX8` / `BF16`, `FP32` acc)** — Executes skinny GEMV (`M=1–4`, channel-parallel decode) and tiled GEMM (`M>=16`, weight-reusing prefill/vision/DiT).
 3. **SRAM Vector & State Engine (`BF16` / `FP32`)** — Runs `RMSNorm`, `RoPE`, `SiLU`/`GELU`, `Softmax`, short-conv / SSM state updates, depthwise conv, pooling, and bilinear resize entirely in SRAM (zero host CPU fallback).
 
-## 2. Number Formats & v0.1 Tile Geometry (Locked — Phase 1)
+## 2. Number Formats & Contiguous DRAM/SRAM Block Layout (Locked — Phase 1)
 
-- **Block Size:** `G=32` elements along the reduction dimension (`K`), packed contiguous in DRAM.
-- **Matrix Formats:**
-  - `MX4` (`4.25 bpw`): OCP `FP4 E2M1` nibbles (low=even, high=odd; `-0.0` canonicalized to `0`) + 1-byte `E8M0` scale (bias `127`, MSE-optimal offline exponent).
-  - `INT4` (`4.50 bpw`): Signed two'''s-complement `[-7, +7]` nibbles + `FP16` scale (GGUF `Q4_0`-aligned).
-  - `MX8` (`8.25 bpw`): Signed `INT8 [-127, +127]` + 1-byte `E8M0` scale (default for `lm_head`, tiny SSM gates `min(shape)<=64`, vision/VAE/control).
-  - `INT8` (`8.50 bpw`): Signed `INT8 [-127, +127]` + `FP16` scale (GGUF `Q8_0`-aligned).
-  - `BF16` (`16.0 bpw`): IEEE round-to-nearest-even `BF16`.
+- **Block Size:** `G=32` elements along the reduction dimension (`K`), packed contiguously as `[scale | packed_data]` so every weight tile fetches in a single DMA burst:
+  - `MX4` (`17 B / 32 elems`, `4.25 bpw`): `1B E8M0` scale (bias `127`, MSE-optimal offline exponent) + `16B` OCP `FP4 E2M1` nibbles (low=even, high=odd; `-0.0` canonicalized to `0`).
+  - `INT4` (`18 B / 32 elems`, `4.50 bpw`): `2B FP16` scale + `16B` signed two's-complement `[-7, +7]` nibbles (**byte-compatible with GGUF `Q4_0`**).
+  - `MX8` (`33 B / 32 elems`, `8.25 bpw`): `1B E8M0` scale + `32B` signed `INT8 [-127, +127]` (default for `lm_head`, tiny SSM gates `min(shape)<=64`, vision/VAE/control).
+  - `INT8` (`34 B / 32 elems`, `8.50 bpw`): `2B FP16` scale + `32B` signed `INT8 [-127, +127]` (**byte-compatible with GGUF `Q8_0`**).
+  - `BF16` (`2 B / elem`, `16.0 bpw`): IEEE round-to-nearest-even `BF16` little-endian `uint16`.
 - **Accumulation & Vector:** `FP32` dot-product accumulation; `BF16` / `FP32` vector & state ops.
-- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM; FPGA baseline `>=256` MAC/cycle @ `250 MHz` keeps decode DRAM-bound).
+- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM; FPGA baseline `>=256 MAC/cycle @ 250 MHz` keeps decode DRAM-bound).
 
-## 3. Minimal Instruction Set (~16 Instructions)
+## 3. Minimal Instruction Set (16 Opcodes, Fixed 128-Bit Word)
 
-| Category | Instruction | Role |
-| :--- | :--- | :--- |
-| **DMA** | `DMA_LOAD` | Async 1D burst load from DRAM to SRAM (with optional block dequant) |
-| **DMA** | `DMA_LOAD_2D` | Async 2D/strided load (`im2col` for Conv2D/3D, patch extraction) |
-| **DMA** | `DMA_GATHER` | Async indexed gather from DRAM to SRAM (KV-cache, MoE experts) |
-| **DMA** | `DMA_STORE` | Async store from SRAM to DRAM |
-| **Matrix** | `MATMUL_MX4` | Block-scaled 4-bit GEMV / GEMM (`G=32`, `FP32` acc) |
-| **Matrix** | `MATMUL_MX8` | Block-scaled 8-bit GEMV / GEMM (`G=32`, `FP32` acc) |
-| **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc) |
-| **Vector / State** | `VEC_ELEMWISE` | Elementwise `BF16`/`FP32` ops (`SiLU`, `GELU`, add, mul, scale) |
-| **Vector / State** | `VEC_REDUCE` | Row/group reductions (`RMSNorm`, `Softmax`, max/sum) |
-| **Vector / State** | `ROPE` | Rotary positional embedding update in SRAM |
-| **Vector / State** | `CONV_STEP` | Short-conv / depthwise conv step with in-SRAM state |
-| **Vector / State** | `SSM_STEP` | Recurrence / state-space update in SRAM (`LFM2` / hybrid SSMs) |
-| **Vector / State** | `RESIZE_POOL` | Pooling and bilinear resize in SRAM (vision / VLA / DiT) |
-| **Control** | `WAIT_DMA` | Deterministic barrier waiting for pending DMA slot(s) |
-| **Control** | `WAIT_COMP` | Deterministic barrier waiting for pending MAC/Vector completion |
-| **Control** | `LOOP` | Hardware zero-overhead static loop over tiled blocks |
-| **Control** | `HALT` | Terminate tile program execution |
+Every instruction is a fixed **16-byte (128-bit) little-endian word** for single-cycle RTL decode:
 
-*(Note: 17 mnemonics listed above; Phase 2 will finalize exact opcode encoding and decide whether `CONV_STEP`/`SSM_STEP` or `WAIT_*` share sub-opcodes to hold strictly to a compact ~16-opcode encoding.)*
+- **Format A (Compute / Vector / State / Control — opcodes `0x4..0xF`):**
+  `[0] op(4b)|flags(4b)`, `[1] subop(8b)`, `[2..4] dst(24b)`, `[5..7] src0(24b)`, `[8..10] src1(24b)`, `[11..12] dim0(16b)`, `[13..15] dim1(12b)|dim2(12b)`
+- **Format B (Async DMA — opcodes `0x0..0x3`):**
+  `[0] op(4b)|flags(4b)`, `[1] slot(4b)|fmt(4b)`, `[2..4] sram_addr(24b)`, `[5..9] dram_addr(40b)`, `[10..12] size(24b)`, `[13..15] stride(24b)`
 
-## 4. Phase 2 Lock Items
+| Opcode | Category | Instruction | Role |
+| :--- | :--- | :--- | :--- |
+| `0x0` | **DMA** | `DMA_LOAD` | Async 1D burst load from DRAM to SRAM |
+| `0x1` | **DMA** | `DMA_LOAD_2D` | Async 2D/strided load (`im2col` for Conv2D/3D, patch extraction) |
+| `0x2` | **DMA** | `DMA_GATHER` | Async indexed gather from DRAM to SRAM (KV-cache, MoE experts) |
+| `0x3` | **DMA** | `DMA_STORE` | Async store from SRAM to DRAM |
+| `0x4` | **Matrix** | `MATMUL_MX4` | Block-scaled 4-bit GEMV / GEMM (`MX4`, or `INT4` with `flags&1`; `FP32` acc) |
+| `0x5` | **Matrix** | `MATMUL_MX8` | Block-scaled 8-bit GEMV / GEMM (`MX8`, or `INT8` with `flags&1`; `FP32` acc) |
+| `0x6` | **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc) |
+| `0x7` | **Vector** | `VEC_ELEMWISE` | Elementwise `BF16`/`FP32` ops (`ADD, SUB, MUL, SCALE, SILU, GELU, RELU, SIGMOID, EXP, COPY`) |
+| `0x8` | **Vector** | `VEC_REDUCE` | Row reductions (`RMSNORM, SOFTMAX, SUM, MAX, MEAN`) |
+| `0x9` | **Vector** | `ROPE` | Rotary positional embedding update in SRAM |
+| `0xA` | **State** | `CONV_STEP` | Causal short-conv / depthwise conv step with in-SRAM state |
+| `0xB` | **State** | `SSM_STEP` | Recurrence / state-space update in SRAM (`LFM2` / hybrid SSMs) |
+| `0xC` | **Vector** | `RESIZE_POOL` | `MAXPOOL`, `AVGPOOL`, `BILINEAR` in SRAM (vision / VLA / DiT) |
+| `0xD` | **Control** | `WAIT` | Barrier (`WAIT_DMA`: `flags=1`, `WAIT_COMP`: `flags=2`, `WAIT_ALL`: `flags=3`) |
+| `0xE` | **Control** | `LOOP` | Hardware zero-overhead static loop (`dim0=count`, `dst=target_pc`) |
+| `0xF` | **Control** | `HALT` | Terminate tile program execution |
 
-- [ ] Fixed-width binary instruction encoding & sub-opcode layout
-- [x] Exact `G=32` `MX4` / `MX8` bit-packing and scale format (locked in `velta/quant.py`)
+## 4. Phase 2 Lock Checklist
+
+- [x] Fixed-width 128-bit binary instruction encoding & 16-opcode layout (`velta/isa.py`)
+- [x] Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`)
 - [ ] SRAM bank geometry, alignment, and double-buffer slot addressing
-- [ ] Formal synchronization rules for `WAIT_DMA` / `WAIT_COMP`
+- [ ] Formal cycle semantics for `WAIT_DMA` / `WAIT_COMP`
 - [ ] Golden co-sim trace format consumed by `velta-rtl`

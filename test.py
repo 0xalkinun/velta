@@ -4,7 +4,11 @@ from pathlib import Path
 import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
+from velta.isa import FmtCode, Inst, Op, VecOp, decode_program, encode_program, wait_comp, wait_dma
 from velta.quant import (
+    BLOCK_NBYTES,
+    pack_blocks,
+    unpack_blocks,
     BITS_PER_ELEM,
     FP4_E2M1_LUT,
     GROUP_SIZE,
@@ -118,6 +122,33 @@ def test_quant_sweep_torch_parity() -> None:
     verify_torch_matches_golden()
 
 
+def test_isa_binary_roundtrip() -> None:
+    prog = [
+        Inst(op=Op.DMA_LOAD, slot=1, fmt=FmtCode.MX4, sram_addr=0x1000, dram_addr=0x12_3456_7890, size=17 * 1024),
+        wait_dma(0x2),
+        Inst(op=Op.MATMUL_MX4, flags=0x4, dst=0x20000, src0=0x0, src1=0x1000, dim0=4, dim1=128, dim2=256),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=0x30000, src0=0x20000, dim0=4, dim1=128),
+        wait_comp(),
+        Inst(op=Op.LOOP, dst=0, dim0=8),
+        Inst(op=Op.HALT),
+    ]
+    blob = encode_program(prog)
+    assert len(blob) == len(prog) * 16
+    assert decode_program(blob) == prog
+
+
+def test_quant_block_pack_roundtrip() -> None:
+    rng = np.random.default_rng(123)
+    w = (rng.standard_normal((16, 128)) * 0.1).astype(np.float32)
+    for fmt in ("mx4", "int4", "mx8", "int8", "bf16"):
+        q = quantize(w, fmt)
+        raw = pack_blocks(q)
+        if fmt != "bf16":
+            assert len(raw) == (w.size // GROUP_SIZE) * BLOCK_NBYTES[fmt]
+        q2 = unpack_blocks(raw, fmt, w.shape)
+        assert np.array_equal(dequantize(q), dequantize(q2)), f"pack/unpack mismatch for {fmt}"
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -128,6 +159,8 @@ def main() -> None:
         test_quant_accuracy_and_matmul_golden,
         test_roofline_analytical_invariants,
         test_quant_sweep_torch_parity,
+        test_isa_binary_roundtrip,
+        test_quant_block_pack_roundtrip,
     ]
     for fn in tests:
         fn()

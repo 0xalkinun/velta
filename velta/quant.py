@@ -231,3 +231,41 @@ def matmul_golden(
         raise ValueError(f"K mismatch: A is {a_bf16.shape}, W is {w_fp32.shape}")
     out = a_bf16 @ w_fp32.T
     return bf16_round(out) if out_bf16 else out.astype(np.float32)
+
+
+# Interleaved G=32 DRAM/SRAM block sizes: [scale | packed_data] per 32 elements.
+# INT4 (18B) and INT8 (34B) match GGUF Q4_0 and Q8_0 block byte layouts directly.
+BLOCK_NBYTES = {"mx4": 17, "int4": 18, "mx8": 33, "int8": 34}
+
+
+def pack_blocks(q: QuantTensor) -> bytes:
+    """Serialize QuantTensor into Velta's contiguous [scale | data] DRAM/SRAM layout."""
+    if q.fmt == "bf16":
+        return np.ascontiguousarray(q.data, dtype="<u2").tobytes()
+    assert q.scales is not None
+    scale_bytes = np.ascontiguousarray(q.scales).view(np.uint8).reshape(-1, q.scales.dtype.itemsize)
+    data_bytes = np.ascontiguousarray(q.data, dtype=np.uint8).reshape(scale_bytes.shape[0], -1)
+    return np.ascontiguousarray(np.concatenate([scale_bytes, data_bytes], axis=1)).tobytes()
+
+
+def unpack_blocks(raw: bytes | memoryview, fmt: str, shape: tuple[int, ...], group_size: int = GROUP_SIZE) -> QuantTensor:
+    """Deserialize contiguous [scale | data] bytes back into a QuantTensor."""
+    if fmt == "bf16":
+        data = np.frombuffer(raw, dtype="<u2").reshape(shape).copy()
+        return QuantTensor("bf16", shape, data, None, group_size=1)
+
+    n_blocks = int(math.prod(shape)) // group_size
+    scale_itemsize = 1 if fmt in ("mx4", "mx8") else 2
+    data_per_block = group_size // 2 if fmt in ("mx4", "int4") else group_size
+    block_bytes = scale_itemsize + data_per_block
+    buf = np.frombuffer(raw, dtype=np.uint8, count=n_blocks * block_bytes).reshape(n_blocks, block_bytes)
+
+    scale_shape = (*shape[:-1], shape[-1] // group_size)
+    scale_raw = np.ascontiguousarray(buf[:, :scale_itemsize])
+    scales = (
+        scale_raw.reshape(scale_shape).copy()
+        if scale_itemsize == 1
+        else scale_raw.view("<f2").reshape(scale_shape).copy()
+    )
+    data = np.ascontiguousarray(buf[:, scale_itemsize:]).reshape(*scale_shape, data_per_block).copy()
+    return QuantTensor(fmt, shape, data, scales, group_size=group_size)
