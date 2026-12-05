@@ -8,8 +8,11 @@ conflicts, MAC utilization, and energy [sim].
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import json
 import math
+from pathlib import Path
+from typing import Any
 import numpy as np
 
 from velta.isa import (
@@ -26,6 +29,7 @@ from velta.isa import (
     WAIT_DMA,
     VecOp,
     decode_program,
+    encode_program,
 )
 from velta.quant import (
     BLOCK_NBYTES,
@@ -518,3 +522,87 @@ class TileSim:
             raise ValueError(f"Unsupported PoolOp: {sub}")
         self.sram_write_bf16(inst.dst, y)
         self._schedule_vec(int(y.size), [(inst.src0, h * w * 2), (inst.dst, int(y.size) * 2)])
+
+
+# ---------------------------------------------------------------------------
+# Golden Co-Sim Bundle Exporter / Verifier (contract for velta-rtl/tb/)
+# ---------------------------------------------------------------------------
+
+ISA_VERSION = "v0.1-frozen"
+
+
+def export_cosim_bundle(
+    out_dir: str | Path,
+    *,
+    sim: TileSim,
+    program: bytes | list[Inst],
+    dram_used: int,
+    outputs: list[dict[str, Any]],
+    name: str = "vector",
+) -> SimStats:
+    """Export deterministic binary co-sim bundle (program + DRAM init/golden + manifest).
+
+    Bundle layout consumed directly by `velta-rtl/tb/` Verilator testbenches:
+      - program.vbin     : N * 16 bytes little-endian 128-bit ISA stream
+      - dram_init.bin    : initial DRAM image [0..dram_used)
+      - dram_golden.bin  : golden post-HALT DRAM image [0..dram_used)
+      - manifest.json    : ISA version, tile_cfg, output slices, and [sim] reference stats
+    """
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    prog_bytes = encode_program(program) if isinstance(program, list) else bytes(program)
+    dram_init = bytes(sim.dram[:dram_used])
+
+    stats = sim.run(prog_bytes)
+    dram_golden = bytes(sim.dram[:dram_used])
+
+    (out / "program.vbin").write_bytes(prog_bytes)
+    (out / "dram_init.bin").write_bytes(dram_init)
+    (out / "dram_golden.bin").write_bytes(dram_golden)
+    manifest = {
+        "isa_version": ISA_VERSION,
+        "name": name,
+        "program_insts": len(prog_bytes) // 16,
+        "dram_bytes": dram_used,
+        "tile_cfg": asdict(sim.cfg),
+        "outputs": outputs,
+        "sim_stats": {
+            "tag": "[sim]",
+            "insts_executed": stats.insts_executed,
+            "total_cycles": stats.total_cycles,
+            "dma_bytes_read": stats.dma_bytes_read,
+            "dma_bytes_written": stats.dma_bytes_written,
+            "eff_dram_bw_gbs": round(stats.eff_dram_bw_gbs, 3),
+            "dram_bw_util_pct": round(stats.dram_bw_util_pct, 3),
+            "overlap_cycles": stats.overlap_cycles,
+            "bank_conflicts": stats.bank_conflicts,
+            "mac_ops": stats.mac_ops,
+            "vec_ops": stats.vec_ops,
+            "energy_mj": round(stats.energy_mj, 6),
+        },
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return stats
+
+
+def verify_cosim_bundle(bundle_dir: str | Path) -> dict[str, Any]:
+    """Re-execute a co-sim bundle on a fresh TileSim and assert byte-exact golden match."""
+    bdir = Path(bundle_dir)
+    manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["isa_version"] == ISA_VERSION
+    prog_bytes = (bdir / "program.vbin").read_bytes()
+    dram_init = (bdir / "dram_init.bin").read_bytes()
+    dram_golden = (bdir / "dram_golden.bin").read_bytes()
+
+    cfg = TileConfig(**manifest["tile_cfg"])
+    dram_mb = max(4, (len(dram_init) + (1 << 20) - 1) >> 20)
+    sim = TileSim(dram_mb=dram_mb, cfg=cfg)
+    sim.dram_write(0, dram_init)
+    stats = sim.run(prog_bytes)
+
+    assert bytes(sim.dram[: len(dram_golden)]) == dram_golden, "DRAM mismatch vs dram_golden.bin"
+    for o in manifest["outputs"]:
+        a, sz = int(o["dram_addr"]), int(o["size"])
+        assert bytes(sim.dram[a : a + sz]) == dram_golden[a : a + sz], f"Output slice mismatch: {o['name']}"
+    assert stats.total_cycles == manifest["sim_stats"]["total_cycles"], "Cycle count non-deterministic!"
+    return manifest

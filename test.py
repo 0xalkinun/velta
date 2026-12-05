@@ -29,7 +29,7 @@ from velta.compile import (
     compile_tiled_gemm,
     compile_vision_mlp_and_pool,
 )
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim, export_cosim_bundle, verify_cosim_bundle
 from velta.quant import (
     BLOCK_NBYTES,
     pack_blocks,
@@ -634,6 +634,29 @@ def test_compile_real_vision_and_hybrid_ssm_blocks() -> None:
     assert stats_h.bank_conflicts == 0
 
 
+def test_cosim_bundle_export_and_verify() -> None:
+    """Verify deterministic binary co-sim bundle contract for velta-rtl Verilator testbenches."""
+    rng = np.random.default_rng(101)
+    a = bf16_round((rng.standard_normal((32, 256)) * 0.3).astype(np.float32))
+    w_q = quantize((rng.standard_normal((128, 256)) * 0.05).astype(np.float32), "mx4")
+
+    sim = TileSim(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    prog, y_dram, dram_used = compile_tiled_gemm(sim=sim, a=a, w_q=w_q, m_tile=32, n_tile=128, k_tile=256)
+    with tempfile.TemporaryDirectory() as td:
+        stats = export_cosim_bundle(
+            td,
+            sim=sim,
+            program=prog,
+            dram_used=dram_used,
+            outputs=[{"name": "y", "dram_addr": y_dram, "size": 32 * 128 * 2, "shape": [32, 128], "dtype": "bf16"}],
+            name="prefill_mx4_32x128x256",
+        )
+        manifest = verify_cosim_bundle(td)
+        assert manifest["isa_version"] == "v0.1-frozen"
+        assert manifest["sim_stats"]["total_cycles"] == stats.total_cycles
+        assert manifest["sim_stats"]["bank_conflicts"] == 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -654,6 +677,7 @@ def main() -> None:
         test_compile_full_real_model_decode_bw_gate,
         test_compile_paged_kv_gather_bit_exact,
         test_compile_real_vision_and_hybrid_ssm_blocks,
+        test_cosim_bundle_export_and_verify,
     ]
     for fn in tests:
         fn()
