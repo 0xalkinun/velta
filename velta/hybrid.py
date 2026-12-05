@@ -12,7 +12,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .compile import DoubleBufferScheduler, SRAMPlan, _align, _row_bytes, wait_comp, wait_dma
+from .compile import (
+    DoubleBufferScheduler,
+    SRAMPlan,
+    _align,
+    _row_bytes,
+    alloc_flash_attn_sram,
+    build_flash_attn_consts,
+    emit_tiled_flash_attention,
+    flash_attn_tile_size,
+    wait_comp,
+    wait_dma,
+)
 from .ir import SafetensorsStore
 from .isa import FMT_TO_CODE, MM_TRANSPOSE_B, Inst, Op, ReduceOp, VecOp, encode_program
 from .quant import QuantTensor, bf16_round, quantize
@@ -111,9 +122,13 @@ class CompiledHybridModel:
         self.n_tile = n_tile
         self.include_lm_head = include_lm_head
 
-        # Estimate DRAM needed (+ generous headroom)
+        # Estimate DRAM needed (weights + KV cache + RoPE + generous headroom)
+        n_full_layers = sum(1 for lt in self.layer_types if lt != "linear_attention")
+        kv_total_bytes = n_full_layers * 2 * self.n_kv * max_ctx * self.hd * 2
+        rope_total_bytes = max_ctx * _align(self.rot_dim * 2, 64)
+        extra_ctx_mb = (kv_total_bytes + rope_total_bytes + (1 << 20) - 1) >> 20
         mb_per_layer = 140 if linear_fmt == "bf16" else (72 if linear_fmt in ("mx8", "int8") else 40)
-        est_mb = max(64, int(self.n_layers * mb_per_layer + (560 if include_lm_head and vocab_limit is None else 64)))
+        est_mb = max(64, int(self.n_layers * mb_per_layer + extra_ctx_mb + (560 if include_lm_head and vocab_limit is None else 64)))
         self.backend: VeltaBackend = backend if backend is not None else SimBackend(dram_mb=est_mb, cfg=cfg)
         self.cfg = self.backend.cfg
         self.sim = self.backend.sim if isinstance(self.backend, SimBackend) else None
@@ -154,6 +169,10 @@ class CompiledHybridModel:
         ])
         self.sp_consts_dram = self._write_bf16(consts)
         self.sp_consts_bytes = consts.size * 2
+        self.fa_b_kv = flash_attn_tile_size(self.cfg, self.hd)
+        fa_consts_arr, fa_consts_meta = build_flash_attn_consts(self.fa_b_kv, self.hd)
+        self.fa_consts_dram = self._write_bf16(fa_consts_arr)
+        self.fa_consts_bytes = int(fa_consts_meta["nbytes"])
 
         self.x_dram = self._alloc_dram(self.d * 2)
         self.out_hidden_dram = self._alloc_dram(self.d * 2)
@@ -314,7 +333,6 @@ class CompiledHybridModel:
     def build_step_program(self, pos: int, *, compute_logits: bool | None = None) -> bytes:
         """Compile a deterministic decode step for token position `pos`."""
         assert 0 <= pos < self.max_ctx
-        seq_len = pos + 1
         sram = SRAMPlan.for_cfg(self.cfg)
         bank = self.cfg.sram_bank_bytes
         d, inter = self.d, self.inter
@@ -349,15 +367,13 @@ class CompiledHybridModel:
         s_decay = sram.alloc(64)
         s_kv_mem = sram.alloc(kd * 2)
         s_delta = sram.alloc(kd * 2)
-        s_scores = sram.alloc(max(64, self.max_ctx * 2))
         s_conv = sram.alloc(self.conv_chunk * (2 * self.conv_k - 1) * 2)  # 28 KB
+        fa = alloc_flash_attn_sram(sram, self.cfg, hd=self.hd, group=self.n_h // self.n_kv, b_kv=self.fa_b_kv)
         assert sram._cursor <= bank, f"Bank 0 overflow: {sram._cursor} > {bank}"
 
-        # Bank 1: DeltaNet outer-product scratch [128, 128] BF16 (32 KB) + KV cache slice
+        # Bank 1: DeltaNet outer-product scratch [128, 128] BF16 (32 KB) — disjoint in time from full_attn KV ping/pong
         s_state_tmp = bank
-        s_kc = _align(s_state_tmp + kd * kd * 2, 64)
-        s_vc = _align(s_kc + self.max_ctx * self.hd * 2, 64)
-        assert s_vc + self.max_ctx * self.hd * 2 <= 4 * bank
+        assert s_state_tmp + kd * kd * 2 <= 2 * bank
 
         # Softplus constant offsets inside s_sp_c
         s_vp0 = s_sp_c
@@ -375,6 +391,7 @@ class CompiledHybridModel:
             Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_l2_k, dram_addr=self.l2_k_w_dram, size=kd * 2),
             Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sp_c, dram_addr=self.sp_consts_dram, size=self.sp_consts_bytes),
             Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_rope, dram_addr=self.rope_dram[pos], size=self.rot_dim * 2),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes),
             wait_dma(1 << 2),
         ])
 
@@ -552,36 +569,23 @@ class CompiledHybridModel:
                     sched.prog.append(Inst(op=Op.ROPE, dst=kh, src0=kh, src1=s_rope, dim0=1, dim1=self.rot_dim))
                 sched.prog.append(wait_comp())
 
-                # Store K/V for current position into DRAM KV cache
-                kv_stride = self.max_ctx * self.hd * 2
-                for kvh in range(self.n_kv):
-                    off = kvh * kv_stride + pos * self.hd * 2
-                    sched.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_k + kvh * self.hd * 2, dram_addr=la.k_cache_dram + off, size=self.hd * 2))
-                    sched.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_v + kvh * self.hd * 2, dram_addr=la.v_cache_dram + off, size=self.hd * 2))
-                sched.prog.append(wait_dma(1 << 2))
-
-                # GQA attention per KV head group
-                group = self.n_h // self.n_kv
-                for kvh in range(self.n_kv):
-                    kv_b = seq_len * self.hd * 2
-                    sched.prog.extend([
-                        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_kc, dram_addr=la.k_cache_dram + kvh * kv_stride, size=kv_b),
-                        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_vc, dram_addr=la.v_cache_dram + kvh * kv_stride, size=kv_b),
-                        wait_dma(1 << 2),
-                    ])
-                    for g in range(group):
-                        h = kvh * group + g
-                        qh = s_mid + h * self.hd * 2
-                        oh = s_o + h * self.hd * 2
-                        sched.prog.extend([
-                            Inst(op=Op.MATMUL_BF16, dst=s_scores, src0=qh, src1=s_kc, dim0=1, dim1=seq_len, dim2=self.hd),
-                            wait_comp(),
-                            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_scores, src0=s_scores, src1=s_scale, dim0=1, dim1=seq_len),
-                            Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=s_scores, src0=s_scores, dim0=1, dim1=seq_len),
-                            wait_comp(),
-                            Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=oh, src0=s_scores, src1=s_vc, dim0=1, dim1=self.hd, dim2=seq_len),
-                            wait_comp(),
-                        ])
+                # Bank-separated ping-pong tiled FlashAttention (Banks 1 & 2, slots 2 & 3)
+                emit_tiled_flash_attention(
+                    sched.prog,
+                    fa=fa,
+                    s_q=s_mid,
+                    s_k=s_k,
+                    s_v=s_v,
+                    s_o=s_o,
+                    s_scale=s_scale,
+                    k_cache_dram=la.k_cache_dram,
+                    v_cache_dram=la.v_cache_dram,
+                    n_h=self.n_h,
+                    n_kv=self.n_kv,
+                    hd=self.hd,
+                    pos=pos,
+                    max_ctx=self.max_ctx,
+                )
 
                 # Output gate: attn_out * sigmoid(gate) + o_proj + residual
                 sched.prog.extend([

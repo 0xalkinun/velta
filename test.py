@@ -1,6 +1,7 @@
 """Fast end-to-end regression suite for Velta."""
 
 import json
+import math
 from pathlib import Path
 import struct
 import tempfile
@@ -27,6 +28,10 @@ from velta.compile import (
     CompiledTransformer,
     DoubleBufferScheduler,
     SRAMPlan,
+    alloc_flash_attn_sram,
+    build_flash_attn_consts,
+    emit_tiled_flash_attention,
+    flash_attn_tile_size,
     compile_hybrid_shortconv_block,
     compile_paged_kv_attention,
     compile_tiled_gemm,
@@ -1342,6 +1347,268 @@ def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
     _expect_ve(lambda: _nest(5))
     assert sg_nest._loop_depth == 0
 
+def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
+    """Verify bank-separated ping-pong tiled FlashAttention at 4K max_ctx in 1 MB SRAM.
+
+    Covers:
+      1. Direct FlashAttention vs exact FP32 reference at seq_len=512 (hd=128) & seq_len=1024 (hd=256)
+         on 1 MB FPGA_DDR4_CFG (max_ctx=4096, n_h=8, n_kv=2), plus 0-ULP VerilatorAXIBackend parity.
+      2. Real-weight CompiledTransformer (SmolLM-135M) & CompiledHybridModel (Qwen3.5-2B) at
+         max_ctx=4096, pos=512 (seq_len=513 partial tail tile) on 1 MB FPGA_DDR4_CFG.
+    """
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
+        return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+    def _ref_gqa_fp32(q: np.ndarray, k_cache: np.ndarray, v_cache: np.ndarray, seq_len: int) -> np.ndarray:
+        n_h, hd = q.shape
+        n_kv = k_cache.shape[0]
+        group = n_h // n_kv
+        scale = 1.0 / math.sqrt(hd)
+        out = np.zeros((n_h, hd), dtype=np.float32)
+        for kvh in range(n_kv):
+            k_h = k_cache[kvh, :seq_len, :].astype(np.float32)
+            v_h = v_cache[kvh, :seq_len, :].astype(np.float32)
+            for g in range(group):
+                h = kvh * group + g
+                scores = (q[h].astype(np.float32) @ k_h.T) * scale
+                scores = scores - np.max(scores)
+                probs = np.exp(scores)
+                probs = probs / np.sum(probs)
+                out[h] = probs @ v_h
+        return out
+
+    def _run_direct_flash(seq_len: int, hd: int, *, seed: int, check_rtl: bool = False) -> None:
+        rng = np.random.default_rng(seed)
+        max_ctx, n_h, n_kv = 4096, 8, 2
+        group = n_h // n_kv
+        pos = seq_len - 1
+
+        # Build realistic Q/K/V with varying per-head scales and sharp peaks across early/mid/late tiles
+        scales_q = np.linspace(0.5, 2.0, n_h, dtype=np.float32)[:, None]
+        q = bf16_round((rng.standard_normal((n_h, hd)).astype(np.float32) * 0.6) * scales_q)
+        k_hist = bf16_round((rng.standard_normal((n_kv, seq_len, hd)).astype(np.float32) * 0.5))
+        v_hist = bf16_round((rng.standard_normal((n_kv, seq_len, hd)).astype(np.float32) * 0.7))
+        # Inject sharp softmax peaks in early (t=0), middle, and final tiles to exercise alpha rescaling
+        for kvh in range(n_kv):
+            q_anchor = q[kvh * group]
+            k_hist[kvh, 17] = bf16_round(q_anchor * 1.4)
+            k_hist[kvh, seq_len // 2 + 5] = bf16_round(q[kvh * group + 1] * 2.0)
+            k_hist[kvh, seq_len - 3] = bf16_round(q[kvh * group + 2] * 2.6)
+            k_hist[kvh, pos] = bf16_round(q[kvh * group + 3] * 1.8)
+
+        b_kv = flash_attn_tile_size(FPGA_DDR4_CFG, hd)
+        assert b_kv == 64
+        consts_arr, consts_meta = build_flash_attn_consts(b_kv, hd)
+
+        # Layout DRAM
+        dram_ptr = 0
+        def dalloc(n: int) -> int:
+            nonlocal dram_ptr
+            a = dram_ptr
+            dram_ptr = (dram_ptr + n + 63) & ~63
+            return a
+
+        q_dram = dalloc(n_h * hd * 2)
+        k_new_dram = dalloc(n_kv * hd * 2)
+        v_new_dram = dalloc(n_kv * hd * 2)
+        scale_dram = dalloc(64)
+        consts_dram = dalloc(consts_meta["nbytes"])
+        kc_dram = dalloc(n_kv * max_ctx * hd * 2)
+        vc_dram = dalloc(n_kv * max_ctx * hd * 2)
+        out_dram = dalloc(n_h * hd * 2)
+        dram_mb = max(8, (dram_ptr + (1 << 20) - 1) >> 20) + 4
+
+        # Build program
+        sram = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+        s_q = sram.alloc(n_h * hd * 2)
+        s_k = sram.alloc(n_kv * hd * 2)
+        s_v = sram.alloc(n_kv * hd * 2)
+        s_o = sram.alloc(n_h * hd * 2)
+        s_scale = sram.alloc(64)
+        fa = alloc_flash_attn_sram(sram, FPGA_DDR4_CFG, hd=hd, group=group, b_kv=b_kv)
+        bf16_fmt = int(FmtCode.BF16)
+        prog: list[Inst] = [
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_q, dram_addr=q_dram, size=n_h * hd * 2),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_k, dram_addr=k_new_dram, size=n_kv * hd * 2),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_v, dram_addr=v_new_dram, size=n_kv * hd * 2),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_scale, dram_addr=scale_dram, size=2),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.consts, dram_addr=consts_dram, size=consts_meta["nbytes"]),
+            wait_dma(1 << 2),
+        ]
+        emit_tiled_flash_attention(
+            prog,
+            fa=fa,
+            s_q=s_q,
+            s_k=s_k,
+            s_v=s_v,
+            s_o=s_o,
+            s_scale=s_scale,
+            k_cache_dram=kc_dram,
+            v_cache_dram=vc_dram,
+            n_h=n_h,
+            n_kv=n_kv,
+            hd=hd,
+            pos=pos,
+            max_ctx=max_ctx,
+            store_kv=True,
+        )
+        prog.extend([
+            Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=s_o, dram_addr=out_dram, size=n_h * hd * 2),
+            wait_dma(1 << 2),
+            Inst(op=Op.HALT),
+        ])
+        prog_bytes = encode_program(prog)
+
+        def _exec_on(be) -> tuple[np.ndarray, object]:
+            be.write_bf16(q_dram, q)
+            be.write_bf16(k_new_dram, k_hist[:, pos, :])
+            be.write_bf16(v_new_dram, v_hist[:, pos, :])
+            be.write_bf16(scale_dram, np.array([1.0 / math.sqrt(hd)], dtype=np.float32))
+            be.write_bf16(consts_dram, consts_arr)
+            # Pre-populate history [0..pos) in DRAM KV cache; pos itself is written via DMA_STORE
+            kv_stride = max_ctx * hd * 2
+            for kvh in range(n_kv):
+                be.write_bf16(kc_dram + kvh * kv_stride, k_hist[kvh, :pos, :])
+                be.write_bf16(vc_dram + kvh * kv_stride, v_hist[kvh, :pos, :])
+            res = be.execute(prog_bytes, dram_ptr)
+            return be.read_bf16(out_dram, (n_h, hd)), res
+
+        sb = SimBackend(dram_mb=dram_mb, cfg=FPGA_DDR4_CFG)
+        out_sim, res_sim = _exec_on(sb)
+        ref = _ref_gqa_fp32(q, k_hist, v_hist, seq_len)
+
+        assert res_sim.bank_conflicts == 0, f"seq={seq_len}, hd={hd}: bank_conflicts={res_sim.bank_conflicts}"
+        assert res_sim.overlap_cycles > 0, f"seq={seq_len}, hd={hd}: expected ping-pong DMA overlap"
+        assert np.all(np.isfinite(out_sim)), f"Non-finite output for seq={seq_len}, hd={hd}"
+        cos = _cos(out_sim, ref)
+        max_err = float(np.max(np.abs(out_sim - ref)))
+        assert cos > 0.9999, f"FlashAttn seq={seq_len}, hd={hd}: cosine {cos:.6f} <= 0.9999"
+        assert max_err < 0.02, f"FlashAttn seq={seq_len}, hd={hd}: max_err {max_err:.5f} >= 0.02"
+
+        if check_rtl:
+            axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+            if axi_bin.is_file():
+                vb = VerilatorAXIBackend(axi_bin, dram_mb=dram_mb, cfg=FPGA_DDR4_CFG)
+                out_rtl, res_rtl = _exec_on(vb)
+                assert res_rtl.tag == "[verilator-axi4]" and res_rtl.bank_conflicts == 0
+                assert np.array_equal(out_rtl, out_sim), (
+                    f"FlashAttn Verilator-AXI4 vs Sim mismatch (max={np.max(np.abs(out_rtl - out_sim))})"
+                )
+
+    # 1. Direct FlashAttention at seq_len=512 (hd=128, +RTL 0-ULP check) & seq_len=1024 (hd=256)
+    _run_direct_flash(512, 128, seed=1010, check_rtl=True)
+    _run_direct_flash(1024, 256, seed=1011, check_rtl=False)
+
+    # 2a. Real-weight SmolLM-135M CompiledTransformer at max_ctx=4096, pos=512 (seq_len=513 tail tile!) on 1 MB FPGA
+    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if smol_hub.exists() and list(smol_hub.iterdir()):
+        store_s = SafetensorsStore.open(sorted(smol_hub.iterdir())[0])
+        pos_test = 512  # seq_len=513 = 8*64 + 1 (exercises partial tail tile b_t=1)
+        cm = CompiledTransformer(
+            store_s, cfg=FPGA_DDR4_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=4096, n_layers=2, n_tile=256
+        )
+        rng_s = np.random.default_rng(1012)
+        kv_hist_k: list[np.ndarray] = []
+        kv_hist_v: list[np.ndarray] = []
+        kv_stride_s = cm.max_ctx * cm.hd * 2
+        for ly in cm.layers:
+            kh = bf16_round((rng_s.standard_normal((cm.n_kv, pos_test, cm.hd)).astype(np.float32) * 0.4))
+            vh = bf16_round((rng_s.standard_normal((cm.n_kv, pos_test, cm.hd)).astype(np.float32) * 0.4))
+            for kvh in range(cm.n_kv):
+                cm.backend.write_bf16(ly.k_cache_dram + kvh * kv_stride_s, kh[kvh])
+                cm.backend.write_bf16(ly.v_cache_dram + kvh * kv_stride_s, vh[kvh])
+            kv_hist_k.append(kh)
+            kv_hist_v.append(vh)
+
+        logits_smol, stats_smol = cm.run_token(504, pos=pos_test)
+        assert stats_smol.bank_conflicts == 0, f"SmolLM 4K bank_conflicts={stats_smol.bank_conflicts}"
+        assert np.all(np.isfinite(logits_smol)) and np.linalg.norm(logits_smol) > 1.0
+
+        # Direct FP32 full-context reference using identical quantized weights and KV cache
+        def _rmsnorm_f32(x_in: np.ndarray, w_in: np.ndarray, eps: float) -> np.ndarray:
+            return x_in * (1.0 / np.sqrt(np.mean(x_in * x_in, axis=-1, keepdims=True) + eps)) * w_in
+
+        def _rope_f32(x_in: np.ndarray, pos_i: int, theta: float) -> np.ndarray:
+            hd_i = x_in.shape[-1]
+            half = hd_i // 2
+            inv_f = 1.0 / (theta ** (np.arange(0, hd_i, 2, dtype=np.float32) / hd_i))
+            ang = pos_i * inv_f
+            c_t, s_t = np.cos(ang)[None, :], np.sin(ang)[None, :]
+            return np.concatenate([x_in[:, :half] * c_t - x_in[:, half:] * s_t, x_in[:, half:] * c_t + x_in[:, :half] * s_t], axis=-1)
+
+        eps_s = 10.0 ** (-cm.eps_pow)
+        xr = cm.embed_table[504 : 505].astype(np.float32)
+        for li in range(cm.n_layers):
+            wd = cm.quant_weights[li]
+            h_in = _rmsnorm_f32(xr, wd["norm1"].astype(np.float32), eps_s)
+            q_r = matmul_golden(h_in, wd["q_proj"], out_bf16=False).reshape(cm.n_h, cm.hd)
+            k_r = matmul_golden(h_in, wd["k_proj"], out_bf16=False).reshape(cm.n_kv, cm.hd)
+            v_r = matmul_golden(h_in, wd["v_proj"], out_bf16=False).reshape(cm.n_kv, cm.hd)
+            q_r = _rope_f32(q_r, pos_test, cm.rope_theta)
+            k_r = _rope_f32(k_r, pos_test, cm.rope_theta)
+            k_all = np.concatenate([kv_hist_k[li], k_r[:, None, :]], axis=1)
+            v_all = np.concatenate([kv_hist_v[li], v_r[:, None, :]], axis=1)
+            attn_r = _ref_gqa_fp32(q_r, k_all, v_all, pos_test + 1).reshape(1, cm.d)
+            o_r = matmul_golden(attn_r, wd["o_proj"], out_bf16=False)
+            xr = xr + o_r
+            h2 = _rmsnorm_f32(xr, wd["norm2"].astype(np.float32), eps_s)
+            g_r = matmul_golden(h2, wd["gate_proj"], out_bf16=False)
+            u_r = matmul_golden(h2, wd["up_proj"], out_bf16=False)
+            mlp_r = matmul_golden((g_r / (1.0 + np.exp(-g_r))) * u_r, wd["down_proj"], out_bf16=False)
+            xr = xr + mlp_r
+        fn_w = store_s.load("model.norm.weight").astype(np.float32)
+        logits_ref = matmul_golden(_rmsnorm_f32(xr, fn_w, eps_s), cm.lm_head_q, out_bf16=False).ravel()
+        cos_smol = _cos(logits_smol, logits_ref)
+        assert cos_smol > 0.999, f"SmolLM-135M 4K (pos=512) cosine vs FP32 ref too low: {cos_smol:.6f}"
+
+    # 2b. Real-weight Qwen/Qwen3.5-2B CompiledHybridModel at max_ctx=4096, pos=512 (seq_len=513) on 1 MB FPGA
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+        from velta.hybrid import CompiledHybridModel, _FullAttnAddr
+
+        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        pos_test = 512
+        mh = CompiledHybridModel(
+            store_q, cfg=FPGA_DDR4_CFG, n_layers=4, linear_fmt="mx4", gate_fmt="mx8",
+            include_lm_head=False, max_ctx=4096,
+        )
+        rng_q = np.random.default_rng(1013)
+        fa_layer = mh.layers[3]
+        assert isinstance(fa_layer, _FullAttnAddr)
+        kh_q = bf16_round((rng_q.standard_normal((mh.n_kv, pos_test, mh.hd)).astype(np.float32) * 0.4))
+        vh_q = bf16_round((rng_q.standard_normal((mh.n_kv, pos_test, mh.hd)).astype(np.float32) * 0.4))
+        kv_stride_q = mh.max_ctx * mh.hd * 2
+        for kvh in range(mh.n_kv):
+            mh.backend.write_bf16(fa_layer.k_cache_dram + kvh * kv_stride_q, kh_q[kvh])
+            mh.backend.write_bf16(fa_layer.v_cache_dram + kvh * kv_stride_q, vh_q[kvh])
+
+        out_q, res_q = mh.decode_step(760, pos=pos_test)
+        assert out_q.shape == (mh.d,) and np.all(np.isfinite(out_q)) and np.linalg.norm(out_q) > 1.0
+        assert res_q.bank_conflicts == 0, f"Qwen3.5-2B 4K bank_conflicts={res_q.bank_conflicts}"
+
+        # Compare against single-pass full-context attention (seq_len=513 in 1 tile on larger test SRAM)
+        wide_cfg = TileConfig(name="wide-ref", sram_kb=8192, sram_banks=8)
+        mh_ref = CompiledHybridModel(
+            store_q, cfg=wide_cfg, n_layers=4, linear_fmt="mx4", gate_fmt="mx8",
+            include_lm_head=False, max_ctx=4096,
+        )
+        mh_ref.fa_b_kv = 1024  # Forces single-pass non-tiled SOFTMAX path at seq_len=513
+        consts_wide, consts_wide_meta = build_flash_attn_consts(1024, mh_ref.hd)
+        mh_ref.fa_consts_dram = mh_ref._write_bf16(consts_wide)
+        mh_ref.fa_consts_bytes = int(consts_wide_meta["nbytes"])
+        mh_ref.dram_used = mh_ref._dram_ptr
+        fa_ref = mh_ref.layers[3]
+        assert isinstance(fa_ref, _FullAttnAddr)
+        for kvh in range(mh_ref.n_kv):
+            mh_ref.backend.write_bf16(fa_ref.k_cache_dram + kvh * kv_stride_q, kh_q[kvh])
+            mh_ref.backend.write_bf16(fa_ref.v_cache_dram + kvh * kv_stride_q, vh_q[kvh])
+        out_q_ref, res_q_ref = mh_ref.decode_step(760, pos=pos_test)
+        assert res_q_ref.bank_conflicts == 0
+        cos_qwen = _cos(out_q, out_q_ref)
+        assert cos_qwen > 0.999, f"Qwen3.5-2B 4K (pos=512) cosine vs single-pass ref too low: {cos_qwen:.6f}"
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -1372,6 +1639,7 @@ def main() -> None:
         test_fpga_1mb_qwen35_and_scheduler_clamping,
         test_runtime_and_cli_bounds_checks,
         test_scheduler_emit_loop_bit_exact_and_guards,
+        test_tiled_flash_attention_4k_ctx_1mb_sram,
     ]
     for fn in tests:
         fn()
