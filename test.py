@@ -22,7 +22,13 @@ from velta.isa import (
     wait_comp,
     wait_dma,
 )
-from velta.compile import CompiledTransformer, compile_tiled_gemm
+from velta.compile import (
+    CompiledTransformer,
+    compile_hybrid_shortconv_block,
+    compile_paged_kv_attention,
+    compile_tiled_gemm,
+    compile_vision_mlp_and_pool,
+)
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim
 from velta.quant import (
     BLOCK_NBYTES,
@@ -547,6 +553,87 @@ def test_compile_full_real_model_decode_bw_gate() -> None:
     assert stats_fpga.bank_conflicts == 0
 
 
+def test_compile_paged_kv_gather_bit_exact() -> None:
+    rng = np.random.default_rng(31)
+    hd, num_pages = 64, 32
+    q = bf16_round((rng.standard_normal((1, hd)) * 0.4).astype(np.float32))
+    k_pool = bf16_round((rng.standard_normal((num_pages, hd)) * 0.3).astype(np.float32))
+    v_pool = bf16_round((rng.standard_normal((num_pages, hd)) * 0.3).astype(np.float32))
+    pages = np.array([17, 3, 29, 0, 11, 24], dtype=np.uint32)
+
+    sim = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog, out_dram, _ = compile_paged_kv_attention(sim=sim, q=q, k_pool=k_pool, v_pool=v_pool, page_indices=pages)
+    stats = sim.run(prog)
+    got = sim.dram_read_bf16(out_dram, (1, hd))
+
+    # Golden reference
+    k_g = k_pool[pages]
+    v_g = v_pool[pages]
+    sc = bf16_round((q @ k_g.T) * bf16_round(np.array([1.0 / np.sqrt(hd)], dtype=np.float32))[0])
+    sc = bf16_round(np.exp(sc - np.max(sc)) / np.sum(np.exp(sc - np.max(sc))))
+    ref = bf16_round(sc @ v_g)
+    assert np.array_equal(got, ref), f"Paged KV gather mismatch: max={np.max(np.abs(got - ref))}"
+    assert stats.bank_conflicts == 0
+
+
+def test_compile_real_vision_and_hybrid_ssm_blocks() -> None:
+    """Week-4 ISA completeness gate: real Qwen3.5-2B ViT vision (MX8+2D+Pool) & hybrid short-conv (MX4+CONV_STEP)."""
+    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not hub.exists():
+        return
+    snap = sorted(hub.iterdir())[0]
+    st = SafetensorsStore.open(snap)
+    rng = np.random.default_rng(55)
+
+    # 1. Real Vision block (model.visual.blocks.0.mlp.linear_fc1, first 512 out channels x 1024 in, M=16 patches)
+    w_vis = st.load("model.visual.blocks.0.mlp.linear_fc1.weight")[:512, :]
+    w_vis_q = quantize(w_vis, "mx8")
+    patches = bf16_round((rng.standard_normal((16, 1024)) * 0.25).astype(np.float32))
+    sim_v = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    prog_v, fc1_dram, pool_dram, _ = compile_vision_mlp_and_pool(sim=sim_v, patches=patches, w_fc1_q=w_vis_q, pool_k=2)
+    stats_v = sim_v.run(prog_v)
+    fc1_got = sim_v.dram_read_bf16(fc1_dram, (16, 512))
+    pool_got = sim_v.dram_read_bf16(pool_dram, (8, 256))
+
+    ref_lin = matmul_golden(patches, w_vis_q, out_bf16=True)
+    ref_gelu = bf16_round(0.5 * ref_lin * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (ref_lin + 0.044715 * (ref_lin ** 3)))))
+    ref_pool = bf16_round(ref_gelu.reshape(8, 2, 256, 2).mean(axis=(1, 3)))
+    cos_v = float(np.dot(fc1_got.ravel(), ref_gelu.ravel()) / (np.linalg.norm(fc1_got) * np.linalg.norm(ref_gelu)))
+    assert cos_v > 0.9999, f"Vision MX8+GELU cosine {cos_v}"
+    cos_p = float(np.dot(pool_got.ravel(), ref_pool.ravel()) / (np.linalg.norm(pool_got) * np.linalg.norm(ref_pool)))
+    assert cos_p > 0.9999, f"Vision AVGPOOL cosine {cos_p}"
+    assert stats_v.bank_conflicts == 0 and stats_v.overlap_cycles > 0
+
+    # 2. Real Hybrid Short-Conv block (Qwen3.5-2B layer 0: in_proj_z [2048,2048] + conv1d[:2048] + out_proj [2048,2048])
+    norm_w = st.load("model.language_model.layers.0.input_layernorm.weight")
+    in_q = quantize(st.load("model.language_model.layers.0.linear_attn.in_proj_z.weight"), "mx4")
+    conv_w = st.load("model.language_model.layers.0.linear_attn.conv1d.weight")[:2048, 0, :]
+    out_q = quantize(st.load("model.language_model.layers.0.linear_attn.out_proj.weight"), "mx4")
+    x = bf16_round((rng.standard_normal((1, 2048)) * 0.3).astype(np.float32))
+
+    sim_h = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    prog_h, y_dram, _ = compile_hybrid_shortconv_block(
+        sim=sim_h, x=x, norm_w=norm_w, in_proj_q=in_q, conv_w=conv_w, out_proj_q=out_q, eps_pow=6
+    )
+    stats_h = sim_h.run(prog_h)
+    y_got = sim_h.dram_read_bf16(y_dram, (1, 2048))
+
+    # Golden reference matching exact n_tile=256 reduction order (bit-exact!)
+    w_in_raw = st.load("model.language_model.layers.0.linear_attn.in_proj_z.weight")
+    w_out_raw = st.load("model.language_model.layers.0.linear_attn.out_proj.weight")
+    def tiled_mm(a: np.ndarray, w_raw: np.ndarray, nt: int = 256) -> np.ndarray:
+        return np.concatenate([matmul_golden(a, quantize(w_raw[i : i + nt], "mx4")) for i in range(0, w_raw.shape[0], nt)], axis=1)
+
+    h1 = bf16_round(x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)) * bf16_round(norm_w))
+    mid = tiled_mm(h1, w_in_raw)
+    mid = bf16_round(mid * bf16_round(conv_w)[:, -1])
+    mid = bf16_round(mid / (1.0 + np.exp(-mid)))
+    y_ref = bf16_round(x + tiled_mm(mid, w_out_raw))
+    assert np.array_equal(y_got, y_ref), f"Hybrid short-conv NOT BIT-EXACT: max={np.max(np.abs(y_got - y_ref))}"
+    assert stats_h.dram_bw_util_pct >= 80.0, f"Hybrid short-conv DRAM BW {stats_h.dram_bw_util_pct:.1f}% < 80%"
+    assert stats_h.bank_conflicts == 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -565,6 +652,8 @@ def main() -> None:
         test_sim_full_real_transformer_layer_bit_exact,
         test_compile_tiled_gemm_prefill_bit_exact,
         test_compile_full_real_model_decode_bw_gate,
+        test_compile_paged_kv_gather_bit_exact,
+        test_compile_real_vision_and_hybrid_ssm_blocks,
     ]
     for fn in tests:
         fn()
