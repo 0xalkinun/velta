@@ -1,6 +1,6 @@
 # Velta ISA & Memory Model Specification (v0.1-frozen)
 
-Status: **`v0.1-frozen`** — verified bit-exact across LLM decode, prefill GEMM, paged KV gather, real hybrid short-conv/SSM, and real ViT vision blocks.
+Frozen `v0.1` architecture specification — verified bit-exact across LLM decode, prefill GEMM, paged KV gather, hybrid short-conv/SSM, and ViT vision blocks.
 
 ## 1. Tile Architecture
 
@@ -10,7 +10,7 @@ A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-c
 2. **Dual-Regime Composable MAC Engine (`MX4` / `MX8` / `BF16`, `FP32` acc)** — Executes skinny GEMV (`M=1–4`, channel-parallel decode) and tiled GEMM (`M>=16`, weight-reusing prefill/vision/DiT).
 3. **SRAM Vector & State Engine (`BF16` / `FP32`)** — Runs `RMSNorm`, `RoPE`, `SiLU`/`GELU`, `Softmax`, short-conv / SSM state updates, depthwise conv, pooling, and bilinear resize entirely in SRAM (zero host CPU fallback).
 
-## 2. Number Formats & Contiguous DRAM/SRAM Block Layout (Locked — Phase 1)
+## 2. Number Formats & Contiguous DRAM/SRAM Block Layout
 
 - **Block Size:** `G=32` elements along the reduction dimension (`K`), packed contiguously as `[scale | packed_data]` so every weight tile fetches in a single DMA burst:
   - `MX4` (`17 B / 32 elems`, `4.25 bpw`): `1B E8M0` scale (bias `127`, MSE-optimal offline exponent) + `16B` OCP `FP4 E2M1` nibbles (low=even, high=odd; `-0.0` canonicalized to `0`).
@@ -49,13 +49,12 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 | `0xE` | **Control** | `LOOP` | Hardware zero-overhead static loop (`dim0=count`, `dst=target_pc`) |
 | `0xF` | **Control** | `HALT` | Terminate tile program execution |
 
-## 4. Phase 2 Lock Checklist
+## 4. Memory Alignment & Execution Guarantees
 
-- [x] Fixed-width 128-bit binary instruction encoding & 16-opcode layout (`velta/isa.py`)
-- [x] Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`)
-- [x] SRAM bank geometry, 64B alignment, and bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`)
-- [x] Formal cycle semantics for `WAIT_DMA` / `WAIT_COMP` and async overlap (`TileSim` in `velta/sim.py`)
-- [x] Golden co-sim bundle format (`program.vbin`, `dram_init.bin`, `dram_golden.bin`, `manifest.json`) via `export_cosim_bundle` in `velta/sim.py`
+- Fixed-width 128-bit binary instruction encoding & 16-opcode layout (`velta/isa.py`).
+- Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`).
+- Banked SRAM geometry, 64B alignment, and bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`).
+- Cycle-accurate barrier semantics for `WAIT_DMA` / `WAIT_COMP` and async overlap (`TileSim` in `velta/sim.py`).
 
 ## 5. Golden Co-Sim Bundle Contract (`velta-rtl`)
 
