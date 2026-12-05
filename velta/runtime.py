@@ -38,6 +38,10 @@ REG_IMEM_W0        = 0x34
 REG_IMEM_W1        = 0x38
 REG_IMEM_W2        = 0x3C
 REG_IMEM_W3        = 0x40
+REG_PROG_BASE_LO   = 0x44
+REG_PROG_BASE_HI   = 0x48
+REG_PROG_LEN       = 0x4C
+REG_ICACHE_MISSES  = 0x50
 
 
 @dataclass(frozen=True)
@@ -195,6 +199,7 @@ class FPGAMmioBackend(VeltaBackend):
     ):
         self.cfg = cfg
         self.tag = "[fpga]"
+        self._dram_size = dram_size
         self._ctrl_fd = os.open(str(ctrl_path), os.O_RDWR | os.O_SYNC)
         self._dram_fd = os.open(str(dram_path), os.O_RDWR | os.O_SYNC)
         self._ctrl_mm = mmap.mmap(self._ctrl_fd, ctrl_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
@@ -223,6 +228,13 @@ class FPGAMmioBackend(VeltaBackend):
     def load_program(self, program: bytes) -> None:
         if len(program) % 16 != 0:
             raise ValueError("Program length must be a multiple of 16 bytes")
+        n_insts = len(program) // 16
+        if n_insts > 4096:
+            raise ValueError(
+                f"Direct MMIO IMEM supports at most 4096 instructions (got {n_insts}); "
+                "use execute() for streaming DRAM instruction fetch"
+            )
+        self._reg_w(REG_PROG_LEN, 0)
         self._reg_w(REG_IMEM_WR_PC, 0)
         for i in range(0, len(program), 16):
             w0, w1, w2, w3 = struct.unpack("<IIII", program[i : i + 16])
@@ -232,8 +244,18 @@ class FPGAMmioBackend(VeltaBackend):
             self._reg_w(REG_IMEM_W3, w3)
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        if len(program) == 0 or len(program) % 16 != 0:
+            raise ValueError("Program must be non-empty and a multiple of 16 bytes")
+        prog_base = (dram_used + 63) & ~63
+        if prog_base + len(program) > self._dram_size:
+            raise MemoryError(
+                f"Program ({len(program)} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({self._dram_size} bytes)"
+            )
+        self.write_dram(prog_base, program)
         self._reg_w(REG_CTRL, 0x2)  # soft reset tile
-        self.load_program(program)
+        self._reg_w(REG_PROG_BASE_LO, prog_base & 0xFFFFFFFF)
+        self._reg_w(REG_PROG_BASE_HI, (prog_base >> 32) & 0xFF)
+        self._reg_w(REG_PROG_LEN, len(program) // 16)
         self._reg_w(REG_CTRL, 0x1)  # start pulse
         while (self._reg_r(REG_STATUS) & 0x1) == 0:
             pass

@@ -36,7 +36,11 @@ from velta.compile import (
 from velta.runtime import (
     FPGAMmioBackend,
     REG_CYCLE_COUNT,
+    REG_ICACHE_MISSES,
     REG_IMEM_W3,
+    REG_PROG_BASE_HI,
+    REG_PROG_BASE_LO,
+    REG_PROG_LEN,
     REG_STATUS,
     SimBackend,
     VerilatorAXIBackend,
@@ -733,10 +737,31 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
             payload = b"VeltaFPGA!!"
             fpga.write_dram(64, payload)
             assert fpga.read_dram(64, len(payload)) == payload
-            prog = encode_program([Inst(op=Op.HALT)])
-            res = fpga.execute(prog, 128)
+            prog = encode_program([Inst(op=Op.WAIT, flags=0), Inst(op=Op.HALT)])
+            res = fpga.execute(prog, 100)  # aligns to 128 (0x80)
             assert res.tag == "[fpga]" and res.cycles == 12345
-            assert fpga._reg_r(REG_IMEM_W3) == struct.unpack("<I", prog[12:16])[0]
+            assert fpga.read_dram(128, len(prog)) == prog
+            assert fpga._reg_r(REG_PROG_BASE_LO) == 128
+            assert fpga._reg_r(REG_PROG_BASE_HI) == 0
+            assert fpga._reg_r(REG_PROG_LEN) == 2
+            assert fpga._reg_r(REG_ICACHE_MISSES) == 0
+
+            # Verify DRAM overflow raises MemoryError
+            try:
+                fpga.execute(prog, 65536)
+                raise AssertionError("Expected MemoryError on DRAM overflow")
+            except MemoryError:
+                pass
+
+            # Verify legacy direct-IMEM load_program() sets REG_PROG_LEN=0 and enforces 4096 ceiling
+            fpga.load_program(prog)
+            assert fpga._reg_r(REG_PROG_LEN) == 0
+            assert fpga._reg_r(REG_IMEM_W3) == struct.unpack("<I", prog[28:32])[0]
+            try:
+                fpga.load_program(b"\x00" * (4097 * 16))
+                raise AssertionError("Expected ValueError on >4096 direct MMIO IMEM load")
+            except ValueError:
+                pass
         finally:
             fpga.close()
 
@@ -810,6 +835,46 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
             logits_rtl, res_rtl = cm_rtl.run_token_exec(3, pos=0)
             assert res_rtl.tag == "[verilator-axi4]" and res_rtl.bank_conflicts == 0
             assert np.array_equal(logits_sim, logits_rtl), f"GGUF Sim vs Verilator-AXI4 mismatch: max={np.max(np.abs(logits_sim - logits_rtl))}"
+
+            # 4. VEL-8: Verify VerilatorAXIBackend executes >5,000-inst streaming DRAM program bit-exact vs SimBackend!
+            x_vec = bf16_round((rng.standard_normal((2, 8)) * 0.5).astype(np.float32))
+            y_inc = bf16_round((rng.standard_normal((2, 8)) * 0.1).astype(np.float32))
+            long_insts: list[Inst] = [
+                Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0x00000, dram_addr=0x000, size=x_vec.size * 2),
+                Inst(op=Op.DMA_LOAD, slot=1, sram_addr=0x20000, dram_addr=0x100, size=y_inc.size * 2),
+                wait_dma(0x3),
+            ]
+            loop_entry = len(long_insts)
+            long_insts.extend([
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=0x00000, src0=0x00000, src1=0x20000, dim0=2, dim1=8),
+                wait_comp(),
+            ])
+            while len(long_insts) < 5120:
+                long_insts.append(Inst(op=Op.WAIT, flags=0))
+            long_insts.extend([
+                Inst(op=Op.LOOP, dst=loop_entry, dim0=2),
+                Inst(op=Op.DMA_STORE, slot=0, sram_addr=0x00000, dram_addr=0x200, size=x_vec.size * 2),
+                wait_dma(0x1),
+                Inst(op=Op.HALT),
+            ])
+            assert len(long_insts) > 5000
+            long_prog = encode_program(long_insts)
+
+            sb = SimBackend(dram_mb=2, cfg=FPGA_DDR4_CFG)
+            sb.write_bf16(0x000, x_vec)
+            sb.write_bf16(0x100, y_inc)
+            sb.execute(long_prog, 0x400)
+            got_sim_5k = sb.read_bf16(0x200, (2, 8))
+
+            vb = VerilatorAXIBackend(axi_bin, dram_mb=2, cfg=FPGA_DDR4_CFG)
+            vb.write_bf16(0x000, x_vec)
+            vb.write_bf16(0x100, y_inc)
+            res_5k = vb.execute(long_prog, 0x400)
+            got_rtl_5k = vb.read_bf16(0x200, (2, 8))
+            assert res_5k.tag == "[verilator-axi4]" and res_5k.bank_conflicts == 0
+            assert np.array_equal(got_sim_5k, got_rtl_5k), (
+                f"VEL-8 5k-inst Sim vs Verilator-AXI4 mismatch: max={np.max(np.abs(got_sim_5k - got_rtl_5k))}"
+            )
 
 
 def test_multitile_ring_noc_scaling_real_weights() -> None:
