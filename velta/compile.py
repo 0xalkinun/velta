@@ -1041,3 +1041,128 @@ def compile_dit_adaln_mlp_block(
         Inst(op=Op.HALT),
     ])
     return encode_program(prog), y_dram, dram_ptr
+
+
+def compile_sparse_moe_block(
+    *,
+    sim: TileSim,
+    x: np.ndarray,
+    w_router_q: QuantTensor,
+    experts_gate: list[QuantTensor],
+    experts_up: list[QuantTensor],
+    experts_down: list[QuantTensor],
+    active_ids: list[int],
+    gate_weights: np.ndarray,
+) -> tuple[bytes, int, int, int]:
+    """Compile a Sparse MoE block (Mixtral / Qwen3-MoE / DeepSeek pattern):
+      1. Router logits [1, E] via MATMUL_MX8 + SOFTMAX
+      2. For each active top-k expert, stream ONLY active expert MX4 weights via DMA_GATHER
+         (zero DRAM reads for inactive E - k experts!), compute SwiGLU, scale by gate weight,
+         and accumulate into output [1, d].
+    Returns (encoded_program, router_probs_dram, out_dram, dram_bytes_used).
+    """
+    m, d = x.shape
+    n_exp = w_router_q.shape[0]
+    inter = experts_gate[0].shape[0]
+    assert m == 1 and len(experts_gate) == n_exp and len(active_ids) == len(gate_weights)
+
+    fmt_e = experts_gate[0].fmt
+    op_e, fl_e = _matmul_op_and_flags(fmt_e)
+    op_r, fl_r = _matmul_op_and_flags(w_router_q.fmt)
+    row_b_d = _row_bytes(d, fmt_e)
+    row_b_i = _row_bytes(inter, fmt_e)
+
+    dram_ptr = 0
+    def dalloc(sz: int) -> int:
+        nonlocal dram_ptr
+        a = dram_ptr
+        dram_ptr = _align(dram_ptr + sz, 64)
+        return a
+
+    x_dram = dalloc(d * 2); sim.dram_write_bf16(x_dram, x)
+    r_raw = pack_blocks(w_router_q); r_dram = dalloc(len(r_raw)); sim.dram_write(r_dram, r_raw)
+    # Contiguous expert tables in DRAM: [E * inter, row_b_d] for gate/up, [E * d, row_b_i] for down
+    g_table = b"".join(pack_blocks(q) for q in experts_gate)
+    u_table = b"".join(pack_blocks(q) for q in experts_up)
+    d_table = b"".join(pack_blocks(q) for q in experts_down)
+    g_dram = dalloc(len(g_table)); sim.dram_write(g_dram, g_table)
+    u_dram = dalloc(len(u_table)); sim.dram_write(u_dram, u_table)
+    d_dram = dalloc(len(d_table)); sim.dram_write(d_dram, d_table)
+
+    # Row-index tables in DRAM for DMA_GATHER of ONLY the active top-k experts
+    idx_gu_drams: list[int] = []
+    idx_dn_drams: list[int] = []
+    gw_drams: list[int] = []
+    for ei, gw in zip(active_ids, gate_weights):
+        gu_idx = np.arange(ei * inter, (ei + 1) * inter, dtype="<u4")
+        dn_idx = np.arange(ei * d, (ei + 1) * d, dtype="<u4")
+        a_gu = dalloc(gu_idx.nbytes); sim.dram_write(a_gu, gu_idx.tobytes()); idx_gu_drams.append(a_gu)
+        a_dn = dalloc(dn_idx.nbytes); sim.dram_write(a_dn, dn_idx.tobytes()); idx_dn_drams.append(a_dn)
+        a_gw = dalloc(64); sim.dram_write_bf16(a_gw, np.array([float(gw)], dtype=np.float32)); gw_drams.append(a_gw)
+
+    probs_dram = dalloc(n_exp * 2)
+    out_dram = dalloc(d * 2)
+
+    sram = SRAMPlan.for_cfg(sim.cfg)
+    s_x = sram.alloc(d * 2)
+    s_probs = sram.alloc(n_exp * 2)
+    s_g = sram.alloc(inter * 2)
+    s_u = sram.alloc(inter * 2)
+    s_eout = sram.alloc(d * 2)
+    s_acc = sram.alloc(d * 2)
+    s_idx_gu = sram.alloc(inter * 4)
+    s_idx_dn = sram.alloc(d * 4)
+    s_gw = sram.alloc(64)
+
+    w_ping, w_pong = sram.w_ping, sram.w_pong
+    prog: list[Inst] = [
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE[w_router_q.fmt]), sram_addr=w_ping, dram_addr=r_dram, size=len(r_raw)),
+        wait_dma((1 << 0) | (1 << 2)),
+        # 1. Router projection (MX8) + Softmax
+        Inst(op=op_r, flags=fl_r, dst=s_probs, src0=s_x, src1=w_ping, dim0=1, dim1=n_exp, dim2=d),
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=s_probs, src0=s_probs, dim0=1, dim1=n_exp),
+        wait_comp(),
+        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_probs, dram_addr=probs_dram, size=n_exp * 2),
+        wait_dma(1 << 2),
+    ]
+
+    # 2. Sparse top-k expert execution using DMA_GATHER on active expert slices only
+    for k_i in range(len(active_ids)):
+        prog.extend([
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["fp32"]), sram_addr=s_idx_gu, dram_addr=idx_gu_drams[k_i], size=inter * 4),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["fp32"]), sram_addr=s_idx_dn, dram_addr=idx_dn_drams[k_i], size=d * 4),
+            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_gw, dram_addr=gw_drams[k_i], size=2),
+            wait_dma(1 << 2),
+            # Gather active expert gate weights into PING, then overlap up weights into PONG!
+            Inst(op=Op.DMA_GATHER, slot=0, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_ping, dram_addr=g_dram, size=(inter << 12) | row_b_d, stride=s_idx_gu),
+            wait_dma(1 << 0),
+            Inst(op=Op.DMA_GATHER, slot=1, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_pong, dram_addr=u_dram, size=(inter << 12) | row_b_d, stride=s_idx_gu),
+            Inst(op=op_e, flags=fl_e, dst=s_g, src0=s_x, src1=w_ping, dim0=1, dim1=inter, dim2=d),
+            wait_dma(1 << 1),
+            wait_comp(),
+            # Overlap down weights into PING while up_proj computes from PONG!
+            Inst(op=Op.DMA_GATHER, slot=0, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_ping, dram_addr=d_dram, size=(d << 12) | row_b_i, stride=s_idx_dn),
+            Inst(op=op_e, flags=fl_e, dst=s_u, src0=s_x, src1=w_pong, dim0=1, dim1=inter, dim2=d),
+            wait_comp(),
+            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_g, src0=s_g, dim0=1, dim1=inter),
+            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_g, src0=s_g, src1=s_u, dim0=1, dim1=inter),
+            wait_comp(),
+            wait_dma(1 << 0),
+            Inst(op=op_e, flags=fl_e, dst=s_eout, src0=s_g, src1=w_ping, dim0=1, dim1=d, dim2=inter),
+            wait_comp(),
+            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_eout, src0=s_eout, src1=s_gw, dim0=1, dim1=d),
+            wait_comp(),
+        ])
+        if k_i == 0:
+            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=s_acc, src0=s_eout, dim0=1, dim1=d))
+        else:
+            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_acc, src0=s_acc, src1=s_eout, dim0=1, dim1=d))
+        prog.append(wait_comp())
+
+    prog.extend([
+        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_acc, dram_addr=out_dram, size=d * 2),
+        wait_dma(1 << 2),
+        Inst(op=Op.HALT),
+    ])
+    return encode_program(prog), probs_dram, out_dram, dram_ptr

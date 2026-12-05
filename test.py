@@ -30,6 +30,7 @@ from velta.compile import (
     compile_tiled_gemm,
     compile_conv2d_im2col,
     compile_dit_adaln_mlp_block,
+    compile_sparse_moe_block,
     compile_vision_mlp_and_pool,
 )
 from velta.runtime import (
@@ -834,6 +835,47 @@ def test_multitile_ring_noc_scaling_real_weights() -> None:
         assert st_t.dram_bw_util_pct >= 85.0 and st_t.bank_conflicts == 0
 
 
+def test_compile_sparse_moe_top2_of_8_bit_exact() -> None:
+    """Verify Sparse MoE (top-2 of 8 experts via DMA_GATHER + MX4 SwiGLU) skips inactive experts bit-exact."""
+    rng = np.random.default_rng(404)
+    d, inter, n_exp = 64, 128, 8
+    x = bf16_round((rng.standard_normal((1, d)) * 0.4).astype(np.float32))
+    w_r = quantize((rng.standard_normal((n_exp, d)) * 0.2).astype(np.float32), "mx8")
+    eg = [quantize((rng.standard_normal((inter, d)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+    eu = [quantize((rng.standard_normal((inter, d)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+    ed = [quantize((rng.standard_normal((d, inter)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+
+    # Compute router probs and pick top-2 experts
+    r_logits = matmul_golden(x, w_r)
+    r_probs = bf16_round(np.exp(r_logits - np.max(r_logits)) / np.sum(np.exp(r_logits - np.max(r_logits))))
+    top2 = np.argsort(r_probs[0])[-2:][::-1].tolist()
+    gw = bf16_round(r_probs[0, top2] / np.sum(r_probs[0, top2]))
+
+    sim = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog, probs_d, out_d, _ = compile_sparse_moe_block(
+        sim=sim, x=x, w_router_q=w_r, experts_gate=eg, experts_up=eu, experts_down=ed, active_ids=top2, gate_weights=gw
+    )
+    stats = sim.run(prog)
+    got_probs = sim.dram_read_bf16(probs_d, (1, n_exp))
+    got_out = sim.dram_read_bf16(out_d, (1, d))
+
+    # Golden sparse MoE reference
+    ref_out = np.zeros((1, d), dtype=np.float32)
+    for idx, (ei, w_g) in enumerate(zip(top2, gw)):
+        g = matmul_golden(x, eg[ei])
+        u = matmul_golden(x, eu[ei])
+        mid = bf16_round(bf16_round(g / (1.0 + np.exp(-g))) * u)
+        eo = bf16_round(matmul_golden(mid, ed[ei]) * w_g)
+        ref_out = eo if idx == 0 else bf16_round(ref_out + eo)
+
+    assert np.array_equal(got_probs, r_probs), "Router softmax mismatch"
+    assert np.array_equal(got_out, ref_out), f"Sparse MoE mismatch: max={np.max(np.abs(got_out - ref_out))}"
+    # Confirm we read ONLY ~2/8 of expert weights (dram read << total 8-expert size)
+    all_8_bytes = sum(q.nbytes for q in eg + eu + ed)
+    assert stats.dma_bytes_read < all_8_bytes * 0.4, "Should skip inactive experts!"
+    assert stats.bank_conflicts == 0 and stats.overlap_cycles > 0
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -858,6 +900,7 @@ def main() -> None:
         test_compile_yolo_conv2d_and_dit_adaln_bit_exact,
         test_fpga_mmio_backend_and_gguf_compiled_decode,
         test_multitile_ring_noc_scaling_real_weights,
+        test_compile_sparse_moe_top2_of_8_bit_exact,
     ]
     for fn in tests:
         fn()
