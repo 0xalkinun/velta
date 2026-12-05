@@ -4,6 +4,7 @@ and async double-buffered DMA scheduling emitting 16-opcode binary ISA.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -99,8 +100,22 @@ class DoubleBufferScheduler:
         self.prog: list[Inst] = []
         self._bufs = (sram.w_ping, sram.w_pong)
         self._toggle = 0  # 0 -> PING (slot 0), 1 -> PONG (slot 1)
-        # Pending prefetched tile: (slot, sram_addr, dram_addr, size) or None
+        # Pending prefetched tile: (slot, sram_addr) or None
         self._prefetched: tuple[int, int] | None = None
+        self._loop_depth = 0
+
+    def _clamp_n_tile(self, n: int, k: int, fmt: str, n_tile: int) -> int:
+        if n <= 0 or n_tile <= 0:
+            raise ValueError(f"n and n_tile must be positive (got n={n}, n_tile={n_tile})")
+        rbytes = _row_bytes(k, fmt)
+        if rbytes <= 0:
+            raise ValueError(f"Invalid row size ({rbytes}B) for K={k}, fmt={fmt}")
+        max_n = min(4095, self.sram.w_slot_bytes // rbytes)
+        if max_n < 1:
+            raise MemoryError(
+                f"Single weight row ({rbytes}B for K={k}, fmt={fmt}) exceeds weight slot {self.sram.w_slot_bytes}B"
+            )
+        return min(n, n_tile, max_n)
 
     def _issue_load(self, dram_addr: int, nbytes: int, fmt: str) -> tuple[int, int]:
         slot = self._toggle
@@ -120,12 +135,48 @@ class DoubleBufferScheduler:
         self._toggle ^= 1
         return slot, buf
 
-    def prefetch_first_tile(self, dram_addr: int, n: int, k: int, fmt: str, n_tile: int) -> None:
+    def prefetch_first_tile(self, dram_addr: int, n: int, k: int, fmt: str, n_tile: int) -> int:
         """Start DMA for the first tile of an upcoming linear projection (hides vector/norm latency)."""
-        assert self._prefetched is None
-        nt = min(n, n_tile)
+        if self._prefetched is not None:
+            raise ValueError("Cannot prefetch while another prefetched tile is pending")
+        nt = self._clamp_n_tile(n, k, fmt, n_tile)
         nb = nt * _row_bytes(k, fmt)
         self._prefetched = self._issue_load(dram_addr, nb, fmt)
+        return nt
+
+    def emit_loop(self, count: int, body_fn: Callable[[], None]) -> None:
+        """Emit a hardware Op.LOOP block repeating `body_fn()` `count` times (max depth 4)."""
+        if isinstance(count, bool) or not (1 <= count <= 65535):
+            raise ValueError(f"Loop count must be in [1, 65535] (got {count!r})")
+        if self._loop_depth >= 4:
+            raise ValueError("Hardware loop nesting depth cannot exceed 4")
+        if self._prefetched is not None:
+            raise ValueError("Cannot enter emit_loop with a pending prefetched tile")
+        if count == 1:
+            body_fn()
+            if self._prefetched is not None:
+                raise ValueError("emit_loop body left a pending prefetched tile")
+            return
+
+        start_pc = len(self.prog)
+        if start_pc > 0xFFFFFF:
+            raise ValueError(f"Loop target PC {start_pc} exceeds 24-bit ISA dst field")
+        start_toggle = self._toggle
+        self._loop_depth += 1
+        try:
+            body_fn()
+        finally:
+            self._loop_depth -= 1
+        if len(self.prog) <= start_pc:
+            raise ValueError("emit_loop body must emit at least one instruction")
+        if self._prefetched is not None:
+            raise ValueError("emit_loop body left a pending prefetched tile")
+        if self._toggle != start_toggle:
+            raise ValueError(
+                "emit_loop body changed ping-pong toggle parity; "
+                "odd weight-tile loads inside a loop would corrupt banks across iterations"
+            )
+        self.prog.append(Inst(op=Op.LOOP, dst=start_pc, dim0=count))
 
     def emit_linear_decode(
         self,
@@ -143,9 +194,7 @@ class DoubleBufferScheduler:
         """Emit double-buffered skinny GEMV (M=1..4) streaming output channels N."""
         op, base_flags = _matmul_op_and_flags(fmt)
         rbytes = _row_bytes(k, fmt)
-        # Cap n_tile so each tile fits in a single weight bank slot (<=4095 dim1 limit)
-        max_n = min(4095, self.sram.w_slot_bytes // rbytes)
-        nt = max(32, min(n_tile, max_n))
+        nt = self._clamp_n_tile(n, k, fmt, n_tile)
         tiles = [(n0, min(nt, n - n0)) for n0 in range(0, n, nt)]
 
         if self._prefetched is not None:
@@ -166,10 +215,8 @@ class DoubleBufferScheduler:
                 nxt_slot, nxt_buf = self._issue_load(w_dram + n1 * rbytes, tn1 * rbytes, fmt)
             elif next_prefetch is not None:
                 nd, nn, nk, nf, nnt = next_prefetch
-                nr = _row_bytes(nk, nf)
-                nmax = min(4095, self.sram.w_slot_bytes // nr)
-                t0 = min(nn, max(32, min(nnt, nmax)))
-                self._prefetched = self._issue_load(nd, t0 * nr, nf)
+                t0 = self._clamp_n_tile(nn, nk, nf, nnt)
+                self._prefetched = self._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
                 nxt_slot, nxt_buf = -1, -1
             else:
                 nxt_slot, nxt_buf = -1, -1
@@ -929,7 +976,12 @@ def compile_conv2d_im2col(
     prog = sched.prog
 
     # Prefetch MX8 conv weights into PING bank while DMA_LOAD_2D gathers im2col patches!
-    sched.prefetch_first_tile(w_dram, cout, k_pad, fmt, n_tile=cout)
+    loaded_n = sched.prefetch_first_tile(w_dram, cout, k_pad, fmt, n_tile=cout)
+    if loaded_n != cout:
+        raise MemoryError(
+            f"Conv2D weights ({cout} rows x {_row_bytes(k_pad, fmt)}B) exceed single weight slot "
+            f"({sram.w_slot_bytes}B) or dim1 limit (loaded {loaded_n}/{cout} rows)"
+        )
     # Extract each [kh, kw, cin] patch directly from DRAM using DMA_LOAD_2D
     patch_row_bytes = kw * cin * 2
     img_row_bytes = w * cin * 2

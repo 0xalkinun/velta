@@ -26,7 +26,14 @@ def _resolve_model(path_str: str) -> Path:
     raise FileNotFoundError(f"Model path or cached HF repo not found: {path_str}")
 
 
-def main() -> None:
+def _positive_int(val: str) -> int:
+    n = int(val)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("--dram-mb must be positive")
+    return n
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python3 -m velta", description="Velta on-device AI accelerator CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -38,10 +45,23 @@ def main() -> None:
     r.add_argument("--profile", choices=["edge", "fpga"], default="edge")
     r.add_argument("--fmt", choices=["mx4", "int4", "mx8", "int8", "bf16"], default="mx4")
     r.add_argument("--layers", type=int, default=None, help="Optional layer cap (e.g. 1 for fast Verilator runs)")
+    r.add_argument(
+        "--dram-mb",
+        type=_positive_int,
+        default=None,
+        help="DRAM size in MiB (defaults: sim=256/1600, verilator-axi4=128, fpga=64)",
+    )
     r.add_argument("--axi-bin", default=None, help="Path to Vvelta_axi_top binary")
     r.add_argument("--ctrl-dev", default="/dev/uio0", help="FPGA AXI4-Lite UIO/XDMA device")
     r.add_argument("--dram-dev", default="/dev/mem", help="FPGA DRAM device")
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.dram_mb is not None and args.dram_mb <= 0:
+        ap.error("--dram-mb must be positive")
 
     model_path = _resolve_model(args.model)
     store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
@@ -50,12 +70,16 @@ def main() -> None:
 
     backend: VeltaBackend
     if args.backend == "sim":
-        dram_mb = 1600 if is_hybrid else 256
+        dram_mb = args.dram_mb if args.dram_mb is not None else (1600 if is_hybrid else 256)
         backend = SimBackend(dram_mb=dram_mb, cfg=cfg)
     elif args.backend == "verilator-axi4":
-        backend = VerilatorAXIBackend(axi_bin=args.axi_bin, dram_mb=128, cfg=FPGA_DDR4_CFG)
+        dram_mb = args.dram_mb if args.dram_mb is not None else 128
+        backend = VerilatorAXIBackend(axi_bin=args.axi_bin, dram_mb=dram_mb, cfg=FPGA_DDR4_CFG)
     else:
-        backend = FPGAMmioBackend(args.ctrl_dev, args.dram_dev, cfg=FPGA_DDR4_CFG)
+        dram_mb = args.dram_mb if args.dram_mb is not None else 64
+        backend = FPGAMmioBackend(
+            args.ctrl_dev, args.dram_dev, dram_size=dram_mb * 1024 * 1024, cfg=FPGA_DDR4_CFG
+        )
 
     from transformers import AutoTokenizer
     tok_src = str(model_path if model_path.is_dir() else model_path.parent)

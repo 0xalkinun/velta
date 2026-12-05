@@ -25,6 +25,8 @@ from velta.isa import (
 )
 from velta.compile import (
     CompiledTransformer,
+    DoubleBufferScheduler,
+    SRAMPlan,
     compile_hybrid_shortconv_block,
     compile_paged_kv_attention,
     compile_tiled_gemm,
@@ -33,8 +35,12 @@ from velta.compile import (
     compile_sparse_moe_block,
     compile_vision_mlp_and_pool,
 )
+import velta.runtime as velta_runtime
 from velta.runtime import (
+    DRAM_ADDR_LIMIT,
     FPGAMmioBackend,
+    IMEM_MAX_INSTS,
+    PROG_LEN_MAX,
     REG_CYCLE_COUNT,
     REG_ICACHE_MISSES,
     REG_IMEM_W3,
@@ -45,7 +51,7 @@ from velta.runtime import (
     SimBackend,
     VerilatorAXIBackend,
 )
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileSim, export_cosim_bundle, verify_cosim_bundle
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim, export_cosim_bundle, verify_cosim_bundle
 from velta.quant import (
     BLOCK_NBYTES,
     pack_blocks,
@@ -977,6 +983,365 @@ def test_vla_robotics_pipeline_determinism() -> None:
     assert res["bw_pct"] > 90.0 and res["p99_ms"] < 2.0
 
 
+
+def test_fpga_1mb_qwen35_and_scheduler_clamping() -> None:
+    """Verify unified n_tile clamping (edge cases + real Qwen3.5-2B on 1 MB FPGA_DDR4_CFG)."""
+    rng = np.random.default_rng(901)
+    k = 64
+    x = bf16_round((rng.standard_normal((1, k)) * 0.4).astype(np.float32))
+
+    # 1. Edge cases on DoubleBufferScheduler._clamp_n_tile
+    tiny_sram = SRAMPlan(act_base=0, act_limit=4096, w_ping=4 * FPGA_DDR4_CFG.sram_bank_bytes,
+                         w_pong=6 * FPGA_DDR4_CFG.sram_bank_bytes, w_slot_bytes=16)
+    tiny_sched = DoubleBufferScheduler(tiny_sram)
+    for bad_n, bad_nt in ((0, 16), (-1, 16), (16, 0), (16, -4)):
+        try:
+            tiny_sched._clamp_n_tile(bad_n, k, "mx4", bad_nt)
+            raise AssertionError("Expected ValueError on non-positive n/n_tile")
+        except ValueError:
+            pass
+    for fn in (
+        lambda: tiny_sched._clamp_n_tile(32, k, "mx4", 32),
+        lambda: tiny_sched.prefetch_first_tile(0, 32, k, "mx4", 32),
+        lambda: tiny_sched.emit_linear_decode(dst_sram=0, src_sram=0, w_dram=0, m=1, n=32, k=k, fmt="mx4", n_tile=32),
+    ):
+        try:
+            fn()
+            raise AssertionError("Expected MemoryError when single row exceeds w_slot_bytes")
+        except MemoryError:
+            pass
+
+    # 2. Small w_slot_bytes where max_n < 32 (rbytes=34B, w_slot_bytes=512B -> max_n=15 < 32)
+    n_small = 40
+    w1_q = quantize((rng.standard_normal((n_small, k)) * 0.2).astype(np.float32), "mx4")
+    sim = TileSim(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sim.dram_write_bf16(0, x)
+    sim.dram_write_quant(0x1000, w1_q)
+    # Poison weight banks to catch any partial-load / stale-SRAM mismatch
+    b = FPGA_DDR4_CFG.sram_bank_bytes
+    sim.sram[4 * b : 8 * b] = b"\xAA" * (4 * b)
+    sram_15 = SRAMPlan(act_base=0, act_limit=4 * b, w_ping=4 * b, w_pong=6 * b, w_slot_bytes=512)
+    s_x = sram_15.alloc(k * 2)
+    s_y = sram_15.alloc(n_small * 2)
+    sc = DoubleBufferScheduler(sram_15)
+    sc.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0, size=k * 2))
+    sc.prog.append(wait_dma(1 << 2))
+    loaded = sc.prefetch_first_tile(0x1000, n_small, k, "mx4", n_tile=256)
+    assert loaded == 15, f"Expected clamped first tile 15, got {loaded}"
+    sc.emit_linear_decode(dst_sram=s_y, src_sram=s_x, w_dram=0x1000, m=1, n=n_small, k=k, fmt="mx4", n_tile=256)
+    sc.prog.append(wait_comp())
+    sc.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_y, dram_addr=0x4000, size=n_small * 2))
+    sc.prog.append(wait_dma(1 << 2))
+    sc.prog.append(Inst(op=Op.HALT))
+    st = sim.run(encode_program(sc.prog))
+    assert st.bank_conflicts == 0
+    assert np.array_equal(sim.dram_read_bf16(0x4000, (1, n_small)), matmul_golden(x, w1_q))
+
+    # 3. n_tile < 32 < n with chained prefetch_first_tile + next_prefetch (regression for old max(32, ...))
+    n_chain = 48
+    w2a_q = quantize((rng.standard_normal((n_chain, k)) * 0.2).astype(np.float32), "mx4")
+    w2b_q = quantize((rng.standard_normal((n_chain, k)) * 0.2).astype(np.float32), "mx4")
+    sim2 = TileSim(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sim2.dram_write_bf16(0, x)
+    sim2.dram_write_quant(0x1000, w2a_q)
+    sim2.dram_write_quant(0x4000, w2b_q)
+    sim2.sram[4 * b : 8 * b] = b"\x55" * (4 * b)
+    sram2 = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+    s_x2 = sram2.alloc(k * 2)
+    s_ya = sram2.alloc(n_chain * 2)
+    s_yb = sram2.alloc(n_chain * 2)
+    sc2 = DoubleBufferScheduler(sram2)
+    sc2.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x2, dram_addr=0, size=k * 2))
+    sc2.prog.append(wait_dma(1 << 2))
+    assert sc2.prefetch_first_tile(0x1000, n_chain, k, "mx4", n_tile=16) == 16
+    sc2.emit_linear_decode(
+        dst_sram=s_ya, src_sram=s_x2, w_dram=0x1000, m=1, n=n_chain, k=k, fmt="mx4", n_tile=16,
+        next_prefetch=(0x4000, n_chain, k, "mx4", 16),
+    )
+    sc2.emit_linear_decode(
+        dst_sram=s_yb, src_sram=s_x2, w_dram=0x4000, m=1, n=n_chain, k=k, fmt="mx4", n_tile=16,
+    )
+    sc2.prog.append(wait_comp())
+    sc2.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_ya, dram_addr=0x8000, size=n_chain * 2))
+    sc2.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_yb, dram_addr=0x9000, size=n_chain * 2))
+    sc2.prog.append(wait_dma(1 << 2))
+    sc2.prog.append(Inst(op=Op.HALT))
+    st2 = sim2.run(encode_program(sc2.prog))
+    assert st2.bank_conflicts == 0
+    assert np.array_equal(sim2.dram_read_bf16(0x8000, (1, n_chain)), matmul_golden(x, w2a_q))
+    assert np.array_equal(sim2.dram_read_bf16(0x9000, (1, n_chain)), matmul_golden(x, w2b_q))
+
+    # 4. compile_conv2d_im2col refuses silent partial weight load when cout exceeds weight slot
+    tiny_cfg = TileConfig(name="tiny", sram_kb=16, sram_banks=8)
+    sim_tiny = TileSim(dram_mb=2, cfg=tiny_cfg)
+    try:
+        compile_conv2d_im2col(
+            sim=sim_tiny,
+            x_nhwc=np.zeros((4, 4, 8), dtype=np.float32),
+            w_conv=np.zeros((64, 3, 3, 8), dtype=np.float32),
+            fmt="mx8",
+        )
+        raise AssertionError("Expected MemoryError when conv2d weights exceed weight slot")
+    except MemoryError:
+        pass
+
+    # 5. Real Qwen/Qwen3.5-2B on 1 MB FPGA_DDR4_CFG vs 4 MB EDGE_LPDDR5X_CFG (bit-exact, 0 conflicts)
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+        return
+    from velta.hybrid import CompiledHybridModel
+
+    store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    # Case A: hidden states (include_lm_head=False), default n_tile=256
+    m_fpga = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16,
+    )
+    m_edge = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16,
+    )
+    for pos, tid in enumerate([760, 6511]):
+        out_f, res_f = m_fpga.decode_step(tid, pos)
+        out_e, res_e = m_edge.decode_step(tid, pos)
+        assert res_f.bank_conflicts == 0 and res_e.bank_conflicts == 0
+        assert np.array_equal(out_f, out_e), f"Qwen3.5-2B 1MB FPGA vs 4MB Edge mismatch at pos={pos}"
+
+    # Case B: lm_head included (vocab_limit=4096, head_fmt=mx8), default n_tile=256
+    mh_fpga = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", head_fmt="mx8",
+        include_lm_head=True, vocab_limit=4096, max_ctx=16,
+    )
+    mh_edge = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", head_fmt="mx8",
+        include_lm_head=True, vocab_limit=4096, max_ctx=16,
+    )
+    log_f, r_f = mh_fpga.decode_step(760, 0)
+    log_e, r_e = mh_edge.decode_step(760, 0)
+    assert log_f.shape == (4096,) and r_f.bank_conflicts == 0 and r_e.bank_conflicts == 0
+    assert np.array_equal(log_f, log_e), "Qwen3.5-2B lm_head 1MB FPGA vs 4MB Edge logits mismatch"
+
+
+def test_runtime_and_cli_bounds_checks() -> None:
+    """Verify strict bounds, capacity, and CLI validation across all runtime backends."""
+    from velta.__main__ import build_parser
+
+    def _expect(exc_type: type[BaseException], fn) -> None:
+        try:
+            fn()
+        except exc_type:
+            return
+        raise AssertionError(f"Expected {exc_type.__name__}")
+
+    halt_prog = encode_program([Inst(op=Op.HALT)])
+
+    # 1. SimBackend bounds & capacity checks
+    _expect(ValueError, lambda: SimBackend(dram_mb=0))
+    _expect(ValueError, lambda: SimBackend(dram_mb=-4))
+    sb = SimBackend(dram_mb=1, cfg=FPGA_DDR4_CFG)
+    lim = 1024 * 1024
+    _expect(ValueError, lambda: sb.write_dram(-1, b"x"))
+    _expect(MemoryError, lambda: sb.write_dram(lim, b"x"))
+    _expect(ValueError, lambda: sb.read_dram(-1, 4))
+    _expect(ValueError, lambda: sb.read_dram(0, -1))
+    _expect(MemoryError, lambda: sb.read_dram(lim - 2, 4))
+    _expect(ValueError, lambda: sb.execute(b"", 64))
+    _expect(ValueError, lambda: sb.execute(b"\x00" * 15, 64))
+    _expect(ValueError, lambda: sb.execute(halt_prog, -1))
+    _expect(MemoryError, lambda: sb.execute(halt_prog, lim + 1))
+
+    # 2. VerilatorAXIBackend bounds & capacity checks
+    _expect(ValueError, lambda: VerilatorAXIBackend(dram_mb=0))
+    _expect(ValueError, lambda: VerilatorAXIBackend(dram_mb=-1))
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        _expect(FileNotFoundError, lambda: VerilatorAXIBackend(tdp / "missing_bin", dram_mb=1))
+        _expect(FileNotFoundError, lambda: VerilatorAXIBackend(tdp, dram_mb=1))
+        fake_bin = tdp / "fake_axi_bin"
+        fake_bin.write_bytes(b"")
+        vb = VerilatorAXIBackend(fake_bin, dram_mb=1, cfg=FPGA_DDR4_CFG)
+        _expect(ValueError, lambda: vb.write_dram(-4, b"abcd"))
+        _expect(MemoryError, lambda: vb.write_dram(lim, b"x"))
+        _expect(ValueError, lambda: vb.read_dram(-1, 4))
+        _expect(ValueError, lambda: vb.read_dram(0, -4))
+        _expect(MemoryError, lambda: vb.read_dram(lim, 1))
+        _expect(ValueError, lambda: vb.execute(b"", 64))
+        _expect(ValueError, lambda: vb.execute(b"\x00" * 12, 64))
+        _expect(ValueError, lambda: vb.execute(halt_prog, -64))
+        _expect(MemoryError, lambda: vb.execute(halt_prog, lim + 1))
+
+        # 3. FPGAMmioBackend bounds, BAR alignment, and capacity checks
+        ctrl_f = tdp / "ctrl.bin"
+        dram_f = tdp / "dram.bin"
+        ctrl_f.write_bytes(b"\x00" * 4096)
+        dram_f.write_bytes(b"\x00" * 65536)
+        _expect(ValueError, lambda: FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=0, dram_size=65536))
+        _expect(ValueError, lambda: FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=0))
+        _expect(ValueError, lambda: FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, dram_offset=-1))
+        fb = FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536)
+        try:
+            _expect(ValueError, lambda: fb._reg_w(-4, 0))
+            _expect(ValueError, lambda: fb._reg_r(-4))
+            _expect(ValueError, lambda: fb._reg_w(2, 0))
+            _expect(ValueError, lambda: fb._reg_r(3))
+            _expect(IndexError, lambda: fb._reg_w(4096, 0))
+            _expect(IndexError, lambda: fb._reg_r(4096))
+            _expect(ValueError, lambda: fb.write_dram(-1, b"x"))
+            _expect(MemoryError, lambda: fb.write_dram(65536, b"x"))
+            _expect(ValueError, lambda: fb.read_dram(-1, 4))
+            _expect(ValueError, lambda: fb.read_dram(0, -1))
+            _expect(MemoryError, lambda: fb.read_dram(65535, 2))
+            _expect(ValueError, lambda: fb.load_program(b""))
+            _expect(ValueError, lambda: fb.load_program(b"\x00" * 15))
+            _expect(ValueError, lambda: fb.load_program(b"\x00" * ((IMEM_MAX_INSTS + 1) * 16)))
+            _expect(ValueError, lambda: fb.execute(b"", 64))
+            _expect(ValueError, lambda: fb.execute(b"\x00" * 10, 64))
+            _expect(ValueError, lambda: fb.execute(halt_prog, -1))
+            _expect(MemoryError, lambda: fb.execute(halt_prog, 65537))
+            _expect(MemoryError, lambda: fb.execute(halt_prog, 65536))
+
+            # Verify PROG_LEN_MAX (24-bit) and DRAM_ADDR_LIMIT (40-bit) enforcement on execute()
+            assert PROG_LEN_MAX == 0xFFFFFF and DRAM_ADDR_LIMIT == (1 << 40)
+            orig_max = velta_runtime.PROG_LEN_MAX
+            orig_lim = velta_runtime.DRAM_ADDR_LIMIT
+            try:
+                velta_runtime.PROG_LEN_MAX = 1
+                two_inst = encode_program([Inst(op=Op.HALT), Inst(op=Op.HALT)])
+                _expect(ValueError, lambda: sb.execute(two_inst, 64))
+                _expect(ValueError, lambda: vb.execute(two_inst, 64))
+                _expect(ValueError, lambda: fb.execute(two_inst, 64))
+                velta_runtime.PROG_LEN_MAX = orig_max
+                velta_runtime.DRAM_ADDR_LIMIT = 64
+                _expect(ValueError, lambda: vb.execute(halt_prog, 64))
+                _expect(ValueError, lambda: fb.execute(halt_prog, 64))
+            finally:
+                velta_runtime.PROG_LEN_MAX = orig_max
+                velta_runtime.DRAM_ADDR_LIMIT = orig_lim
+        finally:
+            fb.close()
+
+    # 4. CLI build_parser() --dram-mb checks
+    import contextlib, io
+    ap = build_parser()
+    assert ap.parse_args(["run", "--model", "foo"]).dram_mb is None
+    assert ap.parse_args(["run", "--model", "foo", "--dram-mb", "512"]).dram_mb == 512
+    with contextlib.redirect_stderr(io.StringIO()):
+        _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "0"]))
+        _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "-1"]))
+
+
+def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
+    """Verify DoubleBufferScheduler.emit_loop emits constant-size Op.LOOP bit-exact on Sim & Verilator-AXI4."""
+    rng = np.random.default_rng(707)
+    d = 64
+    count = 6
+    x = bf16_round((rng.standard_normal((1, d)) * 0.25).astype(np.float32))
+    w_q = quantize((rng.standard_normal((d, d)) * 0.08).astype(np.float32), "mx4")
+
+    def _build_prog(*, use_loop: bool) -> bytes:
+        sram = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+        s_x = sram.alloc(d * 2)
+        s_tmp = sram.alloc(d * 2)
+        sched = DoubleBufferScheduler(sram)
+        sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0, size=d * 2))
+        sched.prog.append(wait_dma(1 << 2))
+
+        def body() -> None:
+            # 2 tiles (64 / 32) -> balanced ping-pong toggle parity across loop iterations
+            sched.emit_linear_decode(dst_sram=s_tmp, src_sram=s_x, w_dram=0x1000, m=1, n=d, k=d, fmt="mx4", n_tile=32)
+            sched.prog.append(wait_comp())
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_tmp, dim0=1, dim1=d))
+            sched.prog.append(wait_comp())
+
+        if use_loop:
+            sched.emit_loop(count, body)
+        else:
+            for _ in range(count):
+                body()
+
+        sched.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0x4000, size=d * 2))
+        sched.prog.append(wait_dma(1 << 2))
+        sched.prog.append(Inst(op=Op.HALT))
+        return encode_program(sched.prog)
+
+    prog_loop = _build_prog(use_loop=True)
+    prog_unroll = _build_prog(use_loop=False)
+    insts_loop = decode_program(prog_loop)
+    insts_unroll = decode_program(prog_unroll)
+    loop_ops = [ins for ins in insts_loop if ins.op == Op.LOOP]
+    assert len(loop_ops) == 1 and loop_ops[0].dim0 == count
+    assert len(insts_loop) < len(insts_unroll), "Looped program should be smaller than 6x unrolled"
+
+    def _run_on(backend) -> tuple[np.ndarray, object]:
+        backend.write_bf16(0, x)
+        w_bytes = backend.write_quant(0x1000, w_q)
+        dram_used = max(0x4000 + d * 2, 0x1000 + w_bytes)
+        res = backend.execute(prog_loop if backend is not sb_unroll else prog_unroll, dram_used)
+        return backend.read_bf16(0x4000, (1, d)), res
+
+    sb_unroll = SimBackend(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sb_loop = SimBackend(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    y_unroll, r_unroll = _run_on(sb_unroll)
+    y_loop, r_loop = _run_on(sb_loop)
+    assert np.all(np.isfinite(y_loop)) and np.linalg.norm(y_loop) > 0.1
+    assert r_unroll.bank_conflicts == 0 and r_loop.bank_conflicts == 0
+    assert np.array_equal(y_loop, y_unroll), "emit_loop output differs from unrolled on SimBackend"
+
+    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+    if axi_bin.is_file():
+        vb = VerilatorAXIBackend(axi_bin, dram_mb=2, cfg=FPGA_DDR4_CFG)
+        y_rtl, r_rtl = _run_on(vb)
+        assert r_rtl.tag == "[verilator-axi4]" and r_rtl.bank_conflicts == 0
+        assert np.array_equal(y_rtl, y_unroll), "emit_loop output differs from unrolled on VerilatorAXIBackend"
+
+    # Guard tests: invalid counts, empty body, stale prefetch, unbalanced toggle, depth > 4, count == 1
+    def _expect_ve(fn) -> None:
+        try:
+            fn()
+        except ValueError:
+            return
+        raise AssertionError("Expected ValueError")
+
+    sram_g = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+    sg = DoubleBufferScheduler(sram_g)
+    _expect_ve(lambda: sg.emit_loop(0, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(-2, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(65536, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(True, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(2, lambda: None))
+
+    # count == 1 executes body once with no Op.LOOP emitted
+    before = len(sg.prog)
+    sg.emit_loop(1, lambda: sg.prog.append(wait_comp()))
+    assert len(sg.prog) == before + 1 and all(ins.op != Op.LOOP for ins in sg.prog[before:])
+
+    # Unbalanced ping-pong toggle (1 tile -> odd loads) raises ValueError
+    sg_odd = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    _expect_ve(lambda: sg_odd.emit_loop(
+        2, lambda: sg_odd.emit_linear_decode(dst_sram=0, src_sram=0, w_dram=0, m=1, n=32, k=64, fmt="mx4", n_tile=32)
+    ))
+
+    # Stale prefetch on entry or exit raises ValueError
+    sg_pf = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    sg_pf.prefetch_first_tile(0, 32, 64, "mx4", 32)
+    _expect_ve(lambda: sg_pf.emit_loop(2, lambda: sg_pf.prog.append(wait_comp())))
+    sg_pf2 = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    _expect_ve(lambda: sg_pf2.emit_loop(2, lambda: sg_pf2.prefetch_first_tile(0, 32, 64, "mx4", 32)))
+
+    # Nesting depth 4 succeeds, depth 5 raises ValueError and restores depth to 0
+    sg_nest = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    def _nest(depth: int) -> None:
+        if depth == 0:
+            sg_nest.prog.append(wait_comp())
+            return
+        sg_nest.emit_loop(2, lambda: _nest(depth - 1))
+    _nest(4)
+    assert sg_nest._loop_depth == 0
+    _expect_ve(lambda: _nest(5))
+    assert sg_nest._loop_depth == 0
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -1004,6 +1369,9 @@ def main() -> None:
         test_compile_sparse_moe_top2_of_8_bit_exact,
         test_compile_hybrid_qwen35_multilayer,
         test_vla_robotics_pipeline_determinism,
+        test_fpga_1mb_qwen35_and_scheduler_clamping,
+        test_runtime_and_cli_bounds_checks,
+        test_scheduler_emit_loop_bit_exact_and_guards,
     ]
     for fn in tests:
         fn()

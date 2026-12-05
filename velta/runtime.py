@@ -43,6 +43,27 @@ REG_PROG_BASE_HI   = 0x48
 REG_PROG_LEN       = 0x4C
 REG_ICACHE_MISSES  = 0x50
 
+# Hardware address & program capacity limits (match velta-rtl/rtl/velta_axi_top.sv)
+IMEM_MAX_INSTS = 4096
+PROG_LEN_MAX = 0xFFFFFF
+DRAM_ADDR_LIMIT = 1 << 40
+
+
+def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> None:
+    if addr < 0 or size < 0:
+        raise ValueError(f"{name} range must be non-negative (got addr={addr}, size={size})")
+    if addr + size > limit:
+        raise MemoryError(f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)")
+
+
+def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
+    if len(program) == 0 or len(program) % 16 != 0:
+        raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
+    n_insts = len(program) // 16
+    if n_insts > max_insts:
+        raise ValueError(f"Program has {n_insts} instructions, exceeding limit of {max_insts}")
+    return n_insts
+
 
 @dataclass(frozen=True)
 class ExecResult:
@@ -97,18 +118,24 @@ class SimBackend(VeltaBackend):
     """Cycle-accurate Python TileSim backend [sim]."""
 
     def __init__(self, dram_mb: int = 256, cfg: TileConfig = EDGE_LPDDR5X_CFG):
+        if dram_mb <= 0:
+            raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         self.cfg = cfg
         self.tag = "[sim]"
         self.sim = TileSim(dram_mb=dram_mb, cfg=cfg)
         self.last_sim_stats = None
 
     def write_dram(self, addr: int, data: bytes) -> None:
+        _check_dram_range(addr, len(data), len(self.sim.dram))
         self.sim.dram_write(addr, data)
 
     def read_dram(self, addr: int, size: int) -> bytes:
+        _check_dram_range(addr, size, len(self.sim.dram))
         return bytes(self.sim.dram[addr : addr + size])
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        _check_program(program, max_insts=PROG_LEN_MAX)
+        _check_dram_range(0, dram_used, len(self.sim.dram))
         st = self.sim.run(program)
         self.last_sim_stats = st
         return ExecResult(
@@ -139,21 +166,32 @@ class VerilatorAXIBackend(VeltaBackend):
         dram_mb: int = 128,
         cfg: TileConfig = FPGA_DDR4_CFG,
     ):
+        if dram_mb <= 0:
+            raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         self.cfg = cfg
         self.tag = "[verilator-axi4]"
         default_bin = Path(__file__).resolve().parent.parent.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
         self.axi_bin = Path(axi_bin) if axi_bin is not None else default_bin
-        if not self.axi_bin.exists():
+        if not self.axi_bin.is_file():
             raise FileNotFoundError(f"Verilator AXI4 binary not found: {self.axi_bin} (run `make build` in velta-rtl)")
         self.dram = bytearray(dram_mb * 1024 * 1024)
 
     def write_dram(self, addr: int, data: bytes) -> None:
+        _check_dram_range(addr, len(data), len(self.dram))
         self.dram[addr : addr + len(data)] = data
 
     def read_dram(self, addr: int, size: int) -> bytes:
+        _check_dram_range(addr, size, len(self.dram))
         return bytes(self.dram[addr : addr + size])
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
+        _check_program(program, max_insts=PROG_LEN_MAX)
+        _check_dram_range(0, dram_used, len(self.dram))
+        prog_base = (dram_used + 63) & ~63
+        if prog_base + len(program) > DRAM_ADDR_LIMIT:
+            raise ValueError(
+                f"Program end 0x{prog_base + len(program):x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
+            )
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             (tdir / "program.vbin").write_bytes(program)
@@ -197,15 +235,39 @@ class FPGAMmioBackend(VeltaBackend):
         dram_offset: int = 0,
         cfg: TileConfig = FPGA_DDR4_CFG,
     ):
+        if ctrl_size <= 0:
+            raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")
+        if dram_size <= 0:
+            raise ValueError(f"dram_size must be positive (got {dram_size})")
+        if dram_offset < 0:
+            raise ValueError(f"dram_offset must be non-negative (got {dram_offset})")
         self.cfg = cfg
         self.tag = "[fpga]"
+        self._ctrl_size = ctrl_size
         self._dram_size = dram_size
-        self._ctrl_fd = os.open(str(ctrl_path), os.O_RDWR | os.O_SYNC)
-        self._dram_fd = os.open(str(dram_path), os.O_RDWR | os.O_SYNC)
-        self._ctrl_mm = mmap.mmap(self._ctrl_fd, ctrl_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-        self._dram_mm = mmap.mmap(
-            self._dram_fd, dram_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=dram_offset
-        )
+        ctrl_fd = dram_fd = -1
+        ctrl_mm = dram_mm = None
+        try:
+            ctrl_fd = os.open(str(ctrl_path), os.O_RDWR | os.O_SYNC)
+            dram_fd = os.open(str(dram_path), os.O_RDWR | os.O_SYNC)
+            ctrl_mm = mmap.mmap(ctrl_fd, ctrl_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            dram_mm = mmap.mmap(
+                dram_fd, dram_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=dram_offset
+            )
+        except Exception:
+            if dram_mm is not None:
+                dram_mm.close()
+            if ctrl_mm is not None:
+                ctrl_mm.close()
+            if dram_fd >= 0:
+                os.close(dram_fd)
+            if ctrl_fd >= 0:
+                os.close(ctrl_fd)
+            raise
+        self._ctrl_fd = ctrl_fd
+        self._dram_fd = dram_fd
+        self._ctrl_mm = ctrl_mm
+        self._dram_mm = dram_mm
 
     def close(self) -> None:
         self._ctrl_mm.close()
@@ -213,27 +275,30 @@ class FPGAMmioBackend(VeltaBackend):
         os.close(self._ctrl_fd)
         os.close(self._dram_fd)
 
+    def _check_reg_offset(self, off: int) -> None:
+        if off < 0 or off % 4 != 0:
+            raise ValueError(f"Register offset must be non-negative and 4-byte aligned (got {off})")
+        if off + 4 > self._ctrl_size:
+            raise IndexError(f"Register offset 0x{off:x} out of BAR range ({self._ctrl_size} bytes)")
+
     def _reg_w(self, off: int, val: int) -> None:
+        self._check_reg_offset(off)
         self._ctrl_mm[off : off + 4] = struct.pack("<I", val & 0xFFFFFFFF)
 
     def _reg_r(self, off: int) -> int:
+        self._check_reg_offset(off)
         return struct.unpack("<I", self._ctrl_mm[off : off + 4])[0]
 
     def write_dram(self, addr: int, data: bytes) -> None:
+        _check_dram_range(addr, len(data), self._dram_size)
         self._dram_mm[addr : addr + len(data)] = data
 
     def read_dram(self, addr: int, size: int) -> bytes:
+        _check_dram_range(addr, size, self._dram_size)
         return bytes(self._dram_mm[addr : addr + size])
 
     def load_program(self, program: bytes) -> None:
-        if len(program) % 16 != 0:
-            raise ValueError("Program length must be a multiple of 16 bytes")
-        n_insts = len(program) // 16
-        if n_insts > 4096:
-            raise ValueError(
-                f"Direct MMIO IMEM supports at most 4096 instructions (got {n_insts}); "
-                "use execute() for streaming DRAM instruction fetch"
-            )
+        _check_program(program, max_insts=IMEM_MAX_INSTS)
         self._reg_w(REG_PROG_LEN, 0)
         self._reg_w(REG_IMEM_WR_PC, 0)
         for i in range(0, len(program), 16):
@@ -244,18 +309,22 @@ class FPGAMmioBackend(VeltaBackend):
             self._reg_w(REG_IMEM_W3, w3)
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
-        if len(program) == 0 or len(program) % 16 != 0:
-            raise ValueError("Program must be non-empty and a multiple of 16 bytes")
+        n_insts = _check_program(program, max_insts=PROG_LEN_MAX)
+        _check_dram_range(0, dram_used, self._dram_size)
         prog_base = (dram_used + 63) & ~63
         if prog_base + len(program) > self._dram_size:
             raise MemoryError(
                 f"Program ({len(program)} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({self._dram_size} bytes)"
             )
+        if prog_base + len(program) > DRAM_ADDR_LIMIT:
+            raise ValueError(
+                f"Program end 0x{prog_base + len(program):x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
+            )
         self.write_dram(prog_base, program)
         self._reg_w(REG_CTRL, 0x2)  # soft reset tile
         self._reg_w(REG_PROG_BASE_LO, prog_base & 0xFFFFFFFF)
         self._reg_w(REG_PROG_BASE_HI, (prog_base >> 32) & 0xFF)
-        self._reg_w(REG_PROG_LEN, len(program) // 16)
+        self._reg_w(REG_PROG_LEN, n_insts)
         self._reg_w(REG_CTRL, 0x1)  # start pulse
         while (self._reg_r(REG_STATUS) & 0x1) == 0:
             pass
