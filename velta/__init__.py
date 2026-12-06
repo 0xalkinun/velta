@@ -11,6 +11,16 @@ from velta.compiler import (
 from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
 from velta.kernel import CompiledKernel, DramBuf, KernelCtx, SramBuf, kernel
 from velta.native import NativeBackend, ensure_libvelta
+from velta.profiler import ProfileOpSummary, ProfileReport, profile_compiled, profile_program
+from velta.sanitizer import (
+    DynamicSanitizer,
+    SanitizerFinding,
+    SanitizerReport,
+    sanitize_program,
+    sanitize_static,
+)
+from velta.sim import TraceEvent
+from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_target
 
 __version__ = "0.1.0"
 
@@ -31,6 +41,7 @@ def torch_backend(*args, **kwargs):
 
 __all__ = [
     "__version__",
+    "BUILTIN_TARGETS",
     "CANONICAL_OPS",
     "FUSED_OPS",
     "IRGraph",
@@ -40,15 +51,27 @@ __all__ = [
     "CompiledGraph",
     "CompiledKernel",
     "DramBuf",
+    "DynamicSanitizer",
     "KernelCtx",
     "NativeBackend",
+    "ProfileOpSummary",
+    "ProfileReport",
+    "SanitizerFinding",
+    "SanitizerReport",
     "SramBuf",
+    "TraceEvent",
+    "VerifyReport",
     "compile",
     "compile_graph",
     "ensure_libvelta",
     "kernel",
     "pass_allocate_sram",
     "pass_fuse_and_quantize",
+    "profile_compiled",
+    "profile_program",
+    "sanitize_program",
+    "sanitize_static",
     "torch_backend",
     "verify_program_zero_bank_conflicts",
+    "verify_target",
 ]

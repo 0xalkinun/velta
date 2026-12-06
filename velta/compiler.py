@@ -711,6 +711,7 @@ class CompiledGraph:
     cfg: TileConfig
     fused_graph: IRGraph
     output_addrs: dict[str, tuple[int, tuple[int, ...], str]] = field(default_factory=dict)
+    pc_spans: tuple[tuple[int, int, str], ...] = ()
 
     def load_into(self, target: VeltaBackend | TileSim) -> None:
         write_fn = target.write_dram if isinstance(target, VeltaBackend) else target.dram_write
@@ -1060,7 +1061,9 @@ def compile_graph(
             )
             prefetch_kind = "tiled2d" if sched._prefetched is not None else None
 
+    pc_spans: list[tuple[int, int, str]] = []
     for i, node in enumerate(fused.nodes):
+        span_start = len(prog)
         op = node.op
         sc = lambda tag: sram_alloc.scratch[(i, tag)][0] if (i, tag) in sram_alloc.scratch else None
 
@@ -1407,6 +1410,9 @@ def compile_graph(
             prog.extend([Inst(op=Op.RESIZE_POOL, subop=_POOL_MAP[node.attrs["mode"]], dst=offsets[node.outputs[0]], src0=offsets[x], dim0=h, dim1=w_dim, dim2=int(node.attrs["k"])), wait_comp()])
         else:
             raise ValueError(f"Unsupported IR op in Pass 3 lowering: {op!r}")
+        if len(prog) > span_start:
+            lbl = f"{node.op}:{node.outputs[0]}" if node.outputs else node.op
+            pc_spans.append((span_start, len(prog), lbl))
 
     prog.append(wait_comp())
     flush_prefetch()
@@ -1430,4 +1436,4 @@ def compile_graph(
     bank_proof = verify_program_zero_bank_conflicts(program, cfg)
     if verify_banks:
         bank_proof.raise_if_failed()
-    return CompiledGraph(fused.name, program, dram_ptr, dram_images, io_addrs, sram_alloc, bank_proof, cfg, fused, output_addrs)
+    return CompiledGraph(fused.name, program, dram_ptr, dram_images, io_addrs, sram_alloc, bank_proof, cfg, fused, output_addrs, tuple(pc_spans))
