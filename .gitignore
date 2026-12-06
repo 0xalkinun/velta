@@ -12,3 +12,5 @@ build/
 *.pt
 *.npz
 .DS_Store
+*.so
+velta/csrc/test_c_api

@@ -42,6 +42,8 @@ REG_PROG_BASE_LO   = 0x44
 REG_PROG_BASE_HI   = 0x48
 REG_PROG_LEN       = 0x4C
 REG_ICACHE_MISSES  = 0x50
+REG_AXI_WR_BEATS   = 0x54
+REG_AXI_WR_BURSTS  = 0x58
 
 # Hardware address & program capacity limits (match velta-rtl/rtl/velta_axi_top.sv)
 IMEM_MAX_INSTS = 4096
@@ -80,6 +82,11 @@ class ExecResult:
     energy_mj: float = 0.0
     axi_bursts: int = 0
     axi_avg_beats: float = 0.0
+    mac_cycles: int = 0
+    vec_cycles: int = 0
+    icache_misses: int = 0
+    axi_wr_bursts: int = 0
+    axi_wr_avg_beats: float = 0.0
 
 
 class VeltaBackend:
@@ -148,6 +155,8 @@ class SimBackend(VeltaBackend):
             eff_dram_bw_gbs=st.eff_dram_bw_gbs,
             dram_bw_util_pct=st.dram_bw_util_pct,
             energy_mj=st.energy_mj,
+            mac_cycles=st.mac_busy_cycles,
+            vec_cycles=st.vec_busy_cycles,
         )
 
 
@@ -158,6 +167,8 @@ class VerilatorAXIBackend(VeltaBackend):
         r"cycles=(\d+)\s+insts=(\d+)\s+dma_cyc=(\d+)\s+overlap=(\d+)\s+"
         r"bursts=(\d+)\s+avg_beats=([\d.]+)\s+bank_conflicts=(\d+)"
     )
+    _ICACHE_RE = re.compile(r"\bicache_misses=(\d+)")
+    _WR_RE = re.compile(r"\bwr_bursts=(\d+)\s+avg_wr_beats=([\d.]+)")
 
     def __init__(
         self,
@@ -206,6 +217,11 @@ class VerilatorAXIBackend(VeltaBackend):
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
                 int(m.group(4)), int(m.group(5)), float(m.group(6)), int(m.group(7)),
             )
+            m_ic = self._ICACHE_RE.search(res.stdout)
+            m_wr = self._WR_RE.search(res.stdout)
+            ic_misses = int(m_ic.group(1)) if m_ic else 0
+            wr_bursts = int(m_wr.group(1)) if m_wr else 0
+            wr_avg_b = float(m_wr.group(2)) if m_wr else 0.0
             return ExecResult(
                 tag=self.tag,
                 cycles=cyc,
@@ -215,6 +231,9 @@ class VerilatorAXIBackend(VeltaBackend):
                 bank_conflicts=bc,
                 axi_bursts=bursts,
                 axi_avg_beats=avg_b,
+                icache_misses=ic_misses,
+                axi_wr_bursts=wr_bursts,
+                axi_wr_avg_beats=wr_avg_b,
             )
 
 
@@ -331,10 +350,15 @@ class FPGAMmioBackend(VeltaBackend):
         cyc = self._reg_r(REG_CYCLE_COUNT)
         insts = self._reg_r(REG_INST_COUNT)
         dma_c = self._reg_r(REG_DMA_BUSY_CYC)
+        mac_c = self._reg_r(REG_MAC_BUSY_CYC)
+        vec_c = self._reg_r(REG_VEC_BUSY_CYC)
         ov = self._reg_r(REG_OVERLAP_CYC)
         bc = self._reg_r(REG_BANK_CONFLICTS)
         beats = self._reg_r(REG_AXI_RD_BEATS)
         bursts = self._reg_r(REG_AXI_RD_BURSTS)
+        ic_misses = self._reg_r(REG_ICACHE_MISSES)
+        wr_beats = self._reg_r(REG_AXI_WR_BEATS)
+        wr_bursts = self._reg_r(REG_AXI_WR_BURSTS)
         return ExecResult(
             tag=self.tag,
             cycles=cyc,
@@ -344,4 +368,9 @@ class FPGAMmioBackend(VeltaBackend):
             bank_conflicts=bc,
             axi_bursts=bursts,
             axi_avg_beats=(beats / bursts) if bursts else 0.0,
+            mac_cycles=mac_c,
+            vec_cycles=vec_c,
+            icache_misses=ic_misses,
+            axi_wr_bursts=wr_bursts,
+            axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
         )

@@ -10,6 +10,7 @@ from velta.compiler import (
 )
 from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
 from velta.kernel import CompiledKernel, DramBuf, KernelCtx, SramBuf, kernel
+from velta.native import NativeBackend, ensure_libvelta
 
 __version__ = "0.1.0"
 
@@ -40,9 +41,11 @@ __all__ = [
     "CompiledKernel",
     "DramBuf",
     "KernelCtx",
+    "NativeBackend",
     "SramBuf",
     "compile",
     "compile_graph",
+    "ensure_libvelta",
     "kernel",
     "pass_allocate_sram",
     "pass_fuse_and_quantize",
