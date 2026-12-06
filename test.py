@@ -2205,14 +2205,14 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     assert FUSED_OPS == frozenset({"fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"})
     rng = np.random.default_rng(2026)
 
-    # 1. Static 0-bank-conflict proof on ALL existing compiled workloads
+    # 1. Static + dynamic 0-bank-conflict proof on ALL 7 3-pass compiled workloads
     sim1 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_gemm, _, _ = compile_tiled_gemm(
         sim=sim1,
         a=rng.standard_normal((32, 256)).astype(np.float32),
         w_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx4"),
     )
-    assert verify_program_zero_bank_conflicts(p_gemm, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_gemm, EDGE_LPDDR5X_CFG).verified and sim1.run(p_gemm).bank_conflicts == 0
 
     sim2 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_vis, _, _, _ = compile_vision_mlp_and_pool(
@@ -2220,7 +2220,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         patches=rng.standard_normal((16, 256)).astype(np.float32),
         w_fc1_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx8"),
     )
-    assert verify_program_zero_bank_conflicts(p_vis, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_vis, EDGE_LPDDR5X_CFG).verified and sim2.run(p_vis).bank_conflicts == 0
 
     sim3 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_dit, _, _ = compile_dit_adaln_mlp_block(
@@ -2233,7 +2233,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         w_fc1_q=quantize(rng.standard_normal((256, 128)).astype(np.float32), "mx8"),
         w_fc2_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx8"),
     )
-    assert verify_program_zero_bank_conflicts(p_dit, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_dit, EDGE_LPDDR5X_CFG).verified and sim3.run(p_dit).bank_conflicts == 0
 
     sim4 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     d_m, inter_m, n_exp = 128, 128, 8
@@ -2247,7 +2247,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         active_ids=[1, 5],
         gate_weights=np.array([0.6, 0.4], dtype=np.float32),
     )
-    assert verify_program_zero_bank_conflicts(p_moe, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_moe, EDGE_LPDDR5X_CFG).verified and sim4.run(p_moe).bank_conflicts == 0
 
     sim5 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_conv, _, _, _ = compile_conv2d_im2col(
@@ -2255,7 +2255,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         x_nhwc=rng.standard_normal((6, 6, 8)).astype(np.float32),
         w_conv=rng.standard_normal((16, 3, 3, 8)).astype(np.float32),
     )
-    assert verify_program_zero_bank_conflicts(p_conv, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_conv, EDGE_LPDDR5X_CFG).verified and sim5.run(p_conv).bank_conflicts == 0
 
     sim6 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_sc, _, _ = compile_hybrid_shortconv_block(
@@ -2266,7 +2266,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         conv_w=rng.standard_normal((128, 4)).astype(np.float32),
         out_proj_q=quantize(rng.standard_normal((128, 128)).astype(np.float32), "mx4"),
     )
-    assert verify_program_zero_bank_conflicts(p_sc, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_sc, EDGE_LPDDR5X_CFG).verified and sim6.run(p_sc).bank_conflicts == 0
 
     sim7 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
     p_pg, _, _ = compile_paged_kv_attention(
@@ -2276,7 +2276,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         v_pool=rng.standard_normal((32, 64)).astype(np.float32),
         page_indices=np.array([3, 7, 1, 12, 29, 0, 15, 22], dtype=np.uint32),
     )
-    assert verify_program_zero_bank_conflicts(p_pg, EDGE_LPDDR5X_CFG).verified
+    assert verify_program_zero_bank_conflicts(p_pg, EDGE_LPDDR5X_CFG).verified and sim7.run(p_pg).bank_conflicts == 0
 
     smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
     smol_store = SafetensorsStore.open(sorted(smol_hub.iterdir())[0]) if (smol_hub.exists() and list(smol_hub.iterdir())) else None

@@ -351,7 +351,7 @@ class CompiledHybridModel:
         sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_o, dim0=1, dim1=d))
         sched.prog.append(wait_comp())
 
-    def build_step_program(self, pos: int, *, compute_logits: bool | None = None) -> bytes:
+    def build_step_program(self, pos: int, *, compute_logits: bool | None = None, verify_banks: bool = True) -> bytes:
         """Compile a deterministic decode step for token position `pos`."""
         assert 0 <= pos < self.max_ctx
         sram = SRAMPlan.for_cfg(self.cfg)
@@ -676,7 +676,11 @@ class CompiledHybridModel:
                 sched.prog.append(wait_dma(1 << 2))
 
         sched.prog.append(Inst(op=Op.HALT))
-        return encode_program(sched.prog)
+        prog_bytes = encode_program(sched.prog)
+        if verify_banks:
+            from velta.compiler import verify_program_zero_bank_conflicts
+            verify_program_zero_bank_conflicts(prog_bytes, self.cfg).raise_if_failed()
+        return prog_bytes
 
     @property
     def dram_used_bytes(self) -> int:

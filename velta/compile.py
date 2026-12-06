@@ -14,12 +14,10 @@ from velta.ir import GGUFStore, SafetensorsStore, default_weight_fmt
 from velta.isa import (
     FMT_TO_CODE,
     Inst,
-    MM_ACCUMULATE,
     MM_OUT_FP32,
     MM_SUBFMT_ALT,
     MM_TRANSPOSE_B,
     Op,
-    PoolOp,
     ReduceOp,
     VecOp,
     encode_program,
@@ -70,12 +68,13 @@ class SRAMPlan:
     def for_cfg(cls, cfg: TileConfig) -> SRAMPlan:
         bank = cfg.sram_bank_bytes
         # Banks 0..3: activations/KV/norms; Banks 4..5: weight PING; Banks 6..7: weight PONG.
+        # Reserve 64B guard tail on weight slots so 256-bit compute reads never spill into the next bank.
         return cls(
             act_base=0,
             act_limit=4 * bank,
             w_ping=4 * bank,
             w_pong=6 * bank,
-            w_slot_bytes=2 * bank,
+            w_slot_bytes=2 * bank - 64,
             _cursor=0,
         )
 
@@ -591,119 +590,20 @@ def compile_tiled_gemm(
 
     Returns (encoded_program, y_dram_addr, dram_bytes_used).
     """
-    m, k = a.shape
-    n, wk = w_q.shape
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
+    _, k = a.shape
+    _, wk = w_q.shape
     assert k == wk and k % GROUP_SIZE == 0
-    fmt = w_q.fmt
-    op, base_flags = _matmul_op_and_flags(fmt)
-
-    # Repack weights into (n_blocks, k_blocks) contiguous DRAM tiles so each (N_t, K_t) is 1 DMA burst
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        addr = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return addr
-
-    a_dram = dalloc(m * k * 2)
-    sim.dram_write_bf16(a_dram, a)
-    y_dram = dalloc(m * n * 2)
-
-    # Pre-tile weight blocks in DRAM along (N, K) for single-burst 1D DMA
-    tile_w_dram: dict[tuple[int, int], tuple[int, int]] = {}
-    w_full = pack_blocks(w_q)
-    full_row_b = _row_bytes(k, fmt)
-    for n0 in range(0, n, n_tile):
-        tn = min(n_tile, n - n0)
-        for k0 in range(0, k, k_tile):
-            tk = min(k_tile, k - k0)
-            tk_b = _row_bytes(tk, fmt)
-            k0_b = _row_bytes(k0, fmt)
-            chunk = bytearray()
-            for r in range(n0, n0 + tn):
-                off = r * full_row_b + k0_b
-                chunk.extend(w_full[off : off + tk_b])
-            addr = dalloc(len(chunk))
-            sim.dram_write(addr, bytes(chunk))
-            tile_w_dram[(n0, k0)] = (addr, len(chunk))
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_a = sram.alloc(m_tile * k_tile * 2)
-    s_acc = sram.alloc(m_tile * n_tile * 4)
-    s_out = sram.alloc(m_tile * n_tile * 2)
-    sched = DoubleBufferScheduler(sram)
-
-    # Iterate (m0, n0, k0): reuse loaded weights across all m_tile tokens/patches!
-    for m0 in range(0, m, m_tile):
-        tm = min(m_tile, m - m0)
-        for n0 in range(0, n, n_tile):
-            tn = min(n_tile, n - n0)
-            k_steps = list(range(0, k, k_tile))
-            # Prologue: load first weight tile
-            w_addr0, w_sz0 = tile_w_dram[(n0, k_steps[0])]
-            cur_slot, cur_buf = sched._issue_load(w_addr0, w_sz0, fmt)
-            for ki, k0 in enumerate(k_steps):
-                tk = min(k_tile, k - k0)
-                if ki > 0:
-                    sched.prog.append(wait_comp())
-                # Load A[m0:m0+tm, k0:k0+tk] via 2D DMA into activation bank
-                sched.prog.append(
-                    Inst(
-                        op=Op.DMA_LOAD_2D,
-                        slot=2,
-                        fmt=int(FMT_TO_CODE["bf16"]),
-                        sram_addr=s_a,
-                        dram_addr=a_dram + (m0 * k + k0) * 2,
-                        size=(tm << 12) | (tk * 2),
-                        stride=k * 2,
-                    )
-                )
-                sched.prog.append(wait_dma((1 << cur_slot) | (1 << 2)))
-                if ki + 1 < len(k_steps):
-                    w_addr1, w_sz1 = tile_w_dram[(n0, k_steps[ki + 1])]
-                    nxt_slot, nxt_buf = sched._issue_load(w_addr1, w_sz1, fmt)
-                else:
-                    nxt_slot, nxt_buf = -1, -1
-
-                is_first = ki == 0
-                is_last = ki == len(k_steps) - 1
-                flags = base_flags
-                if not is_first:
-                    flags |= MM_ACCUMULATE
-                if not is_last:
-                    flags |= MM_OUT_FP32
-                dst = s_out if is_last else s_acc
-                if not is_first and is_last:
-                    # Accumulate into s_acc (FP32) and write BF16 to s_acc? Use s_acc then copy or accumulate in s_acc!
-                    # Write final BF16 directly into s_acc (since s_acc has FP32 input read before overwrite!)
-                    dst = s_acc
-                sched.prog.append(
-                    Inst(op=op, flags=flags, dst=dst, src0=s_a, src1=cur_buf, dim0=tm, dim1=tn, dim2=tk)
-                )
-                cur_slot, cur_buf = nxt_slot, nxt_buf
-                if is_last:
-                    sched.prog.append(wait_comp())
-                    # Store each output row [m0+r, n0:n0+tn] back to DRAM
-                    for r in range(tm):
-                        sched.prog.append(
-                            Inst(
-                                op=Op.DMA_STORE,
-                                slot=3,
-                                fmt=int(FMT_TO_CODE["bf16"]),
-                                sram_addr=dst + r * tn * 2,
-                                dram_addr=y_dram + ((m0 + r) * n + n0) * 2,
-                                size=tn * 2,
-                            )
-                        )
-                    sched.prog.append(wait_dma(1 << 3))
-
-    sched.prog.append(Inst(op=Op.HALT))
-    return encode_program(sched.prog), y_dram, dram_ptr
-
-
-# ---------------------------------------------------------------------------
-# Full-model Transformer Compiler (real HF safetensors -> deterministic decode)
-# ---------------------------------------------------------------------------
+    g = IRGraph("tiled_gemm")
+    x_t = g.input("a", a.shape, dtype="bf16")
+    g.data[x_t] = a
+    w_t = g.weight("w", w_q)
+    g.mark_output(g.linear(x_t, w_t, fmt=w_q.fmt, out_name="y"))
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=w_q.fmt, m_tile=m_tile, n_tile=n_tile, k_tile=k_tile)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["y"][0], cg.dram_used
 
 @dataclass
 class CompiledLayerAddr:
@@ -894,7 +794,7 @@ class CompiledTransformer:
         self.backend.write_dram(addr, raw)
         return addr
 
-    def compile_decode_step(self, pos: int) -> bytes:
+    def compile_decode_step(self, pos: int, *, verify_banks: bool = True) -> bytes:
         """Compile a complete deterministic multi-layer decode step at sequence index `pos`."""
         if not (0 <= pos < self.max_ctx):
             raise ValueError(f"pos={pos} out of range [0, {self.max_ctx})")
@@ -1044,7 +944,11 @@ class CompiledTransformer:
             prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_logits, dram_addr=self.logits_dram + v0 * 2, size=vn * 2))
             prog.append(wait_dma(1 << 2))
         prog.append(Inst(op=Op.HALT))
-        return encode_program(prog)
+        prog_bytes = encode_program(prog)
+        if verify_banks:
+            from velta.compiler import verify_program_zero_bank_conflicts
+            verify_program_zero_bank_conflicts(prog_bytes, self.cfg).raise_if_failed()
+        return prog_bytes
 
     def run_token_exec(self, token_id: int, pos: int) -> tuple[np.ndarray, ExecResult]:
         """Run one full decode step through the active VeltaBackend (sim / verilator-axi4 / fpga)."""
@@ -1062,8 +966,16 @@ class CompiledTransformer:
 
 
 # ---------------------------------------------------------------------------
-# Week 4 (Phase 2c): Paged KV DMA_GATHER, Vision MX8 + 2D/Pool, Hybrid Short-Conv
+# High-Level Multi-Modal Block Compilers (lowered via 3-pass IRGraph compiler)
 # ---------------------------------------------------------------------------
+
+def _stack_quant_rows(qs: list[QuantTensor]) -> QuantTensor:
+    q0 = qs[0]
+    shape = (sum(q.shape[0] for q in qs), *q0.shape[1:])
+    data = np.concatenate([q.data for q in qs], axis=0)
+    scales = None if q0.scales is None else np.concatenate([q.scales for q in qs], axis=0)
+    return QuantTensor(fmt=q0.fmt, shape=shape, data=data, scales=scales, group_size=q0.group_size)
+
 
 def compile_paged_kv_attention(
     *,
@@ -1078,53 +990,20 @@ def compile_paged_kv_attention(
     q: [1, hd], k_pool/v_pool: [num_pages, hd], page_indices: [seq_len] uint32.
     Returns (encoded_program, out_dram_addr, dram_bytes_used).
     """
-    hd = q.shape[1]
-    seq_len = len(page_indices)
-    row_bytes = hd * 2
-    scale_arr = np.array([1.0 / math.sqrt(hd)], dtype=np.float32)
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
 
-    dram_ptr = 0
-    def dalloc(n: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + n, 64)
-        return a
-
-    q_dram = dalloc(row_bytes); sim.dram_write_bf16(q_dram, q)
-    k_dram = dalloc(k_pool.size * 2); sim.dram_write_bf16(k_dram, k_pool)
-    v_dram = dalloc(v_pool.size * 2); sim.dram_write_bf16(v_dram, v_pool)
-    idx_dram = dalloc(seq_len * 4); sim.dram_write(idx_dram, np.ascontiguousarray(page_indices, dtype="<u4").tobytes())
-    sc_dram = dalloc(64); sim.dram_write_bf16(sc_dram, scale_arr)
-    out_dram = dalloc(row_bytes)
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_q = sram.alloc(row_bytes)
-    s_idx = sram.alloc(seq_len * 4)
-    s_sc = sram.alloc(64)
-    s_k = sram.alloc(seq_len * row_bytes)
-    s_v = sram.alloc(seq_len * row_bytes)
-    s_scores = sram.alloc(seq_len * 2)
-    s_out = sram.alloc(row_bytes)
-
-    prog = [
-        Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_q, dram_addr=q_dram, size=row_bytes),
-        Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE["fp32"]), sram_addr=s_idx, dram_addr=idx_dram, size=seq_len * 4),
-        Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sc, dram_addr=sc_dram, size=2),
-        wait_dma(1 << 0),
-        # Gather non-contiguous K and V rows from DRAM pool using SRAM index table
-        Inst(op=Op.DMA_GATHER, slot=1, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_k, dram_addr=k_dram, size=(seq_len << 12) | row_bytes, stride=s_idx),
-        Inst(op=Op.DMA_GATHER, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_v, dram_addr=v_dram, size=(seq_len << 12) | row_bytes, stride=s_idx),
-        wait_dma((1 << 1) | (1 << 2)),
-        Inst(op=Op.MATMUL_BF16, dst=s_scores, src0=s_q, src1=s_k, dim0=1, dim1=seq_len, dim2=hd),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_scores, src0=s_scores, src1=s_sc, dim0=1, dim1=seq_len),
-        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=s_scores, src0=s_scores, dim0=1, dim1=seq_len),
-        Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=s_out, src0=s_scores, src1=s_v, dim0=1, dim1=hd, dim2=seq_len),
-        wait_comp(),
-        Inst(op=Op.DMA_STORE, slot=0, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=out_dram, size=row_bytes),
-        wait_dma(1 << 0),
-        Inst(op=Op.HALT),
-    ]
-    return encode_program(prog), out_dram, dram_ptr
+    g = IRGraph("paged_kv_attention")
+    q_t = g.input("q", q.shape, dtype="bf16")
+    k_t = g.input("k_pool", k_pool.shape, dtype="bf16")
+    v_t = g.input("v_pool", v_pool.shape, dtype="bf16")
+    idx_t = g.input("page_indices", page_indices.shape, dtype="u32")
+    g.data[q_t], g.data[k_t], g.data[v_t] = q, k_pool, v_pool
+    g.data[idx_t] = np.ascontiguousarray(page_indices, dtype=np.uint32)
+    g.mark_output(g.paged_attn(q_t, k_t, v_t, idx_t, out_name="out"))
+    cg = compile_graph(g, cfg=sim.cfg)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["out"][0], cg.dram_used
 
 
 def compile_vision_mlp_and_pool(
@@ -1141,96 +1020,22 @@ def compile_vision_mlp_and_pool(
     patches: [M, K] BF16 (M = H_p * W_p), w_fc1_q: [N, K] MX8.
     Returns (encoded_program, fc1_dram_addr, pool_dram_addr, dram_bytes_used).
     """
-    m, k = patches.shape
-    n, wk = w_fc1_q.shape
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
+    _, k = patches.shape
+    _, wk = w_fc1_q.shape
     assert k == wk and w_fc1_q.fmt in ("mx8", "int8")
-    op, base_flags = _matmul_op_and_flags(w_fc1_q.fmt)
-
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return a
-
-    p_dram = dalloc(m * k * 2); sim.dram_write_bf16(p_dram, patches)
-    y_dram = dalloc(m * n * 2)
-    pool_dram = dalloc((m // pool_k) * (n // pool_k) * 2)
-
-    # Pack (N_t, K_t) MX8 tiles in DRAM
-    w_full = pack_blocks(w_fc1_q)
-    full_rb = _row_bytes(k, w_fc1_q.fmt)
-    tile_w: dict[tuple[int, int], tuple[int, int]] = {}
-    for n0 in range(0, n, n_tile):
-        tn = min(n_tile, n - n0)
-        for k0 in range(0, k, k_tile):
-            tk = min(k_tile, k - k0)
-            tk_b, k0_b = _row_bytes(tk, w_fc1_q.fmt), _row_bytes(k0, w_fc1_q.fmt)
-            chunk = bytearray()
-            for r in range(n0, n0 + tn):
-                off = r * full_rb + k0_b
-                chunk.extend(w_full[off : off + tk_b])
-            addr = dalloc(len(chunk))
-            sim.dram_write(addr, bytes(chunk))
-            tile_w[(n0, k0)] = (addr, len(chunk))
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_a = sram.alloc(m * k_tile * 2)
-    s_acc = sram.alloc(m * n_tile * 4)
-    s_full = sram.alloc(m * n * 2)
-    s_pool = sram.alloc((m // pool_k) * (n // pool_k) * 2)
-    sched = DoubleBufferScheduler(sram)
-
-    k_steps = list(range(0, k, k_tile))
-    for n0 in range(0, n, n_tile):
-        tn = min(n_tile, n - n0)
-        w0_a, w0_sz = tile_w[(n0, k_steps[0])]
-        cur_slot, cur_buf = sched._issue_load(w0_a, w0_sz, w_fc1_q.fmt)
-        for ki, k0 in enumerate(k_steps):
-            tk = min(k_tile, k - k0)
-            if ki > 0:
-                sched.prog.append(wait_comp())
-            sched.prog.append(
-                Inst(
-                    op=Op.DMA_LOAD_2D, slot=2, fmt=int(FMT_TO_CODE["bf16"]),
-                    sram_addr=s_a, dram_addr=p_dram + k0 * 2, size=(m << 12) | (tk * 2), stride=k * 2,
-                )
-            )
-            sched.prog.append(wait_dma((1 << cur_slot) | (1 << 2)))
-            if ki + 1 < len(k_steps):
-                w1_a, w1_sz = tile_w[(n0, k_steps[ki + 1])]
-                nxt_slot, nxt_buf = sched._issue_load(w1_a, w1_sz, w_fc1_q.fmt)
-            else:
-                nxt_slot, nxt_buf = -1, -1
-
-            flags = base_flags
-            if ki > 0:
-                flags |= MM_ACCUMULATE
-            if ki < len(k_steps) - 1:
-                flags |= MM_OUT_FP32
-            sched.prog.append(Inst(op=op, flags=flags, dst=s_acc, src0=s_a, src1=cur_buf, dim0=m, dim1=tn, dim2=tk))
-            cur_slot, cur_buf = nxt_slot, nxt_buf
-
-        sched.prog.append(wait_comp())
-        sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.GELU, dst=s_acc, src0=s_acc, dim0=m, dim1=tn))
-        sched.prog.append(wait_comp())
-        for r in range(m):
-            sched.prog.append(
-                Inst(
-                    op=Op.VEC_ELEMWISE, subop=VecOp.COPY,
-                    dst=s_full + (r * n + n0) * 2, src0=s_acc + r * tn * 2, dim0=1, dim1=tn,
-                )
-            )
-        sched.prog.append(wait_comp())
-
-    # Spatial AVGPOOL over [M, N] in SRAM + DMA_STORE both fc1(GELU) and pooled map
-    sched.prog.append(Inst(op=Op.RESIZE_POOL, subop=PoolOp.AVGPOOL, dst=s_pool, src0=s_full, dim0=m, dim1=n, dim2=pool_k))
-    sched.prog.append(wait_comp())
-    sched.prog.append(Inst(op=Op.DMA_STORE, slot=3, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_full, dram_addr=y_dram, size=m * n * 2))
-    sched.prog.append(Inst(op=Op.DMA_STORE, slot=3, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_pool, dram_addr=pool_dram, size=(m // pool_k) * (n // pool_k) * 2))
-    sched.prog.append(wait_dma(1 << 3))
-    sched.prog.append(Inst(op=Op.HALT))
-    return encode_program(sched.prog), y_dram, pool_dram, dram_ptr
+    g = IRGraph("vision_mlp_and_pool")
+    x_t = g.input("patches", patches.shape, dtype="bf16")
+    g.data[x_t] = patches
+    w1_t = g.weight("w_fc1", w_fc1_q)
+    fc1 = g.gelu(g.linear(x_t, w1_t, fmt=w_fc1_q.fmt), out_name="fc1")
+    g.mark_output(fc1)
+    g.mark_output(g.pool(fc1, mode="avgpool", k=pool_k, out_name="pooled"))
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=w_fc1_q.fmt, n_tile=n_tile, k_tile=k_tile)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["fc1"][0], cg.io_addrs["pooled"][0], cg.dram_used
 
 
 def compile_hybrid_shortconv_block(
@@ -1247,62 +1052,29 @@ def compile_hybrid_shortconv_block(
     """Compile a hybrid SSM/short-conv decode step (LFM2 / Qwen3.5 linear_attn):
     RMSNorm -> MX4 in_proj -> CONV_STEP(K=4) -> SiLU -> MX4 out_proj -> Residual.
     """
-    d = x.shape[1]
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
     c, k_conv = conv_w.shape
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return a
+    conv_ws = np.concatenate([
+        np.ascontiguousarray(conv_w, dtype=np.float32).ravel(),
+        np.zeros(c * (k_conv - 1), dtype=np.float32),
+    ]).reshape(c, 2 * k_conv - 1)
 
-    x_dram = dalloc(d * 2); sim.dram_write_bf16(x_dram, x)
-    nw_dram = dalloc(d * 2); sim.dram_write_bf16(nw_dram, norm_w)
-    cw_dram = dalloc(c * k_conv * 2); sim.dram_write_bf16(cw_dram, conv_w)
-    in_raw = pack_blocks(in_proj_q); in_dram = dalloc(len(in_raw)); sim.dram_write(in_dram, in_raw)
-    out_raw = pack_blocks(out_proj_q); out_dram = dalloc(len(out_raw)); sim.dram_write(out_dram, out_raw)
-    y_dram = dalloc(d * 2)
+    g = IRGraph("hybrid_shortconv_block")
+    x_t = g.input("x", x.shape, dtype="bf16")
+    g.data[x_t] = x
+    nw_t = g.const("norm_w", norm_w, dtype="bf16")
+    cw_t = g.const("conv_ws", conv_ws, dtype="bf16")
+    w_in = g.weight("in_proj", in_proj_q)
+    w_out = g.weight("out_proj", out_proj_q)
+    h = g.rmsnorm(x_t, nw_t, eps=10.0 ** (-eps_pow))
+    mid = g.silu(g.conv_step(g.linear(h, w_in, fmt=in_proj_q.fmt), cw_t, k=k_conv))
+    g.mark_output(g.add(x_t, g.linear(mid, w_out, fmt=out_proj_q.fmt), out_name="y"))
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=in_proj_q.fmt, n_tile=n_tile)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["y"][0], cg.dram_used
 
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_x = sram.alloc(d * 2)
-    s_h = sram.alloc(d * 2)
-    s_nw = sram.alloc(d * 2)
-    s_mid = sram.alloc(c * 2)
-    s_conv = sram.alloc(c * (2 * k_conv - 1) * 2)  # w[C, K] + zero-init state[C, K-1]
-    s_out = sram.alloc(d * 2)
-
-    sched = DoubleBufferScheduler(sram)
-    prog = sched.prog
-    prog.extend([
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_nw, dram_addr=nw_dram, size=d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_conv, dram_addr=cw_dram, size=c * k_conv * 2),
-        wait_dma(1 << 2),
-    ])
-    sched.prefetch_first_tile(in_dram, c, d, in_proj_q.fmt, n_tile)
-    prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_nw, dim0=1, dim1=d, dim2=eps_pow))
-    prog.append(wait_comp())
-    sched.emit_linear_decode(
-        dst_sram=s_mid, src_sram=s_h, w_dram=in_dram, m=1, n=c, k=d, fmt=in_proj_q.fmt, n_tile=n_tile,
-        next_prefetch=(out_dram, d, c, out_proj_q.fmt, n_tile),
-    )
-    prog.append(wait_comp())
-    prog.append(Inst(op=Op.CONV_STEP, dst=s_mid, src0=s_mid, src1=s_conv, dim0=c, dim1=k_conv))
-    prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_mid, src0=s_mid, dim0=1, dim1=c))
-    prog.append(wait_comp())
-    sched.emit_linear_decode(dst_sram=s_out, src_sram=s_mid, w_dram=out_dram, m=1, n=d, k=c, fmt=out_proj_q.fmt, n_tile=n_tile)
-    prog.append(wait_comp())
-    prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_out, src0=s_x, src1=s_out, dim0=1, dim1=d))
-    prog.append(wait_comp())
-    prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=y_dram, size=d * 2))
-    prog.append(wait_dma(1 << 2))
-    prog.append(Inst(op=Op.HALT))
-    return encode_program(prog), y_dram, dram_ptr
-
-
-# ---------------------------------------------------------------------------
-# Phase 4 Multi-Modal: YOLO/CNN Conv2D (im2col + MX8) & DiT AdaLN-Zero Block
-# ---------------------------------------------------------------------------
 
 def compile_conv2d_im2col(
     *,
@@ -1318,73 +1090,31 @@ def compile_conv2d_im2col(
     x_nhwc: [H, W, C_in] BF16, w_conv: [C_out, K_h, K_w, C_in] (padded K_col % 32 == 0).
     Returns (encoded_program, out_dram_addr, dram_bytes_used, (oh, ow, c_out)).
     """
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
+    del pool_k  # retained for signature compatibility
     h, w, cin = x_nhwc.shape
     cout, kh, kw, w_cin = w_conv.shape
     assert cin == w_cin
     oh = (h - kh) // stride + 1
     ow = (w - kw) // stride + 1
-    m = oh * ow
-    k_raw = kh * kw * cin
-    k_pad = ((k_raw + GROUP_SIZE - 1) // GROUP_SIZE) * GROUP_SIZE
-
-    # Pad weight reduction dim to G=32 multiple and quantize in MX8/INT8
-    w_2d = np.zeros((cout, k_pad), dtype=np.float32)
-    w_2d[:, :k_raw] = w_conv.reshape(cout, k_raw)
-    w_q = quantize(w_2d, fmt)
-    op, base_flags = _matmul_op_and_flags(fmt)
-
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return a
-
-    x_dram = dalloc(x_nhwc.size * 2); sim.dram_write_bf16(x_dram, x_nhwc)
-    w_raw = pack_blocks(w_q); w_dram = dalloc(len(w_raw)); sim.dram_write(w_dram, w_raw)
-    y_dram = dalloc(m * cout * 2)
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_im2col = sram.alloc(m * k_pad * 2)
-    s_out = sram.alloc(m * cout * 2)
-    sched = DoubleBufferScheduler(sram)
-    prog = sched.prog
-
-    # Prefetch MX8 conv weights into PING bank while DMA_LOAD_2D gathers im2col patches!
-    loaded_n = sched.prefetch_first_tile(w_dram, cout, k_pad, fmt, n_tile=cout)
-    if loaded_n != cout:
+    k_pad = ((kh * kw * cin + GROUP_SIZE - 1) // GROUP_SIZE) * GROUP_SIZE
+    w_slot = SRAMPlan.for_cfg(sim.cfg).w_slot_bytes
+    if cout * _row_bytes(k_pad, fmt) > w_slot or cout > 4095:
         raise MemoryError(
             f"Conv2D weights ({cout} rows x {_row_bytes(k_pad, fmt)}B) exceed single weight slot "
-            f"({sram.w_slot_bytes}B) or dim1 limit (loaded {loaded_n}/{cout} rows)"
+            f"({w_slot}B) or dim1 limit"
         )
-    # Extract each [kh, kw, cin] patch directly from DRAM using DMA_LOAD_2D
-    patch_row_bytes = kw * cin * 2
-    img_row_bytes = w * cin * 2
-    for oy in range(oh):
-        for ox in range(ow):
-            row_idx = oy * ow + ox
-            d_addr = x_dram + ((oy * stride) * w + (ox * stride)) * cin * 2
-            s_addr = s_im2col + row_idx * k_pad * 2
-            prog.append(
-                Inst(
-                    op=Op.DMA_LOAD_2D, slot=2, fmt=int(FMT_TO_CODE["bf16"]),
-                    sram_addr=s_addr, dram_addr=d_addr,
-                    size=(kh << 12) | patch_row_bytes, stride=img_row_bytes,
-                )
-            )
-    prog.append(wait_dma(1 << 2))
-    # Run tiled MATMUL_MX8 over all spatial positions M = oh * ow + ReLU
-    cur_slot, cur_buf = sched._prefetched
-    sched._prefetched = None
-    prog.append(wait_dma(1 << cur_slot))
-    prog.append(Inst(op=op, flags=base_flags, dst=s_out, src0=s_im2col, src1=cur_buf, dim0=m, dim1=cout, dim2=k_pad))
-    prog.append(wait_comp())
-    prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=s_out, src0=s_out, dim0=m, dim1=cout))
-    prog.append(wait_comp())
-    prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=y_dram, size=m * cout * 2))
-    prog.append(wait_dma(1 << 2))
-    prog.append(Inst(op=Op.HALT))
-    return encode_program(prog), y_dram, dram_ptr, (oh, ow, cout)
+
+    g = IRGraph("conv2d_im2col")
+    x_t = g.input("x_nhwc", x_nhwc.shape, dtype="bf16")
+    g.data[x_t] = x_nhwc
+    w_t = g.weight("w_conv", w_conv, fmt=fmt)
+    g.mark_output(g.relu(g.conv2d(x_t, w_t, stride=stride, fmt=fmt), out_name="y"))
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=fmt, n_tile=cout, k_tile=k_pad)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["y"][0], cg.dram_used, (oh, ow, cout)
 
 
 def compile_dit_adaln_mlp_block(
@@ -1402,72 +1132,27 @@ def compile_dit_adaln_mlp_block(
     """Compile a DiT / world-model AdaLN-Zero MLP block on M tokens (MX8 weights):
     h = RMSNorm(x) * scale + shift -> fc1 (MX8) -> GELU -> fc2 (MX8) -> y = x + gate * out.
     """
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
     m, d = tokens.shape
-    h_dim = w_fc1_q.shape[0]
-    op1, f1 = _matmul_op_and_flags(w_fc1_q.fmt)
-    op2, f2 = _matmul_op_and_flags(w_fc2_q.fmt)
+    g = IRGraph("dit_adaln_mlp_block")
+    x_t = g.input("tokens", tokens.shape, dtype="bf16")
+    g.data[x_t] = tokens
+    nw_t = g.const("norm_w", norm_w, dtype="bf16")
+    sc_t = g.const("scale_mod", np.broadcast_to(scale_mod, (m, d)), dtype="bf16")
+    sh_t = g.const("shift_mod", np.broadcast_to(shift_mod, (m, d)), dtype="bf16")
+    gt_t = g.const("gate_mod", np.broadcast_to(gate_mod, (m, d)), dtype="bf16")
+    w1_t = g.weight("w_fc1", w_fc1_q)
+    w2_t = g.weight("w_fc2", w_fc2_q)
 
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return a
-
-    x_dram = dalloc(m * d * 2); sim.dram_write_bf16(x_dram, tokens)
-    nw_dram = dalloc(d * 2); sim.dram_write_bf16(nw_dram, norm_w)
-    sc_dram = dalloc(m * d * 2); sim.dram_write_bf16(sc_dram, np.broadcast_to(scale_mod, (m, d)))
-    sh_dram = dalloc(m * d * 2); sim.dram_write_bf16(sh_dram, np.broadcast_to(shift_mod, (m, d)))
-    gt_dram = dalloc(m * d * 2); sim.dram_write_bf16(gt_dram, np.broadcast_to(gate_mod, (m, d)))
-    w1_raw = pack_blocks(w_fc1_q); w1_dram = dalloc(len(w1_raw)); sim.dram_write(w1_dram, w1_raw)
-    w2_raw = pack_blocks(w_fc2_q); w2_dram = dalloc(len(w2_raw)); sim.dram_write(w2_dram, w2_raw)
-    y_dram = dalloc(m * d * 2)
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_x = sram.alloc(m * d * 2)
-    s_h = sram.alloc(m * d * 2)
-    s_nw = sram.alloc(d * 2)
-    s_sc = sram.alloc(m * d * 2)
-    s_sh = sram.alloc(m * d * 2)
-    s_gt = sram.alloc(m * d * 2)
-    s_mid = sram.alloc(m * h_dim * 2)
-    s_out = sram.alloc(m * d * 2)
-    sched = DoubleBufferScheduler(sram)
-    prog = sched.prog
-
-    # Prefetch fc1 into PING while loading tokens & AdaLN conditioning params
-    prog.extend([
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=m * d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_nw, dram_addr=nw_dram, size=d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sc, dram_addr=sc_dram, size=m * d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_sh, dram_addr=sh_dram, size=m * d * 2),
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_gt, dram_addr=gt_dram, size=m * d * 2),
-        wait_dma(1 << 2),
-    ])
-    s1, b1 = sched._issue_load(w1_dram, len(w1_raw), w_fc1_q.fmt)
-    prog.extend([
-        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_nw, dim0=m, dim1=d, dim2=eps_pow),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_h, src0=s_h, src1=s_sc, dim0=m, dim1=d),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_h, src0=s_h, src1=s_sh, dim0=m, dim1=d),
-        wait_comp(),
-        wait_dma(1 << s1),
-    ])
-    # Overlap fc2 weight load into PONG while fc1 + GELU compute!
-    s2, b2 = sched._issue_load(w2_dram, len(w2_raw), w_fc2_q.fmt)
-    prog.extend([
-        Inst(op=op1, flags=f1, dst=s_mid, src0=s_h, src1=b1, dim0=m, dim1=h_dim, dim2=d),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.GELU, dst=s_mid, src0=s_mid, dim0=m, dim1=h_dim),
-        wait_comp(),
-        wait_dma(1 << s2),
-        Inst(op=op2, flags=f2, dst=s_out, src0=s_mid, src1=b2, dim0=m, dim1=d, dim2=h_dim),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_out, src0=s_out, src1=s_gt, dim0=m, dim1=d),
-        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_out, src0=s_x, src1=s_out, dim0=m, dim1=d),
-        wait_comp(),
-        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_out, dram_addr=y_dram, size=m * d * 2),
-        wait_dma(1 << 2),
-        Inst(op=Op.HALT),
-    ])
-    return encode_program(prog), y_dram, dram_ptr
+    h = g.add(g.mul(g.rmsnorm(x_t, nw_t, eps=10.0 ** (-eps_pow)), sc_t), sh_t)
+    mid = g.gelu(g.linear(h, w1_t, fmt=w_fc1_q.fmt))
+    out = g.linear(mid, w2_t, fmt=w_fc2_q.fmt)
+    g.mark_output(g.add(x_t, g.mul(out, gt_t), out_name="y"))
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=w_fc1_q.fmt)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["y"][0], cg.dram_used
 
 
 def compile_sparse_moe_block(
@@ -1488,110 +1173,40 @@ def compile_sparse_moe_block(
          and accumulate into output [1, d].
     Returns (encoded_program, router_probs_dram, out_dram, dram_bytes_used).
     """
+    from velta.compiler import compile_graph
+    from velta.ir import IRGraph
+
     m, d = x.shape
     n_exp = w_router_q.shape[0]
     inter = experts_gate[0].shape[0]
-    assert m == 1 and len(experts_gate) == n_exp and len(active_ids) == len(gate_weights)
-
+    assert m == 1 and len(experts_gate) == n_exp and len(active_ids) == len(gate_weights) and len(active_ids) > 0
     fmt_e = experts_gate[0].fmt
-    op_e, fl_e = _matmul_op_and_flags(fmt_e)
-    op_r, fl_r = _matmul_op_and_flags(w_router_q.fmt)
-    row_b_d = _row_bytes(d, fmt_e)
-    row_b_i = _row_bytes(inter, fmt_e)
 
-    dram_ptr = 0
-    def dalloc(sz: int) -> int:
-        nonlocal dram_ptr
-        a = dram_ptr
-        dram_ptr = _align(dram_ptr + sz, 64)
-        return a
+    g = IRGraph("sparse_moe_block")
+    x_t = g.input("x", x.shape, dtype="bf16")
+    g.data[x_t] = x
+    wr_t = g.weight("w_router", w_router_q)
+    wg_t = g.weight("experts_gate", _stack_quant_rows(experts_gate))
+    wu_t = g.weight("experts_up", _stack_quant_rows(experts_up))
+    wd_t = g.weight("experts_down", _stack_quant_rows(experts_down))
 
-    x_dram = dalloc(d * 2); sim.dram_write_bf16(x_dram, x)
-    r_raw = pack_blocks(w_router_q); r_dram = dalloc(len(r_raw)); sim.dram_write(r_dram, r_raw)
-    # Contiguous expert tables in DRAM: [E * inter, row_b_d] for gate/up, [E * d, row_b_i] for down
-    g_table = b"".join(pack_blocks(q) for q in experts_gate)
-    u_table = b"".join(pack_blocks(q) for q in experts_up)
-    d_table = b"".join(pack_blocks(q) for q in experts_down)
-    g_dram = dalloc(len(g_table)); sim.dram_write(g_dram, g_table)
-    u_dram = dalloc(len(u_table)); sim.dram_write(u_dram, u_table)
-    d_dram = dalloc(len(d_table)); sim.dram_write(d_dram, d_table)
+    probs = g.softmax(g.linear(x_t, wr_t, fmt=w_router_q.fmt), out_name="router_probs")
+    g.mark_output(probs)
 
-    # Row-index tables in DRAM for DMA_GATHER of ONLY the active top-k experts
-    idx_gu_drams: list[int] = []
-    idx_dn_drams: list[int] = []
-    gw_drams: list[int] = []
-    for ei, gw in zip(active_ids, gate_weights):
-        gu_idx = np.arange(ei * inter, (ei + 1) * inter, dtype="<u4")
-        dn_idx = np.arange(ei * d, (ei + 1) * d, dtype="<u4")
-        a_gu = dalloc(gu_idx.nbytes); sim.dram_write(a_gu, gu_idx.tobytes()); idx_gu_drams.append(a_gu)
-        a_dn = dalloc(dn_idx.nbytes); sim.dram_write(a_dn, dn_idx.tobytes()); idx_dn_drams.append(a_dn)
-        a_gw = dalloc(64); sim.dram_write_bf16(a_gw, np.array([float(gw)], dtype=np.float32)); gw_drams.append(a_gw)
+    acc: str | None = None
+    for k_i, (ei, gw) in enumerate(zip(active_ids, gate_weights)):
+        idx_gu = g.const(f"idx_gu_{k_i}", np.arange(ei * inter, (ei + 1) * inter, dtype=np.uint32), dtype="u32")
+        idx_dn = g.const(f"idx_dn_{k_i}", np.arange(ei * d, (ei + 1) * d, dtype=np.uint32), dtype="u32")
+        gw_t = g.const(f"gw_{k_i}", np.array([float(gw)], dtype=np.float32), dtype="bf16")
+        eg = g.gather_linear(x_t, wg_t, idx_gu, fmt=fmt_e)
+        eu = g.gather_linear(x_t, wu_t, idx_gu, fmt=fmt_e)
+        ed = g.gather_linear(g.mul(g.silu(eg), eu), wd_t, idx_dn, fmt=fmt_e)
+        is_last = k_i == len(active_ids) - 1
+        e_scaled = g.scale(ed, gw_t, out_name="out" if (acc is None and is_last) else None)
+        acc = e_scaled if acc is None else g.add(acc, e_scaled, out_name="out" if is_last else None)
+    assert acc is not None
+    g.mark_output(acc)
 
-    probs_dram = dalloc(n_exp * 2)
-    out_dram = dalloc(d * 2)
-
-    sram = SRAMPlan.for_cfg(sim.cfg)
-    s_x = sram.alloc(d * 2)
-    s_probs = sram.alloc(n_exp * 2)
-    s_g = sram.alloc(inter * 2)
-    s_u = sram.alloc(inter * 2)
-    s_eout = sram.alloc(d * 2)
-    s_acc = sram.alloc(d * 2)
-    s_gw = sram.alloc(64)
-    # Place DMA_GATHER index tables in Bank 3 so async gather never conflicts with Bank 0 activations
-    s_idx_gu = sram.act_limit - sim.cfg.sram_bank_bytes
-    s_idx_dn = _align(s_idx_gu + inter * 4, 64)
-    assert sram._cursor <= s_idx_gu and s_idx_dn + d * 4 <= sram.act_limit
-
-    w_ping, w_pong = sram.w_ping, sram.w_pong
-    prog: list[Inst] = [
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=d * 2),
-        Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FMT_TO_CODE[w_router_q.fmt]), sram_addr=w_ping, dram_addr=r_dram, size=len(r_raw)),
-        wait_dma((1 << 0) | (1 << 2)),
-        # 1. Router projection (MX8) + Softmax
-        Inst(op=op_r, flags=fl_r, dst=s_probs, src0=s_x, src1=w_ping, dim0=1, dim1=n_exp, dim2=d),
-        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=s_probs, src0=s_probs, dim0=1, dim1=n_exp),
-        wait_comp(),
-        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_probs, dram_addr=probs_dram, size=n_exp * 2),
-        wait_dma(1 << 2),
-    ]
-
-    # 2. Sparse top-k expert execution using DMA_GATHER on active expert slices only
-    for k_i in range(len(active_ids)):
-        prog.extend([
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["fp32"]), sram_addr=s_idx_gu, dram_addr=idx_gu_drams[k_i], size=inter * 4),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["fp32"]), sram_addr=s_idx_dn, dram_addr=idx_dn_drams[k_i], size=d * 4),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_gw, dram_addr=gw_drams[k_i], size=2),
-            wait_dma(1 << 2),
-            # Gather active expert gate weights into PING, then overlap up weights into PONG!
-            Inst(op=Op.DMA_GATHER, slot=0, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_ping, dram_addr=g_dram, size=(inter << 12) | row_b_d, stride=s_idx_gu),
-            wait_dma(1 << 0),
-            Inst(op=Op.DMA_GATHER, slot=1, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_pong, dram_addr=u_dram, size=(inter << 12) | row_b_d, stride=s_idx_gu),
-            Inst(op=op_e, flags=fl_e, dst=s_g, src0=s_x, src1=w_ping, dim0=1, dim1=inter, dim2=d),
-            wait_dma(1 << 1),
-            wait_comp(),
-            # Overlap down weights into PING while up_proj computes from PONG!
-            Inst(op=Op.DMA_GATHER, slot=0, fmt=int(FMT_TO_CODE[fmt_e]), sram_addr=w_ping, dram_addr=d_dram, size=(d << 12) | row_b_i, stride=s_idx_dn),
-            Inst(op=op_e, flags=fl_e, dst=s_u, src0=s_x, src1=w_pong, dim0=1, dim1=inter, dim2=d),
-            wait_comp(),
-            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_g, src0=s_g, dim0=1, dim1=inter),
-            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_g, src0=s_g, src1=s_u, dim0=1, dim1=inter),
-            wait_comp(),
-            wait_dma(1 << 0),
-            Inst(op=op_e, flags=fl_e, dst=s_eout, src0=s_g, src1=w_ping, dim0=1, dim1=d, dim2=inter),
-            wait_comp(),
-            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_eout, src0=s_eout, src1=s_gw, dim0=1, dim1=d),
-            wait_comp(),
-        ])
-        if k_i == 0:
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=s_acc, src0=s_eout, dim0=1, dim1=d))
-        else:
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_acc, src0=s_acc, src1=s_eout, dim0=1, dim1=d))
-        prog.append(wait_comp())
-
-    prog.extend([
-        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_acc, dram_addr=out_dram, size=d * 2),
-        wait_dma(1 << 2),
-        Inst(op=Op.HALT),
-    ])
-    return encode_program(prog), probs_dram, out_dram, dram_ptr
+    cg = compile_graph(g, cfg=sim.cfg, linear_fmt=fmt_e)
+    cg.load_into(sim)
+    return cg.program, cg.io_addrs["router_probs"][0], cg.io_addrs["out"][0], cg.dram_used

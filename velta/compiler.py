@@ -712,6 +712,7 @@ def emit_linear_tiled_2d(
     tile_w_dram: dict[tuple[int, int], tuple[int, int]],
     m: int, n: int, k: int, fmt: str, m_tile: int, n_tile: int, k_tile: int,
     s_a_tile: int | None = None, s_acc: int | None = None, act: str | None = None,
+    next_prefetch: tuple[int, int, str] | None = None,
 ) -> None:
     """Emit prefill/vision 2D tiled GEMM (M > 4) with PING/PONG weight overlap & optional act."""
     op, base_flags = _matmul_op_and_flags(fmt)
@@ -721,44 +722,55 @@ def emit_linear_tiled_2d(
     k_steps = list(range(0, k, kt))
     act_op = _EW_MAP[act] if act is not None else None
     direct_dst = (len(k_steps) == 1) and (n == nt) and (m == mt)
+    mn_tiles = [(m0, min(mt, m - m0), n0, min(nt, n - n0)) for m0 in range(0, m, mt) for n0 in range(0, n, nt)]
 
-    for m0 in range(0, m, mt):
-        tm = min(mt, m - m0)
-        for n0 in range(0, n, nt):
-            tn = min(nt, n - n0)
-            cur_slot, cur_buf = sched._issue_load(*tile_w_dram[(n0, k_steps[0])], fmt)
-            for ki, k0 in enumerate(k_steps):
-                tk = min(kt, k - k0)
-                if len(k_steps) == 1:
-                    a_buf = src_sram + m0 * k * 2
-                else:
-                    assert s_a_tile is not None
-                    if ki > 0:
-                        prog.append(wait_comp())
-                    for r in range(tm):
-                        _emit_ew(prog, VecOp.COPY, dst=s_a_tile + r * tk * 2, src0=src_sram + ((m0 + r) * k + k0) * 2, n_elem=tk)
-                    a_buf = s_a_tile
-                prog.extend([wait_comp(), wait_dma(1 << cur_slot)])
-                nxt_slot, nxt_buf = sched._issue_load(*tile_w_dram[(n0, k_steps[ki + 1])], fmt) if ki + 1 < len(k_steps) else (-1, -1)
-                flags = base_flags | (MM_ACCUMULATE if ki > 0 else 0) | (MM_OUT_FP32 if ki < len(k_steps) - 1 else 0)
-                out_buf = dst_sram if direct_dst else s_acc
-                assert out_buf is not None
-                prog.append(Inst(op=op, flags=flags, dst=out_buf, src0=a_buf, src1=cur_buf, dim0=tm, dim1=tn, dim2=tk))
-                cur_slot, cur_buf = nxt_slot, nxt_buf
+    if sched._prefetched is not None:
+        cur_slot, cur_buf = sched._prefetched
+        sched._prefetched = None
+    else:
+        cur_slot, cur_buf = sched._issue_load(*tile_w_dram[(mn_tiles[0][2], k_steps[0])], fmt)
 
-            prog.append(wait_comp())
+    for ti, (m0, tm, n0, tn) in enumerate(mn_tiles):
+        for ki, k0 in enumerate(k_steps):
+            tk = min(kt, k - k0)
+            if len(k_steps) == 1:
+                a_buf = src_sram + m0 * k * 2
+            else:
+                assert s_a_tile is not None
+                if ki > 0:
+                    prog.append(wait_comp())
+                for r in range(tm):
+                    _emit_ew(prog, VecOp.COPY, dst=s_a_tile + r * tk * 2, src0=src_sram + ((m0 + r) * k + k0) * 2, n_elem=tk)
+                a_buf = s_a_tile
+            prog.extend([wait_comp(), wait_dma(1 << cur_slot)])
+            if ki + 1 < len(k_steps):
+                nxt_slot, nxt_buf = sched._issue_load(*tile_w_dram[(n0, k_steps[ki + 1])], fmt)
+            elif ti + 1 < len(mn_tiles):
+                nxt_slot, nxt_buf = sched._issue_load(*tile_w_dram[(mn_tiles[ti + 1][2], k_steps[0])], fmt)
+            elif next_prefetch is not None:
+                nxt_slot, nxt_buf = sched._issue_load(*next_prefetch)
+                sched._prefetched = (nxt_slot, nxt_buf)
+            else:
+                nxt_slot, nxt_buf = -1, -1
+            flags = base_flags | (MM_ACCUMULATE if ki > 0 else 0) | (MM_OUT_FP32 if ki < len(k_steps) - 1 else 0)
             out_buf = dst_sram if direct_dst else s_acc
             assert out_buf is not None
-            if act_op is not None:
-                _emit_ew(prog, act_op, dst=out_buf, src0=out_buf, n_elem=tm * tn)
-                prog.append(wait_comp())
-            if not direct_dst:
-                if n == tn:
-                    _emit_ew(prog, VecOp.COPY, dst=dst_sram + m0 * n * 2, src0=out_buf, n_elem=tm * tn)
-                else:
-                    for r in range(tm):
-                        _emit_ew(prog, VecOp.COPY, dst=dst_sram + ((m0 + r) * n + n0) * 2, src0=out_buf + r * tn * 2, n_elem=tn)
-                prog.append(wait_comp())
+            prog.append(Inst(op=op, flags=flags, dst=out_buf, src0=a_buf, src1=cur_buf, dim0=tm, dim1=tn, dim2=tk))
+            cur_slot, cur_buf = nxt_slot, nxt_buf
+
+        prog.append(wait_comp())
+        out_buf = dst_sram if direct_dst else s_acc
+        assert out_buf is not None
+        if act_op is not None:
+            _emit_ew(prog, act_op, dst=out_buf, src0=out_buf, n_elem=tm * tn)
+            prog.append(wait_comp())
+        if not direct_dst:
+            if n == tn:
+                _emit_ew(prog, VecOp.COPY, dst=dst_sram + m0 * n * 2, src0=out_buf, n_elem=tm * tn)
+            else:
+                for r in range(tm):
+                    _emit_ew(prog, VecOp.COPY, dst=dst_sram + ((m0 + r) * n + n0) * 2, src0=out_buf + r * tn * 2, n_elem=tn)
+            prog.append(wait_comp())
 
 
 def compile_graph(
@@ -884,6 +896,16 @@ def compile_graph(
     if loaded_pro:
         prog.append(wait_dma(1 << 2))
 
+    prefetch_kind: str | None = None
+
+    def _tiled_first_chunk(w_name: str) -> tuple[int, int, str]:
+        ws = fused.tensors[w_name]
+        n, k, fmt = ws.shape[0], ws.shape[1], (ws.fmt or ws.dtype)
+        kt_e = min(k, k_tile)
+        nt_e = sched._clamp_n_tile(n, kt_e, fmt, n_tile)
+        addr, sz = get_w_tiled(w_name, nt_e, kt_e)[(0, 0)]
+        return addr, sz, fmt
+
     def next_prefetch(after_idx: int) -> tuple[int, int, int, str, int] | None:
         for j in range(after_idx + 1, len(fused.nodes)):
             nj = fused.nodes[j]
@@ -892,26 +914,60 @@ def compile_graph(
                     wd, wf, wn_n, wn_k = get_w_row(nj.inputs[2 if nj.op == "fused_rmsnorm_linear" else 1])
                     return (wd, wn_n, wn_k, wf, n_tile)
                 return None
-            if nj.op in ("conv2d", "gather_linear"):
+            if nj.op in ("conv2d", "gather_linear", "flash_attn", "paged_attn"):
+                return None
+        return None
+
+    def next_prefetch_2d(after_idx: int) -> tuple[int, int, str] | None:
+        for j in range(after_idx + 1, len(fused.nodes)):
+            nj = fused.nodes[j]
+            if nj.op in ("linear", "fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"):
+                if _tensor_m_k(fused.tensors[nj.inputs[0]])[0] > 4:
+                    return _tiled_first_chunk(nj.inputs[2 if nj.op == "fused_rmsnorm_linear" else 1])
+                return None
+            if nj.op in ("conv2d", "gather_linear", "flash_attn", "paged_attn"):
+                return None
+        return None
+
+    def next_gather_prefetch(after_idx: int) -> tuple[int, int, int, int, int] | None:
+        for j in range(after_idx + 1, len(fused.nodes)):
+            nj = fused.nodes[j]
+            if nj.op == "gather_linear":
+                gx, gw_tab, gidx = nj.inputs
+                _, gk = _tensor_m_k(fused.tensors[gx])
+                gn_out = int(nj.attrs["n_out"])
+                gwd, gfmt, _, _ = get_w_row(gw_tab)
+                gnt = sched._clamp_n_tile(gn_out, gk, gfmt, n_tile)
+                return (gwd, int(FMT_TO_CODE[gfmt]), min(gnt, gn_out), _row_bytes(gk, gfmt), offsets[gidx])
+            if nj.op in ("linear", "fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear", "conv2d", "flash_attn", "paged_attn"):
                 return None
         return None
 
     def flush_prefetch() -> None:
+        nonlocal prefetch_kind
         if sched._prefetched is not None:
             prog.append(wait_dma(1 << sched._prefetched[0]))
             sched._prefetched = None
+        prefetch_kind = None
 
     def lower_lin(src_s: int, dst_s: int, w_name: str, m: int, *, act: str | None = None,
-                  lookahead: tuple[int, int, int, str, int] | None = None, sc_a: int | None = None, sc_acc: int | None = None) -> None:
+                  lookahead: tuple[int, int, int, str, int] | None = None,
+                  lookahead_2d: tuple[int, int, str] | None = None,
+                  sc_a: int | None = None, sc_acc: int | None = None) -> None:
+        nonlocal prefetch_kind
         if m <= 4:
+            if prefetch_kind != "decode":
+                flush_prefetch()
             wd, fmt, n, k = get_w_row(w_name)
             sched.emit_linear_decode(dst_sram=dst_s, src_sram=src_s, w_dram=wd, m=m, n=n, k=k, fmt=fmt, n_tile=n_tile, next_prefetch=lookahead)
+            prefetch_kind = "decode" if sched._prefetched is not None else None
             prog.append(wait_comp())
             if act is not None:
                 _emit_ew(prog, _EW_MAP[act], dst=dst_s, src0=dst_s, n_elem=m * n)
                 prog.append(wait_comp())
         else:
-            flush_prefetch()
+            if prefetch_kind != "tiled2d":
+                flush_prefetch()
             ws = fused.tensors[w_name]
             n, k, fmt = ws.shape[0], ws.shape[1], (ws.fmt or ws.dtype)
             if fmt in ("mx4", "int4", "mx8", "int8") and k > k_tile and k_tile % GROUP_SIZE != 0:
@@ -921,7 +977,9 @@ def compile_graph(
             emit_linear_tiled_2d(
                 sched, dst_sram=dst_s, src_sram=src_s, tile_w_dram=get_w_tiled(w_name, nt_e, kt_e),
                 m=m, n=n, k=k, fmt=fmt, m_tile=m_tile, n_tile=nt_e, k_tile=kt_e, s_a_tile=sc_a, s_acc=sc_acc, act=act,
+                next_prefetch=lookahead_2d,
             )
+            prefetch_kind = "tiled2d" if sched._prefetched is not None else None
 
     for i, node in enumerate(fused.nodes):
         op = node.op
@@ -929,8 +987,12 @@ def compile_graph(
 
         if op in ("linear", "fused_linear_act"):
             x, w = node.inputs
-            lower_lin(offsets[x], offsets[node.outputs[0]], w, _tensor_m_k(fused.tensors[x])[0],
-                      act=node.attrs.get("act"), lookahead=next_prefetch(i), sc_a=sc("a_tile"), sc_acc=sc("acc"))
+            m_lin = _tensor_m_k(fused.tensors[x])[0]
+            lower_lin(offsets[x], offsets[node.outputs[0]], w, m_lin,
+                      act=node.attrs.get("act"),
+                      lookahead=next_prefetch(i) if m_lin <= 4 else None,
+                      lookahead_2d=next_prefetch_2d(i) if m_lin > 4 else None,
+                      sc_a=sc("a_tile"), sc_acc=sc("acc"))
         elif op == "fused_swiglu":
             h, wg, wu, wd = node.inputs
             m = _tensor_m_k(fused.tensors[h])[0]
@@ -947,22 +1009,30 @@ def compile_graph(
                 prog.append(wait_comp())
                 lower_lin(s_g, offsets[node.outputs[0]], wd, m, lookahead=next_prefetch(i))
             else:
-                lower_lin(offsets[h], s_g, wg, m, act="silu", sc_a=sc("a_tile"), sc_acc=sc("acc"))
-                lower_lin(offsets[h], s_u, wu, m, sc_a=sc("a_tile"), sc_acc=sc("acc"))
+                lower_lin(offsets[h], s_g, wg, m, act="silu", lookahead_2d=_tiled_first_chunk(wu), sc_a=sc("a_tile"), sc_acc=sc("acc"))
+                lower_lin(offsets[h], s_u, wu, m, lookahead_2d=_tiled_first_chunk(wd), sc_a=sc("a_tile"), sc_acc=sc("acc"))
                 _emit_ew(prog, VecOp.MUL, dst=s_g, src0=s_g, src1=s_u, n_elem=m * inter)
                 prog.append(wait_comp())
-                lower_lin(s_g, offsets[node.outputs[0]], wd, m, sc_a=sc("a_tile"), sc_acc=sc("acc"))
+                lower_lin(s_g, offsets[node.outputs[0]], wd, m, lookahead_2d=next_prefetch_2d(i), sc_a=sc("a_tile"), sc_acc=sc("acc"))
         elif op == "fused_rmsnorm_linear":
             x, nw, w = node.inputs
             m, k = _tensor_m_k(fused.tensors[x])
             s_norm = sc("norm")
             assert s_norm is not None
-            if m <= 4 and sched._prefetched is None:
-                wd_r, fmt_r, nr, kr = get_w_row(w)
-                sched.prefetch_first_tile(wd_r, nr, kr, fmt_r, n_tile)
+            if sched._prefetched is None:
+                if m <= 4:
+                    wd_r, fmt_r, nr, kr = get_w_row(w)
+                    sched.prefetch_first_tile(wd_r, nr, kr, fmt_r, n_tile)
+                    prefetch_kind = "decode"
+                else:
+                    sched._prefetched = sched._issue_load(*_tiled_first_chunk(w))
+                    prefetch_kind = "tiled2d"
             eps_pow = max(1, min(12, round(-math.log10(max(float(node.attrs.get("eps", 1e-5)), 1e-12)))))
             prog.extend([Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=offsets[x], src1=offsets[nw], dim0=m, dim1=k, dim2=eps_pow), wait_comp()])
-            lower_lin(s_norm, offsets[node.outputs[0]], w, m, lookahead=next_prefetch(i), sc_a=sc("a_tile"), sc_acc=sc("acc"))
+            lower_lin(s_norm, offsets[node.outputs[0]], w, m,
+                      lookahead=next_prefetch(i) if m <= 4 else None,
+                      lookahead_2d=next_prefetch_2d(i) if m > 4 else None,
+                      sc_a=sc("a_tile"), sc_acc=sc("acc"))
         elif op == "matmul":
             a, b = node.inputs
             y = node.outputs[0]
@@ -998,7 +1068,8 @@ def compile_graph(
             prog.append(wait_dma(1 << 2))
             lower_lin(s_im2col, offsets[y], w, m, sc_a=sc("a_tile"), sc_acc=sc("acc"))
         elif op == "gather_linear":
-            flush_prefetch()
+            if prefetch_kind != "gather":
+                flush_prefetch()
             x, w_tab, idx_t = node.inputs
             y = node.outputs[0]
             m, k = _tensor_m_k(fused.tensors[x])
@@ -1008,14 +1079,27 @@ def compile_graph(
             row_b, fmt_c, s_idx = _row_bytes(k, fmt), int(FMT_TO_CODE[fmt]), offsets[idx_t]
             nt_e = sched._clamp_n_tile(n_out, k, fmt, n_tile)
             tiles = [(n0, min(nt_e, n_out - n0)) for n0 in range(0, n_out, nt_e)]
-            def _gather(n0_: int, tn_: int) -> tuple[int, int]:
+            def _gather_raw(wd_: int, fc_: int, tn_: int, rb_: int, idx_a_: int) -> tuple[int, int]:
                 sl = sched._toggle; buf = sched._bufs[sl]; sched._toggle ^= 1
-                prog.append(Inst(op=Op.DMA_GATHER, slot=sl, fmt=fmt_c, sram_addr=buf, dram_addr=w_dram, size=_pack_dma_2d_size(tn_, row_b, "gather_linear DMA_GATHER"), stride=s_idx + n0_ * 4))
+                prog.append(Inst(op=Op.DMA_GATHER, slot=sl, fmt=fc_, sram_addr=buf, dram_addr=wd_, size=_pack_dma_2d_size(tn_, rb_, "gather_linear DMA_GATHER"), stride=idx_a_))
                 return sl, buf
-            cur_sl, cur_buf = _gather(*tiles[0])
+            if sched._prefetched is not None:
+                cur_sl, cur_buf = sched._prefetched
+                sched._prefetched = None
+                prefetch_kind = None
+            else:
+                cur_sl, cur_buf = _gather_raw(w_dram, fmt_c, tiles[0][1], row_b, s_idx + tiles[0][0] * 4)
+            ngp = next_gather_prefetch(i)
             for ti, (n0, tn) in enumerate(tiles):
                 prog.extend([wait_dma(1 << cur_sl), wait_comp()])
-                nxt_sl, nxt_buf = _gather(*tiles[ti + 1]) if ti + 1 < len(tiles) else (-1, -1)
+                if ti + 1 < len(tiles):
+                    nxt_sl, nxt_buf = _gather_raw(w_dram, fmt_c, tiles[ti + 1][1], row_b, s_idx + tiles[ti + 1][0] * 4)
+                elif ngp is not None:
+                    nxt_sl, nxt_buf = _gather_raw(*ngp)
+                    sched._prefetched = (nxt_sl, nxt_buf)
+                    prefetch_kind = "gather"
+                else:
+                    nxt_sl, nxt_buf = -1, -1
                 for r in range(m):
                     prog.append(Inst(op=mm_op, flags=mm_fl, dst=offsets[y] + (r * n_out + n0) * 2, src0=offsets[x] + r * k * 2, src1=cur_buf, dim0=1, dim1=tn, dim2=k))
                 cur_sl, cur_buf = nxt_sl, nxt_buf
@@ -1031,10 +1115,17 @@ def compile_graph(
             x, y = node.inputs[0], node.outputs[0]
             rows, cols = _tensor_m_k(fused.tensors[x])
             if op == "rmsnorm":
-                if node.attrs.get("prefetch_next") and sched._prefetched is None:
-                    npf = next_prefetch(i)
-                    if npf is not None:
-                        sched.prefetch_first_tile(*npf)
+                if sched._prefetched is None:
+                    if node.attrs.get("prefetch_next") and rows <= 4:
+                        npf = next_prefetch(i)
+                        if npf is not None:
+                            sched.prefetch_first_tile(*npf)
+                            prefetch_kind = "decode"
+                    elif rows > 4:
+                        npf2 = next_prefetch_2d(i)
+                        if npf2 is not None:
+                            sched._prefetched = sched._issue_load(*npf2)
+                            prefetch_kind = "tiled2d"
                 eps_pow = max(1, min(12, round(-math.log10(max(float(node.attrs.get("eps", 1e-5)), 1e-12)))))
                 prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=offsets[y], src0=offsets[x], src1=offsets[node.inputs[1]], dim0=rows, dim1=cols, dim2=eps_pow))
             else:
