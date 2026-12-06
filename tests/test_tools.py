@@ -371,6 +371,10 @@ def test_docs_snippets_runnable() -> None:
     # 1. Zero private-repo leaks across public docs and velta/ package source
     scan_files = [ROOT / "README.md", ROOT / "docs" / "isa.md", ROOT / "docs" / "guide.md"]
     scan_files.extend(sorted((ROOT / "velta").glob("*.py")))
+    csrc_dir = ROOT / "velta" / "csrc"
+    scan_files.extend(
+        sorted(p for p in csrc_dir.iterdir() if p.is_file() and (p.suffix in (".h", ".cpp") or p.name == "Makefile"))
+    )
     for fp in scan_files:
         txt = fp.read_text(encoding="utf-8")
         assert "velta-rtl" not in txt, f"Private repo reference 'velta-rtl' leaked in {fp.relative_to(ROOT)}"

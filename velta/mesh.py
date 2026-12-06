@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import math
 import numpy as np
 
-from velta.compile import DoubleBufferScheduler, SRAMPlan, _align
+from velta.schedule import DoubleBufferScheduler, SRAMPlan, _align
 from velta.isa import FMT_TO_CODE, Inst, Op, VecOp, encode_program, wait_comp, wait_dma
 from velta.quant import GROUP_SIZE, bf16_round, pack_blocks, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim

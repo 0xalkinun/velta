@@ -17,7 +17,7 @@ import itertools
 import math
 import numpy as np
 
-from velta.compile import (
+from velta.schedule import (
     DoubleBufferScheduler,
     FlashAttnSRAM,
     SRAMPlan,

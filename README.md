@@ -80,7 +80,7 @@ velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 
 ## Repository Map
 
-- **ISA, Quantization, IR & Compiler:** `velta/isa.py` (frozen 16-op 128-bit ISA), `velta/quant.py` (`G=32` `MX4`/`INT4`/`MX8`/`INT8`/`BF16`), `velta/ir.py` (25-op SSA IR + model loaders), `velta/compiler.py` (3-pass compiler + bank-conflict proof), `velta/compile.py` (tiled block & FlashAttention codegen), `velta/hybrid.py` (hybrid SSM/GQA multi-layer runner), `velta/mesh.py` (multi-tile ring NoC sharding).
+- **ISA, Quantization, IR & Compiler:** `velta/isa.py` (frozen 16-op 128-bit ISA), `velta/quant.py` (`G=32` `MX4`/`INT4`/`MX8`/`INT8`/`BF16`), `velta/ir.py` (25-op SSA IR + model loaders), `velta/schedule.py` (banked `SRAMPlan`, double-buffered DMA & FlashAttention schedulers), `velta/compiler.py` (3-pass compiler + bank-conflict proof), `velta/models.py` (`CompiledTransformer` & `CompiledHybridModel`), `velta/mesh.py` (multi-tile ring NoC sharding).
 - **Frontends & DSL:** `velta/torch_frontend.py` (`velta.compile`, `velta.torch_backend`), `velta/kernel.py` (`@velta.kernel` eDSL).
 - **Runtime & C++17 `libvelta`:** `velta/sim.py` (`TileSim` + 3 hardware profiles), `velta/runtime.py` (`Sim`, `VerilatorAXI`, `FPGAMmio` backends), `velta/native.py` (`NativeBackend` `ctypes` bridge), `velta/csrc/` (zero-dependency C++17 `libvelta`).
 - **Profiler, Sanitizer & Verify CLI:** `velta/profiler.py` (roofline & Chrome-trace profiler), `velta/sanitizer.py` (static + dynamic hardware sanitizer), `velta/verify.py` (accuracy & hardware parity harness), `velta/__main__.py` (`velta` CLI entrypoint).

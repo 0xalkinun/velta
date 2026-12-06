@@ -23,6 +23,8 @@ from velta.sanitizer import (
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TraceEvent
 from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_target
 
+import velta.compile as _compile_compat  # noqa: F401  (keep velta.compile callable if submodule is imported later)
+
 __version__ = "0.1.0"
 
 

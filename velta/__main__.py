@@ -10,8 +10,7 @@ from typing import NoReturn
 import numpy as np
 
 from velta import __version__
-from velta.compile import CompiledTransformer
-from velta.hybrid import CompiledHybridModel
+from velta.models import CompiledHybridModel, CompiledTransformer
 from velta.ir import GGUFStore, SafetensorsStore, resolve_model_path
 from velta.native import NativeBackend
 from velta.profiler import profile_compiled

@@ -32,6 +32,7 @@ _ORDER = (
 
 
 def main(filters: list[str] | None = None) -> None:
+    assert sum(len(m.TESTS) for m in _MODULES) == len(_BY_NAME), "Duplicate test name across modules"
     assert set(_ORDER) == set(_BY_NAME), "Mismatch between _ORDER and module TESTS"
     pats = [f.lower() for f in (filters if filters is not None else sys.argv[1:])]
     selected = [
