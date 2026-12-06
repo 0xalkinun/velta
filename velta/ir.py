@@ -239,9 +239,9 @@ class GGUFStore:
 
 def default_weight_fmt(name: str, shape: tuple[int, ...], linear_fmt: str = "mx4") -> str:
     """Apply Velta's locked Phase-1 precision map: MX4 linears, MX8 sensitive ops."""
-    if shape[-1] % GROUP_SIZE != 0:
+    if linear_fmt == "bf16" or shape[-1] % GROUP_SIZE != 0:
         return "bf16"
-    if name.endswith("lm_head") or min(shape) <= 64:
+    if linear_fmt in ("mx4", "int4") and (name.endswith("lm_head") or min(shape) <= 64):
         return "mx8"
     return linear_fmt
 
