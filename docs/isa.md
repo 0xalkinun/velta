@@ -19,7 +19,7 @@ A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-c
   - `INT8` (`34 B / 32 elems`, `8.50 bpw`): `2B FP16` scale + `32B` signed `INT8 [-127, +127]` (**byte-compatible with GGUF `Q8_0`**).
   - `BF16` (`2 B / elem`, `16.0 bpw`): IEEE round-to-nearest-even `BF16` little-endian `uint16`.
 - **Accumulation & Vector:** `FP32` dot-product accumulation; `BF16` / `FP32` vector & state ops.
-- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM; FPGA baseline `>=256 MAC/cycle @ 250 MHz` keeps decode DRAM-bound).
+- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM). Hardware profiles: `FPGA_DDR4_CFG` (`256 MAC/cycle`, `64`-lane VEC, `25.6 GB/s` DDR4) and calibrated `RTL_EXACT_CFG` (`32 MAC/cycle`, `8`-lane SIMD VEC, `128`-bit `2`-outstanding AXI4-MM @ `250 MHz`).
 
 ## 3. Minimal Instruction Set (16 Opcodes, Fixed 128-Bit Word)
 
@@ -53,12 +53,12 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 
 - Fixed-width 128-bit binary instruction encoding & 16-opcode layout (`velta/isa.py`).
 - Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`).
-- Banked SRAM geometry, 64B alignment, and bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`).
+- Banked SRAM geometry, 64B alignment, bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`), and static compile-time zero-bank-conflict verification (`verify_program_zero_bank_conflicts` in `velta/compiler.py`, `velta sanitize`).
 - Cycle-accurate barrier semantics for `WAIT_DMA` / `WAIT_COMP` and async overlap (`TileSim` in `velta/sim.py`).
 
-## 5. Golden Co-Sim Bundle Contract (`velta-rtl`)
+## 5. Golden Co-Sim Bundle Contract
 
-`velta.sim.export_cosim_bundle(...)` emits a deterministic directory bundle consumed directly by `velta-rtl/tb/` Verilator harnesses:
+`velta.sim.export_cosim_bundle(...)` emits a deterministic directory bundle consumed directly by an external RTL co-simulation harness:
 
 - `program.vbin` — `N * 16` bytes little-endian 128-bit binary instruction stream.
 - `dram_init.bin` — exact initial DRAM byte image `[0..dram_bytes)`.

@@ -1,41 +1,90 @@
 # Velta
 
-Open software stack (`Apache-2.0`) for **Velta**, a compiler-first on-device AI accelerator targeting commodity DRAM (`LPDDR5X` / `GDDR6` / `DDR4`) across LLMs, hybrid SSMs (`Qwen3.5` Gated DeltaNet / `LFM2`), sparse MoEs, vision/CNNs, `DiT`/world models, and deterministic robotics/automotive (`FSD`/`VLA`).
+Velta is a compiler-first, deterministic AI accelerator targeting commodity DRAM (`LPDDR5X` / `DDR4`) across LLMs, hybrid SSMs, vision, audio, and diffusion models. It combines a frozen 16-opcode, 128-bit ISA and native `G=32` `MX4`/`MX8` quantization with static compile-time `0`-bank-conflict proofs, a zero-rewrite PyTorch frontend, a `@velta.kernel` eDSL, and a pure-NumPy + zero-dependency C++17 runtime (`Apache-2.0`).
 
-## Architecture
-
-- **Minimal ISA & Compiler:** 16 orthogonal opcodes (128-bit fixed word) and a pure-Python + NumPy software stack (`~2.6K` LOC compiler/ISA/IR/quant; `~3.8K` LOC total including simulator, mesh, runtime & CLI) sustaining **94–98% LPDDR5X bandwidth** (`[sim]`).
-- **Block Formats:** Native `G=32` block-scaled `MX4`/`INT4`, `MX8`/`INT8`, and `BF16` with `FP32` accumulation — zero retraining required.
-- **Deterministic Execution:** Explicit async DMA, bank-separated SRAM tiling, and static double-buffered scheduling for zero bank conflicts and zero-jitter `p99` latency.
-- **Real Weights:** End-to-end bit-exact verification on HuggingFace `safetensors` and `GGUF` weights (`SmolLM-135M`, `Qwen3.5-2B`, `Qwen3.5-4B`).
-
-## Layout
-
-```text
-velta/
-├── docs/isa.md        # Frozen v0.1 16-opcode ISA & memory-model spec
-├── velta/
-│   ├── isa.py         # 16-opcode 128-bit binary instruction encoder/decoder
-│   ├── quant.py       # G=32 MX4/INT4/MX8/INT8/BF16 block quantizer & golden math
-│   ├── ir.py          # Minimal tensor graph IR (zero-dep safetensors / GGUF loaders)
-│   ├── compile.py     # Dual-regime tiler, SRAM banking, async double-buffer & MoE/ViT/DiT compilers
-│   ├── hybrid.py      # Full multi-layer Hybrid SSM + Attention compiler (Qwen3.5 Gated DeltaNet + GQA)
-│   ├── sim.py         # Bit-exact functional + cycle-accurate sim & co-sim exporter
-│   ├── mesh.py        # Multi-tile tensor-parallel sharding & Ring NoC AllReduce(SUM)
-│   ├── runtime.py     # Unified host runtime (SimBackend / VerilatorAXIBackend / FPGAMmioBackend)
-│   └── __main__.py    # CLI (`python3 -m velta run ...`)
-├── bench/             # Analytical roofline, RTX 3090 baseline, real-weight quant sweep & VLA robotics pipeline
-└── test.py            # End-to-end regression suite (25 tests)
-```
-
-## Commands
+## 60-Second Quickstart
 
 ```bash
-# Run full regression suite (25 tests)
-python3 test.py
-
-# Run real Transformers, GGUF, or full 24-layer Hybrid SSMs (Qwen3.5-2B)
-python3 -m velta run --model HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --tokens 8 --backend sim
-python3 -m velta run --model Qwen/Qwen3.5-2B --prompt "The capital of France is" --tokens 3 --backend sim
-python3 -m velta run --model HuggingFaceTB/SmolLM-135M --prompt "The" --tokens 1 --layers 1 --backend verilator-axi4
+pip install -e .             # Pure-NumPy core (no PyTorch required)
+pip install -e '.[torch]'    # Optional PyTorch / HuggingFace frontend
+python3 test.py              # 38 end-to-end tests (pure NumPy + optional PyTorch)
 ```
+
+### Zero-Rewrite PyTorch
+
+```python
+import torch
+import torch.nn as nn
+import velta
+
+model = nn.Sequential(nn.Linear(64, 128, bias=False), nn.SiLU(), nn.Linear(128, 64, bias=False)).eval()
+x = torch.randn(4, 64)
+vm = velta.compile(model, x, linear_fmt="mx8")
+y = vm(x)
+assert vm.bank_proof.verified and vm.last_result.bank_conflicts == 0
+assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), dim=0) > 0.999
+```
+
+### Custom Kernel DSL (`@velta.kernel`)
+
+```python
+import numpy as np
+import velta
+
+@velta.kernel
+def fused_silu_mlp(k, m: int, n: int, d: int):
+    x_d, w_d = k.arg("x", (m, d), "bf16"), k.arg("w", (n, d), "mx4")
+    y_d = k.arg("y", (m, n), "bf16", output=True)
+    x_s, w_s = k.sram((m, d), "bf16", bank=0), k.sram((n, d), "mx4", bank=4)
+    y_s = k.sram((m, n), "bf16", bank=1)
+    k.load(x_s, x_d, slot=0)
+    k.load(w_s, w_d, slot=1)
+    k.wait_dma()
+    k.matmul(x_s, w_s, y_s)
+    k.silu(y_s, y_s)
+    k.wait_comp()
+    k.store(y_d, y_s, slot=0)
+    k.wait_dma()
+
+ck = fused_silu_mlp.compile(4, 64, 64)
+out, res = ck.run(
+    velta.SimBackend(dram_mb=16),
+    x=np.ones((4, 64), np.float32),
+    w=np.ones((64, 64), np.float32) * 0.1,
+)
+assert ck.bank_proof.verified and res.bank_conflicts == 0 and out["y"].shape == (4, 64)
+```
+
+### 1-Command Developer CLI
+
+```bash
+velta verify --target cnn
+velta profile --target cnn
+velta sanitize --target cnn
+velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
+```
+
+## Verified Numbers
+
+| Workload | Format | Provenance | Result |
+| :--- | :--- | :--- | :--- |
+| `SmolLM-135M` 30L decode (`EDGE_LPDDR5X_CFG`) | `MX4` + `MX8` | `[sim]` | `93.5%` DRAM BW util, `0` bank conflicts, exact next token (`" Paris"`) |
+| `SmolLM-135M` Layer 0 E2E (DDR4-2400) | `MX4` | `[verilator-axi4-ddr4]` | `3.12 GB/s` sustained, `0-ULP` hardware parity, `0` bank conflicts |
+| `Qwen3.5-2B` GatedDeltaNet + GQA (`FP32` state) | `MX4` / `MX8` | `[verilator-axi4]` | `0-ULP` output & `FP32`-state parity; PyTorch DeltaNet `MX8` `cos=0.9997` vs `FP32`, `0` bank conflicts |
+| `SigLIP` vision & `DiT` AdaLN-Zero blocks | `MX8` | `[verilator-axi4]` | `cos=0.99999` / `0.999996`, `0-ULP` parity, `0` bank conflicts |
+| `Whisper-small` encoder block (`velta verify`) | `MX8` | `[sim]` | `cos=0.99993`, sanitizer `PASS`, `0` bank conflicts |
+| `RTL_EXACT_CFG` cycle calibration (4 workloads) | `MX4` / `MX8` / `BF16` | `[sim]` | `0.04%–2.45%` cycle error vs AXI4-MM RTL |
+| RTX 3090 BF16 skinny GEMV microbenchmark | `BF16` | `[rtx3090]` | `736.5 GB/s` (`78.7%` of `936 GB/s` peak) |
+
+## Repository Map
+
+- **ISA, Quantization, IR & Compiler:** `velta/isa.py` (frozen 16-op 128-bit ISA), `velta/quant.py` (`G=32` `MX4`/`INT4`/`MX8`/`INT8`/`BF16`), `velta/ir.py` (25-op SSA IR + `safetensors`/`GGUF` loaders), `velta/compiler.py` (3-pass compiler + static `0`-bank-conflict proof), `velta/compile.py`, `velta/hybrid.py`, `velta/mesh.py`.
+- **Frontends & DSL:** `velta/torch_frontend.py` (`velta.compile`, `velta.torch_backend`), `velta/kernel.py` (`@velta.kernel` eDSL).
+- **Runtime & C++17 `libvelta`:** `velta/sim.py` (`TileSim`, `EDGE_LPDDR5X_CFG`, `FPGA_DDR4_CFG`, `RTL_EXACT_CFG`), `velta/runtime.py`, `velta/native.py`, `velta/csrc/` (`velta.h`, `libvelta.cpp`).
+- **Profiler, Sanitizer & Verify CLI:** `velta/profiler.py`, `velta/sanitizer.py`, `velta/verify.py`, `velta/__main__.py`.
+- **Benchmarks & Tests:** `bench/` (`roofline.py`, `quant_sweep.py`, `vla_pipeline.py`), `test.py`.
+
+## Documentation
+
+- [ISA & Memory Model Specification (`v0.1-frozen`)](docs/isa.md)
+- [Developer Guide (PyTorch, `@velta.kernel`, `libvelta`, CLI)](docs/guide.md)

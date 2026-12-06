@@ -5,5 +5,5 @@
 3. **Real Weights Only:** Validate changes on real HuggingFace/GGUF models (`SmolLM-135M`, `Qwen3.5-2B/4B`) — never toy GEMMs alone.
 4. **Always Green:** `python3 test.py` must pass on every commit.
 5. **Single Source of Truth:** Plans, milestones, and issues live in Linear (`Velta Compute` / `VEL` / `P-VEL-1`). Do not add roadmap or plan `.md` files to this repo.
-6. **Strict Metric Provenance:** Never mix `[analytical]`, `[published-ref]`, `[rtx3090]`, `[sim]`, `[verilator]`, `[verilator-axi4]`, `[eda]`, or `[fpga]` numbers.
+6. **Strict Metric Provenance:** Never mix `[analytical]`, `[published-ref]`, `[rtx3090]`, `[sim]`, `[verilator]`, `[verilator-axi4]`, `[verilator-axi4-ddr4]`, `[verilator-axi4-lpddr5x]`, `[eda]`, or `[fpga]` numbers.
 7. **Public Repo Hygiene (`Apache-2.0`):** Never commit proprietary RTL, FPGA scripts, or EDA files from `../velta-rtl/`.

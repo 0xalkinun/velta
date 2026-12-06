@@ -4841,6 +4841,39 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
 
 
 
+
+def test_docs_snippets_runnable() -> None:
+    """Execute every fenced Python snippet in README.md and docs/guide.md & guard public repo hygiene."""
+    import importlib.util
+    import re
+
+    # 1. Zero private-repo leaks across public docs and velta/ package source
+    scan_files = [ROOT / "README.md", ROOT / "docs" / "isa.md", ROOT / "docs" / "guide.md"]
+    scan_files.extend(sorted((ROOT / "velta").glob("*.py")))
+    for fp in scan_files:
+        txt = fp.read_text(encoding="utf-8")
+        assert "velta-rtl" not in txt, f"Private repo reference 'velta-rtl' leaked in {fp.relative_to(ROOT)}"
+
+    # 2. Extract and run every fenced ```python block in README.md and docs/guide.md
+    has_torch = importlib.util.find_spec("torch") is not None
+    doc_specs = [(ROOT / "README.md", 2), (ROOT / "docs" / "guide.md", 4)]
+    for doc_path, min_blocks in doc_specs:
+        txt = doc_path.read_text(encoding="utf-8")
+        blocks = re.findall(r"```python\r?\n(.*?)```", txt, flags=re.S)
+        assert len(blocks) >= min_blocks, f"{doc_path.name}: expected >= {min_blocks} python blocks, got {len(blocks)}"
+        for idx, code in enumerate(blocks, 1):
+            needs_torch = (
+                "import torch" in code
+                or "velta.compile(" in code
+                or "velta.verify_target(" in code
+                or "resolve_target(" in code
+            )
+            if needs_torch and not has_torch:
+                continue
+            ns: dict = {"__name__": "__main__"}
+            exec(compile(code, f"{doc_path.name}:python-block-{idx}", "exec"), ns)
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -4880,6 +4913,7 @@ def main() -> None:
         test_velta_kernel_dsl,
         test_native_libvelta_runtime,
         test_profiler_sanitizer_and_verify_cli,
+        test_docs_snippets_runnable,
     ]
     for fn in tests:
         fn()
