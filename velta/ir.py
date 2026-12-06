@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import struct
 from typing import Any, BinaryIO
 import numpy as np
 
-from velta.quant import GROUP_SIZE, QuantTensor, bf16_bits_to_fp32, quantize
+from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor, bf16_bits_to_fp32, quantize
 
 
 @dataclass(frozen=True)
@@ -320,3 +321,388 @@ def build_transformer_layer_graph(
         "rope_theta": rope_theta,
     }
     return Graph(name=f"transformer_layer_{layer_idx}", config=layer_cfg, weights=weights, nodes=nodes)
+
+
+# ---------------------------------------------------------------------------
+# Canonical 25-Op SSA Tile IR (for 3-pass deterministic Velta compiler)
+# ---------------------------------------------------------------------------
+
+CANONICAL_OPS: frozenset[str] = frozenset({
+    # Dense / Projection (4)
+    "linear", "matmul", "conv2d", "gather_linear",
+    # Elementwise (10)
+    "add", "sub", "mul", "scale", "silu", "gelu", "relu", "sigmoid", "exp", "copy",
+    # Reduction / Norm (5)
+    "rmsnorm", "softmax", "sum", "max", "mean",
+    # Sequence / Attention / State (5)
+    "rope", "conv_step", "ssm_step", "flash_attn", "paged_attn",
+    # Spatial (1)
+    "pool",
+})
+
+FUSED_OPS: frozenset[str] = frozenset({
+    "fused_linear_act",
+    "fused_swiglu",
+    "fused_rmsnorm_linear",
+})
+
+_VALID_DTYPES: frozenset[str] = frozenset({"bf16", "fp32", "u32", "mx4", "int4", "mx8", "int8"})
+_VALID_ROLES: frozenset[str] = frozenset({"input", "output", "weight", "const", "state", "act"})
+_QUANT_FMTS: frozenset[str] = frozenset({"mx4", "int4", "mx8", "int8"})
+
+
+@dataclass(frozen=True)
+class TensorSpec:
+    """Typed static tensor descriptor in Velta's SSA Tile IR."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str = "bf16"
+    role: str = "act"
+    fmt: str | None = None
+
+    @property
+    def numel(self) -> int:
+        return int(math.prod(self.shape)) if self.shape else 0
+
+    @property
+    def nbytes(self) -> int:
+        eff = self.fmt if self.fmt is not None else self.dtype
+        if eff in _QUANT_FMTS:
+            if not self.shape or self.shape[-1] % GROUP_SIZE != 0:
+                raise ValueError(
+                    f"Quantized tensor {self.name!r} last dim must be divisible by {GROUP_SIZE} (got {self.shape})"
+                )
+            return (self.numel // GROUP_SIZE) * BLOCK_NBYTES[eff]
+        if eff == "bf16":
+            return self.numel * 2
+        if eff in ("fp32", "u32"):
+            return self.numel * 4
+        raise ValueError(f"Unsupported dtype/fmt for {self.name!r}: dtype={self.dtype!r}, fmt={self.fmt!r}")
+
+
+@dataclass(frozen=True)
+class IRNode:
+    """Single SSA operation node in Velta's canonical Tile IR."""
+
+    op: str
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class IRGraph:
+    """Strict-SSA tensor graph with typed specs, explicit states, and fluent builders."""
+
+    name: str
+    tensors: dict[str, TensorSpec] = field(default_factory=dict)
+    nodes: list[IRNode] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)
+    outputs: list[str] = field(default_factory=list)
+    states: dict[str, str] = field(default_factory=dict)
+    data: dict[str, np.ndarray | QuantTensor] = field(default_factory=dict)
+    config: dict[str, Any] = field(default_factory=dict)
+    _counter: int = field(default=0, repr=False, compare=False)
+
+    def _fresh(self, prefix: str, out_name: str | None) -> str:
+        if out_name is not None:
+            if out_name in self.tensors:
+                raise ValueError(f"SSA violation: tensor {out_name!r} is already defined")
+            return out_name
+        while True:
+            cand = f"%{prefix}_{self._counter}"
+            self._counter += 1
+            if cand not in self.tensors:
+                return cand
+
+    def _reg(self, spec: TensorSpec) -> str:
+        if spec.name in self.tensors:
+            raise ValueError(f"SSA violation: tensor {spec.name!r} is already defined")
+        self.tensors[spec.name] = spec
+        return spec.name
+
+    def _spec(self, name: str) -> TensorSpec:
+        if name not in self.tensors:
+            raise KeyError(f"Undefined IR tensor: {name!r}")
+        return self.tensors[name]
+
+    def _emit(self, op: str, inputs: tuple[str, ...], shape: tuple[int, ...], *, dtype: str = "bf16",
+              attrs: dict[str, Any] | None = None, out_name: str | None = None, prefix: str | None = None) -> str:
+        for inp in inputs:
+            self._spec(inp)
+        out = self._fresh(prefix or op, out_name)
+        self._reg(TensorSpec(out, tuple(int(d) for d in shape), dtype=dtype, role="act"))
+        self.nodes.append(IRNode(op=op, inputs=inputs, outputs=(out,), attrs=dict(attrs or {})))
+        return out
+
+    # --- Graph Value Declarations ---
+
+    def input(self, name: str, shape: tuple[int, ...], dtype: str = "bf16") -> str:
+        self._reg(TensorSpec(name, tuple(int(d) for d in shape), dtype=dtype, role="input"))
+        self.inputs.append(name)
+        return name
+
+    def weight(self, name: str, value: np.ndarray | QuantTensor | tuple[int, ...],
+               *, dtype: str = "bf16", fmt: str | None = None) -> str:
+        if isinstance(value, QuantTensor):
+            self.data[name] = value
+            return self._reg(TensorSpec(name, tuple(int(d) for d in value.shape), dtype=value.fmt, role="weight", fmt=value.fmt))
+        if isinstance(value, np.ndarray):
+            self.data[name] = value
+            eff_dtype = fmt if fmt in _QUANT_FMTS else dtype
+            return self._reg(TensorSpec(name, tuple(int(d) for d in value.shape), dtype=eff_dtype, role="weight", fmt=fmt))
+        return self._reg(TensorSpec(name, tuple(int(d) for d in value), dtype=dtype, role="weight", fmt=fmt))
+
+    def const(self, name: str, value: np.ndarray, *, dtype: str = "bf16") -> str:
+        arr = np.asarray(value)
+        self.data[name] = arr
+        return self._reg(TensorSpec(name, tuple(int(d) for d in arr.shape), dtype=dtype, role="const"))
+
+    def state(self, name: str, shape: tuple[int, ...], *, dtype: str = "fp32",
+              init: np.ndarray | None = None, layout: str = "sram") -> str:
+        shp = tuple(int(d) for d in shape)
+        self.states[name] = layout
+        if init is not None:
+            self.data[name] = np.asarray(init)
+        else:
+            np_dt = np.uint32 if dtype == "u32" else np.float32
+            self.data[name] = np.zeros(shp, dtype=np_dt)
+        return self._reg(TensorSpec(name, shp, dtype=dtype, role="state"))
+
+    def mark_output(self, name: str) -> str:
+        self._spec(name)
+        if name not in self.outputs:
+            self.outputs.append(name)
+        return name
+
+    # --- Dense / Projection (4) ---
+
+    def linear(self, x: str, w: str, *, fmt: str | None = None, out_name: str | None = None) -> str:
+        xs, ws = self._spec(x), self._spec(w)
+        if len(ws.shape) != 2 or xs.shape[-1] != ws.shape[1]:
+            raise ValueError(f"linear shape mismatch: x={xs.shape}, w={ws.shape}")
+        out_shape = (*xs.shape[:-1], ws.shape[0])
+        attrs = {"fmt": fmt} if fmt is not None else {}
+        return self._emit("linear", (x, w), out_shape, dtype="bf16", attrs=attrs, out_name=out_name)
+
+    def matmul(self, a: str, b: str, *, transpose_b: bool = False, src1_fp32: bool = False,
+               out_fp32: bool = False, out_name: str | None = None) -> str:
+        as_, bs = self._spec(a), self._spec(b)
+        if len(as_.shape) != 2 or len(bs.shape) != 2:
+            raise ValueError(f"matmul requires 2D tensors: a={as_.shape}, b={bs.shape}")
+        m, k = as_.shape
+        if transpose_b:
+            if bs.shape[0] != k:
+                raise ValueError(f"matmul(transpose_b=True) K mismatch: a={as_.shape}, b={bs.shape}")
+            n = bs.shape[1]
+        else:
+            if bs.shape[1] != k:
+                raise ValueError(f"matmul K mismatch: a={as_.shape}, b={bs.shape}")
+            n = bs.shape[0]
+        eff_src1_fp32 = src1_fp32 or bs.dtype == "fp32"
+        attrs = {"transpose_b": transpose_b, "src1_fp32": eff_src1_fp32, "out_fp32": out_fp32}
+        return self._emit("matmul", (a, b), (m, n), dtype="fp32" if out_fp32 else "bf16", attrs=attrs, out_name=out_name)
+
+    def conv2d(self, x: str, w: str, *, stride: int = 1, fmt: str | None = None, out_name: str | None = None) -> str:
+        xs, ws = self._spec(x), self._spec(w)
+        if len(xs.shape) != 3 or len(ws.shape) != 4:
+            raise ValueError(f"conv2d expects x=[H,W,Cin], w=[Cout,Kh,Kw,Cin]: got x={xs.shape}, w={ws.shape}")
+        h, w_in, cin = xs.shape
+        cout, kh, kw, w_cin = ws.shape
+        if cin != w_cin or stride <= 0:
+            raise ValueError(f"conv2d invalid channels/stride: cin={cin}, w_cin={w_cin}, stride={stride}")
+        oh = (h - kh) // stride + 1
+        ow = (w_in - kw) // stride + 1
+        attrs: dict[str, Any] = {"stride": stride, "kh": kh, "kw": kw, "cin": cin, "cout": cout, "h": h, "w": w_in}
+        if fmt is not None:
+            attrs["fmt"] = fmt
+        return self._emit("conv2d", (x, w), (oh, ow, cout), dtype="bf16", attrs=attrs, out_name=out_name)
+
+    def gather_linear(self, x: str, w_table: str, indices: str, *, fmt: str | None = None,
+                      n_out: int | None = None, out_name: str | None = None) -> str:
+        xs, ws, idx_s = self._spec(x), self._spec(w_table), self._spec(indices)
+        if len(ws.shape) != 2 or xs.shape[-1] != ws.shape[1] or len(idx_s.shape) != 1:
+            raise ValueError(f"gather_linear shape mismatch: x={xs.shape}, w={ws.shape}, idx={idx_s.shape}")
+        nout = idx_s.shape[0] if n_out is None else n_out
+        attrs: dict[str, Any] = {"n_out": nout}
+        if fmt is not None:
+            attrs["fmt"] = fmt
+        return self._emit("gather_linear", (x, w_table, indices), (*xs.shape[:-1], nout), dtype="bf16", attrs=attrs, out_name=out_name)
+
+    # --- Elementwise (10) ---
+
+    def _bin_ew(self, op: str, x: str, y: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        xs, ys = self._spec(x), self._spec(y)
+        if xs.numel != ys.numel:
+            raise ValueError(f"{op} element count mismatch: {xs.shape} vs {ys.shape}")
+        dt = out_dtype or ("fp32" if (xs.dtype == "fp32" and ys.dtype == "fp32") else "bf16")
+        return self._emit(op, (x, y), xs.shape, dtype=dt, out_name=out_name)
+
+    def _un_ew(self, op: str, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        return self._emit(op, (x,), xs.shape, dtype=out_dtype or xs.dtype, out_name=out_name)
+
+    def add(self, x: str, y: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._bin_ew("add", x, y, out_dtype=out_dtype, out_name=out_name)
+
+    def sub(self, x: str, y: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._bin_ew("sub", x, y, out_dtype=out_dtype, out_name=out_name)
+
+    def mul(self, x: str, y: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._bin_ew("mul", x, y, out_dtype=out_dtype, out_name=out_name)
+
+    def scale(self, x: str, scalar: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        xs, ss = self._spec(x), self._spec(scalar)
+        if ss.numel != 1:
+            raise ValueError(f"scale expects 1-element scalar tensor, got {ss.shape}")
+        return self._emit("scale", (x, scalar), xs.shape, dtype=out_dtype or xs.dtype, out_name=out_name)
+
+    def silu(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("silu", x, out_dtype=out_dtype, out_name=out_name)
+
+    def gelu(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("gelu", x, out_dtype=out_dtype, out_name=out_name)
+
+    def relu(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("relu", x, out_dtype=out_dtype, out_name=out_name)
+
+    def sigmoid(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("sigmoid", x, out_dtype=out_dtype, out_name=out_name)
+
+    def exp(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("exp", x, out_dtype=out_dtype, out_name=out_name)
+
+    def copy(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
+        return self._un_ew("copy", x, out_dtype=out_dtype, out_name=out_name)
+
+    # --- Reduction / Norm (5) ---
+
+    def rmsnorm(self, x: str, weight: str, *, eps: float = 1e-5, out_name: str | None = None) -> str:
+        xs, ws = self._spec(x), self._spec(weight)
+        if len(ws.shape) != 1 or xs.shape[-1] != ws.shape[0]:
+            raise ValueError(f"rmsnorm shape mismatch: x={xs.shape}, weight={ws.shape}")
+        return self._emit("rmsnorm", (x, weight), xs.shape, dtype="bf16", attrs={"eps": float(eps)}, out_name=out_name)
+
+    def softmax(self, x: str, *, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        return self._emit("softmax", (x,), xs.shape, dtype="bf16", out_name=out_name)
+
+    def reduce(self, op: str, x: str, *, out_name: str | None = None) -> str:
+        if op not in ("sum", "max", "mean"):
+            raise ValueError(f"reduce op must be 'sum', 'max', or 'mean' (got {op!r})")
+        xs = self._spec(x)
+        out_shape = (1,) if len(xs.shape) == 1 else xs.shape[:-1]
+        return self._emit(op, (x,), out_shape, dtype="bf16", out_name=out_name)
+
+    # --- Sequence / Attention / State (5) ---
+
+    def rope(self, x: str, cos_sin: str, *, out_name: str | None = None) -> str:
+        xs, cs = self._spec(x), self._spec(cos_sin)
+        if len(xs.shape) != 2 or cs.shape != (2, xs.shape[1] // 2):
+            raise ValueError(f"rope shape mismatch: x={xs.shape}, cos_sin={cs.shape}")
+        return self._emit("rope", (x, cos_sin), xs.shape, dtype="bf16", out_name=out_name)
+
+    def conv_step(self, x: str, weight_and_state: str, *, k: int | None = None, out_name: str | None = None) -> str:
+        xs, ws = self._spec(x), self._spec(weight_and_state)
+        c = xs.shape[-1]
+        if len(ws.shape) != 2 or ws.shape[0] != c:
+            raise ValueError(f"conv_step shape mismatch: x={xs.shape}, weight_and_state={ws.shape}")
+        kk = ((ws.shape[1] + 1) // 2) if k is None else k
+        if ws.shape[1] != 2 * kk - 1:
+            raise ValueError(f"conv_step expects weight_and_state cols={2 * kk - 1}, got {ws.shape[1]}")
+        return self._emit("conv_step", (x, weight_and_state), xs.shape, dtype="bf16", attrs={"c": c, "k": kk}, out_name=out_name)
+
+    def ssm_step(self, params: str, state: str, *, out_name: str | None = None) -> str:
+        ps, ss = self._spec(params), self._spec(state)
+        if len(ps.shape) != 2 or ps.shape[0] != 4 or ss.shape != (ps.shape[1],) or ss.dtype != "fp32":
+            raise ValueError(f"ssm_step expects params=[4,D] bf16 and state=[D] fp32: got {ps}, {ss}")
+        return self._emit("ssm_step", (params, state), (ps.shape[1],), dtype="bf16", attrs={"d": ps.shape[1]}, out_name=out_name)
+
+    def flash_attn(
+        self, q: str, k_new: str, v_new: str, k_cache: str, v_cache: str, *,
+        n_heads: int, n_kv_heads: int, head_dim: int, pos: int, max_ctx: int,
+        scale: float | None = None, store_kv: bool = True, out_name: str | None = None,
+    ) -> str:
+        qs = self._spec(q)
+        if qs.shape != (n_heads, head_dim):
+            raise ValueError(f"flash_attn q shape {qs.shape} != ({n_heads}, {head_dim})")
+        attrs = {
+            "n_heads": n_heads, "n_kv_heads": n_kv_heads, "head_dim": head_dim,
+            "pos": pos, "max_ctx": max_ctx,
+            "scale": (1.0 / math.sqrt(head_dim)) if scale is None else float(scale),
+            "store_kv": store_kv,
+        }
+        return self._emit("flash_attn", (q, k_new, v_new, k_cache, v_cache), (n_heads, head_dim),
+                          dtype="bf16", attrs=attrs, out_name=out_name)
+
+    def paged_attn(
+        self, q: str, k_pool: str, v_pool: str, page_indices: str, *,
+        scale: float | None = None, out_name: str | None = None,
+    ) -> str:
+        qs, idx_s = self._spec(q), self._spec(page_indices)
+        if len(qs.shape) != 2 or qs.shape[0] != 1 or len(idx_s.shape) != 1:
+            raise ValueError(f"paged_attn expects q=[1,hd], page_indices=[seq]: got {qs.shape}, {idx_s.shape}")
+        hd = qs.shape[1]
+        attrs = {"hd": hd, "seq_len": idx_s.shape[0], "scale": (1.0 / math.sqrt(hd)) if scale is None else float(scale)}
+        return self._emit("paged_attn", (q, k_pool, v_pool, page_indices), (1, hd),
+                          dtype="bf16", attrs=attrs, out_name=out_name)
+
+    # --- Spatial (1) ---
+
+    def pool(self, x: str, *, mode: str = "avgpool", k: int = 2, out_name: str | None = None) -> str:
+        if mode not in ("maxpool", "avgpool", "bilinear") or k <= 0:
+            raise ValueError(f"pool invalid mode={mode!r} or k={k}")
+        xs = self._spec(x)
+        if len(xs.shape) != 2:
+            raise ValueError(f"pool expects 2D [H, W] tensor, got {xs.shape}")
+        h, w = xs.shape
+        out_shape = (h * k, w * k) if mode == "bilinear" else (h // k, w // k)
+        return self._emit("pool", (x,), out_shape, dtype="bf16", attrs={"mode": mode, "k": k}, out_name=out_name)
+
+    # --- Strict SSA Validator ---
+
+    def validate_ssa(self) -> None:
+        """Verify strict SSA form, valid canonical/fused ops, and valid tensor specs."""
+        allowed_ops = CANONICAL_OPS | FUSED_OPS
+        for name, spec in self.tensors.items():
+            if spec.name != name:
+                raise ValueError(f"TensorSpec key/name mismatch: {name!r} vs {spec.name!r}")
+            if not spec.shape or any(d <= 0 for d in spec.shape):
+                raise ValueError(f"Invalid shape for tensor {name!r}: {spec.shape}")
+            if spec.dtype not in _VALID_DTYPES:
+                raise ValueError(f"Invalid dtype for tensor {name!r}: {spec.dtype!r}")
+            if spec.role not in _VALID_ROLES:
+                raise ValueError(f"Invalid role for tensor {name!r}: {spec.role!r}")
+            if spec.fmt is not None and spec.fmt not in _VALID_DTYPES:
+                raise ValueError(f"Invalid fmt for tensor {name!r}: {spec.fmt!r}")
+
+        defined: set[str] = set()
+        for name, spec in self.tensors.items():
+            if spec.role in ("input", "weight", "const", "state"):
+                defined.add(name)
+        for inp in self.inputs:
+            if inp not in self.tensors:
+                raise ValueError(f"Graph input {inp!r} missing from tensors")
+            defined.add(inp)
+        for st in self.states:
+            if st not in self.tensors:
+                raise ValueError(f"Graph state {st!r} missing from tensors")
+            defined.add(st)
+
+        for idx, node in enumerate(self.nodes):
+            if node.op not in allowed_ops:
+                raise ValueError(f"Node {idx}: unknown op {node.op!r}")
+            for inp in node.inputs:
+                if inp not in defined:
+                    raise ValueError(f"Node {idx} ({node.op}): input {inp!r} used before definition")
+            for out in node.outputs:
+                if out not in self.tensors:
+                    raise ValueError(f"Node {idx} ({node.op}): output {out!r} missing from tensors")
+                if out in defined:
+                    raise ValueError(f"Node {idx} ({node.op}): SSA violation — {out!r} defined more than once")
+                defined.add(out)
+
+        for out in self.outputs:
+            if out not in defined:
+                raise ValueError(f"Graph output {out!r} is not defined")
