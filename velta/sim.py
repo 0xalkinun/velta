@@ -67,10 +67,19 @@ class TileConfig:
     sram_pj_per_byte: float = 1.5
     mac_pj_per_op: float = 0.25
     vec_pj_per_op: float = 0.8
+    # Optional asymmetric write BW & calibrated RTL microarchitecture timing
+    dram_wr_bw_gbs: float | None = None
+    rtl_exact: bool = False
+    issue_cyc: int = 1
 
     @property
     def dram_bytes_per_cyc(self) -> float:
         return self.dram_bw_gbs / self.clock_ghz
+
+    @property
+    def dram_wr_bytes_per_cyc(self) -> float:
+        bw = self.dram_wr_bw_gbs if self.dram_wr_bw_gbs is not None else self.dram_bw_gbs
+        return bw / self.clock_ghz
 
     @property
     def sram_bank_bytes(self) -> int:
@@ -88,6 +97,24 @@ FPGA_DDR4_CFG = TileConfig(
     sram_kb=1024,
     sram_banks=8,
     dram_pj_per_byte=120.0,
+)
+
+RTL_EXACT_CFG = TileConfig(
+    name="Velta-RTL-AXI4-KV260",
+    clock_ghz=0.25,
+    dram_bw_gbs=3.375,       # 13.5 B/cyc sustained on 128-bit 2-os 1KB AXI4-MM @ 250 MHz
+    dram_wr_bw_gbs=1.825,    # 7.3 B/cyc sustained on 1KB buffered AXI4-MM writes @ 250 MHz
+    dram_startup_cyc=28,
+    dram_gather_row_cyc=24,
+    macs_per_cycle=32,
+    mac_pipe_lat=24,
+    vec_lanes=8,
+    vec_pipe_lat=4,
+    sram_kb=1024,
+    sram_banks=8,
+    dram_pj_per_byte=120.0,
+    rtl_exact=True,
+    issue_cyc=2,
 )
 
 EDGE_LPDDR5X_CFG = TileConfig()
@@ -109,6 +136,7 @@ class SimStats:
     wait_comp_cycles: int = 0
     overlap_cycles: int = 0
     bank_conflicts: int = 0
+    bank_conflict_stall_cycles: int = 0
     energy_pj: float = 0.0
     cfg: TileConfig = field(default_factory=TileConfig)
 
@@ -157,8 +185,8 @@ class TileSim:
         self._issue_cyc = 0
         self._dma_bus_free = 0
         self._dma_slot_done = [0, 0, 0, 0]
-        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi)
-        self._dma_windows: list[tuple[int, int, int, int]] = []
+        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi, slot)
+        self._dma_windows: list[tuple[int, int, int, int, int]] = []
         self._mac_free = 0
         self._vec_free = 0
         self._sram_bytes_moved = 0
@@ -170,21 +198,36 @@ class TileSim:
         return set(range(addr // bsz, (addr + nbytes - 1) // bsz + 1))
 
     def _check_dma_overlap_and_conflicts(self, c_start: int, c_end: int, read_ranges: list[tuple[int, int]]) -> None:
-        """Account DMA-compute overlap cycles and detect SRAM bank conflicts."""
+        """Account DMA-compute overlap cycles and stall DMA on SRAM bank conflicts."""
         read_banks: set[int] = set()
         for a, sz in read_ranges:
             read_banks |= self._bank_set(a, sz)
         ov_total = 0
+        bus_cursor = 0
         # Keep only recent windows that could still overlap
-        alive: list[tuple[int, int, int, int]] = []
-        for d_s, d_e, s_lo, s_hi in self._dma_windows:
+        alive: list[tuple[int, int, int, int, int]] = []
+        for d_s, d_e, s_lo, s_hi, slot in self._dma_windows:
+            if bus_cursor > d_s:
+                shift = bus_cursor - d_s
+                d_s += shift
+                d_e += shift
+                self._dma_bus_free = max(self._dma_bus_free, d_e)
+                self._dma_slot_done[slot] = max(self._dma_slot_done[slot], d_e)
             if d_e > c_start:
-                alive.append((d_s, d_e, s_lo, s_hi))
                 ov = min(c_end, d_e) - max(c_start, d_s)
                 if ov > 0:
-                    ov_total += ov
                     if read_banks & self._bank_set(s_lo, s_hi - s_lo):
                         self.stats.bank_conflicts += 1
+                        stall = ov
+                        d_e += stall
+                        self._dma_bus_free = max(self._dma_bus_free, d_e)
+                        self._dma_slot_done[slot] = max(self._dma_slot_done[slot], d_e)
+                        self.stats.dma_busy_cycles += stall
+                        self.stats.bank_conflict_stall_cycles += stall
+                    else:
+                        ov_total += ov
+                alive.append((d_s, d_e, s_lo, s_hi, slot))
+            bus_cursor = max(bus_cursor, d_e)
         self._dma_windows = alive
         self.stats.overlap_cycles += min(ov_total, c_end - c_start)
 
@@ -255,7 +298,7 @@ class TileSim:
                 continue
 
             self._exec_one(inst)
-            self._issue_cyc += 1  # 1-cycle sequencer issue
+            self._issue_cyc += self.cfg.issue_cyc
             pc += 1
 
         self.stats.total_cycles = max(self._issue_cyc, self._dma_bus_free, self._mac_free, self._vec_free)
@@ -306,15 +349,24 @@ class TileSim:
                 self.stats.wait_comp_cycles += target - self._issue_cyc
                 self._issue_cyc = target
 
-    def _schedule_dma(self, slot: int, nbytes: int, sram_addr: int, extra_cyc: int = 0) -> None:
+    def _schedule_dma(
+        self, slot: int, nbytes: int, sram_addr: int, extra_cyc: int = 0, *, is_write: bool = False
+    ) -> None:
         start = max(self._issue_cyc, self._dma_bus_free)
-        dur = self.cfg.dram_startup_cyc + extra_cyc + math.ceil(nbytes / self.cfg.dram_bytes_per_cyc)
+        if self.cfg.rtl_exact and is_write:
+            startup = 13
+            bw = self.cfg.dram_wr_bytes_per_cyc
+        else:
+            startup = self.cfg.dram_startup_cyc
+            bw = self.cfg.dram_wr_bytes_per_cyc if is_write else self.cfg.dram_bytes_per_cyc
+        dur = startup + extra_cyc + math.ceil(nbytes / bw)
         end = start + dur
+        s = slot & 3
         self._dma_bus_free = end
-        self._dma_slot_done[slot & 3] = end
+        self._dma_slot_done[s] = end
         self.stats.dma_busy_cycles += dur
         self._sram_bytes_moved += nbytes
-        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes))
+        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes, s))
 
     def _exec_dma(self, inst: Inst) -> None:
         if inst.op == Op.DMA_LOAD:
@@ -327,7 +379,7 @@ class TileSim:
             n = inst.size
             self.dram[inst.dram_addr : inst.dram_addr + n] = self.sram[inst.sram_addr : inst.sram_addr + n]
             self.stats.dma_bytes_written += n
-            self._schedule_dma(inst.slot, n, inst.sram_addr)
+            self._schedule_dma(inst.slot, n, inst.sram_addr, is_write=True)
         elif inst.op == Op.DMA_LOAD_2D:
             rows = (inst.size >> 12) & 0xFFF
             cols = inst.size & 0xFFF
@@ -337,7 +389,7 @@ class TileSim:
                 self.sram[s_off : s_off + cols] = self.dram[d_off : d_off + cols]
             n = rows * cols
             self.stats.dma_bytes_read += n
-            extra = (rows - 1) * (0 if inst.stride == cols else self.cfg.dram_gather_row_cyc // 2)
+            extra = max(rows - 1, 0) * (0 if inst.stride == cols else self.cfg.dram_gather_row_cyc // 2)
             self._schedule_dma(inst.slot, n, inst.sram_addr, extra_cyc=extra)
         elif inst.op == Op.DMA_GATHER:
             n_idx = (inst.size >> 12) & 0xFFF
@@ -390,8 +442,16 @@ class TileSim:
 
         macs = m * n * k
         self.stats.mac_ops += macs
-        start = max(self._issue_cyc, self._mac_free)
-        dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
+        if self.cfg.rtl_exact:
+            start = max(self._issue_cyc, self._mac_free, self._vec_free)
+            direct_mode = ((inst.op == Op.MATMUL_BF16) and bool(inst.flags & MM_TRANSPOSE_B)) or src1_fp32 or (k == 1) or (n == 1)
+            if direct_mode:
+                dur = 24 + macs + (6 * m if k == 1 else 0)
+            else:
+                dur = 24 + math.ceil(macs / 32) + m * (math.ceil(k / 16) + 28)
+        else:
+            start = max(self._issue_cyc, self._mac_free)
+            dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
         end = start + dur
         self._mac_free = end
         self.stats.mac_busy_cycles += dur
@@ -401,10 +461,12 @@ class TileSim:
             start, end, [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, max(out_bytes, dst_acc_bytes))]
         )
 
-    def _schedule_vec(self, ops: int, sram_ranges: list[tuple[int, int]]) -> None:
+    def _schedule_vec(
+        self, ops: int, sram_ranges: list[tuple[int, int]], *, dur_override: int | None = None
+    ) -> None:
         self.stats.vec_ops += ops
         start = max(self._issue_cyc, self._vec_free, self._mac_free)
-        dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+        dur = dur_override if dur_override is not None else (self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes))
         end = start + dur
         self._vec_free = end
         self.stats.vec_busy_cycles += dur
@@ -461,7 +523,19 @@ class TileSim:
             sram_ranges.append((inst.src1, n_elem * src1_b))
         elif sub == VecOp.SCALE:
             sram_ranges.append((inst.src1, src1_b))
-        self._schedule_vec(n_elem, sram_ranges)
+        dur_override: int | None = None
+        if self.cfg.rtl_exact:
+            lanes = 4 if (src0_fp32 or src1_fp32 or dst_fp32) else 8
+            chunks = math.ceil(n_elem / lanes)
+            if sub == VecOp.EXP:
+                dur_override = 4 + 54 * chunks
+            elif sub in (VecOp.SILU, VecOp.SIGMOID):
+                dur_override = 4 + 86 * chunks
+            elif sub == VecOp.GELU:
+                dur_override = 4 + 116 * chunks
+            else:
+                dur_override = 4 + 2 * chunks
+        self._schedule_vec(n_elem, sram_ranges, dur_override=dur_override)
 
     def _exec_vec_reduce(self, inst: Inst) -> None:
         rows, cols = inst.dim0, inst.dim1
@@ -492,7 +566,18 @@ class TileSim:
             out_sz = rows * 2
         else:
             raise ValueError(f"Unsupported ReduceOp: {sub}")
-        self._schedule_vec(rows * cols * 2, [(inst.src0, rows * cols * 2), (inst.dst, out_sz)])
+        dur_override: int | None = None
+        if self.cfg.rtl_exact:
+            chunks = math.ceil(cols / 8)
+            if sub == ReduceOp.RMSNORM:
+                dur_override = rows * (118 + 5 * chunks)
+            elif sub == ReduceOp.SOFTMAX:
+                dur_override = rows * (145 + 132 * chunks)
+            elif sub == ReduceOp.MAX:
+                dur_override = rows * (5 + chunks)
+            else:
+                dur_override = rows * (29 + chunks)
+        self._schedule_vec(rows * cols * 2, [(inst.src0, rows * cols * 2), (inst.dst, out_sz)], dur_override=dur_override)
 
     def _exec_rope(self, inst: Inst) -> None:
         n_heads, head_dim = inst.dim0, inst.dim1
@@ -504,7 +589,8 @@ class TileSim:
         out = np.concatenate([x0 * cos_t - x1 * sin_t, x1 * cos_t + x0 * sin_t], axis=-1)
         self.sram_write_bf16(inst.dst, out)
         nbytes = n_heads * head_dim * 2
-        self._schedule_vec(n_heads * head_dim, [(inst.src0, nbytes), (inst.dst, nbytes)])
+        dur_override = (4 + n_heads * math.ceil(half / 8) * 13) if self.cfg.rtl_exact else None
+        self._schedule_vec(n_heads * head_dim, [(inst.src0, nbytes), (inst.dst, nbytes)], dur_override=dur_override)
 
     def _exec_conv_step(self, inst: Inst) -> None:
         c, k = inst.dim0, inst.dim1
@@ -517,7 +603,10 @@ class TileSim:
         if k > 1:
             self.sram_write_bf16(st_addr, window[:, 1:])
         self.sram_write_bf16(inst.dst, y)
-        self._schedule_vec(c * k, [(inst.src0, c * 2), (inst.src1, c * (2 * k - 1) * 2), (inst.dst, c * 2)])
+        dur_override = (4 + c * k * 11) if self.cfg.rtl_exact else None
+        self._schedule_vec(
+            c * k, [(inst.src0, c * 2), (inst.src1, c * (2 * k - 1) * 2), (inst.dst, c * 2)], dur_override=dur_override
+        )
 
     def _exec_ssm_step(self, inst: Inst) -> None:
         d = inst.dim0
@@ -528,7 +617,8 @@ class TileSim:
         y = c * h_new
         self.sram_write_fp32(inst.src1, h_new)
         self.sram_write_bf16(inst.dst, y)
-        self._schedule_vec(3 * d, [(inst.src0, 8 * d), (inst.src1, 4 * d), (inst.dst, 2 * d)])
+        dur_override = (d * 19) if self.cfg.rtl_exact else None
+        self._schedule_vec(3 * d, [(inst.src0, 8 * d), (inst.src1, 4 * d), (inst.dst, 2 * d)], dur_override=dur_override)
 
     def _exec_resize_pool(self, inst: Inst) -> None:
         h, w, k = inst.dim0, inst.dim1, max(inst.dim2, 1)
@@ -557,7 +647,10 @@ class TileSim:
         else:
             raise ValueError(f"Unsupported PoolOp: {sub}")
         self.sram_write_bf16(inst.dst, y)
-        self._schedule_vec(int(y.size), [(inst.src0, h * w * 2), (inst.dst, int(y.size) * 2)])
+        dur_override: int | None = None
+        if self.cfg.rtl_exact:
+            dur_override = oh * ow * 96 if sub == PoolOp.BILINEAR else oh * ow * (2 * k * k + 2)
+        self._schedule_vec(int(y.size), [(inst.src0, h * w * 2), (inst.dst, int(y.size) * 2)], dur_override=dur_override)
 
 
 # ---------------------------------------------------------------------------

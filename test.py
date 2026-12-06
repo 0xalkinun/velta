@@ -62,7 +62,7 @@ from velta.runtime import (
     SimBackend,
     VerilatorAXIBackend,
 )
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim, export_cosim_bundle, verify_cosim_bundle
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TileSim, export_cosim_bundle, verify_cosim_bundle
 from velta.quant import (
     BLOCK_NBYTES,
     pack_blocks,
@@ -1917,6 +1917,284 @@ def test_fp32_deltanet_state_and_pytorch_parity() -> None:
                 c_tok = _cos(outs_a[pos], ys_ref[pos])
                 assert c_tok > 0.999, f"Qwen3.5-2B 4-layer fp32-state pos={pos} cos vs PyTorch FP32 too low: {c_tok:.6f}"
 
+
+def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
+    """Verify real SRAM bank-conflict DMA stalls, CLI --profile rtl-exact, and RTL_EXACT_CFG calibration."""
+    from contextlib import redirect_stderr
+    import io
+    from velta.__main__ import build_parser
+    from velta.hybrid import CompiledHybridModel
+
+    # 0. TileConfig write-BW fallback & RTL_EXACT_CFG parameters
+    assert EDGE_LPDDR5X_CFG.dram_wr_bytes_per_cyc == EDGE_LPDDR5X_CFG.dram_bytes_per_cyc
+    assert FPGA_DDR4_CFG.dram_wr_bytes_per_cyc == FPGA_DDR4_CFG.dram_bytes_per_cyc
+    assert math.isclose(RTL_EXACT_CFG.dram_bytes_per_cyc, 13.5, rel_tol=1e-9)
+    assert math.isclose(RTL_EXACT_CFG.dram_wr_bytes_per_cyc, 7.3, rel_tol=1e-9)
+    assert RTL_EXACT_CFG.rtl_exact and RTL_EXACT_CFG.issue_cyc == 2
+
+    # 1. Real SRAM bank-conflict stall accounting (clean ping/pong vs same-bank contention)
+    rng = np.random.default_rng(1337)
+    x_bf16 = bf16_round((rng.standard_normal((2, 256)) * 0.5).astype(np.float32))
+    w0_q = quantize((rng.standard_normal((128, 256)) * 0.1).astype(np.float32), "mx8")
+    w1_q = quantize((rng.standard_normal((128, 256)) * 0.1).astype(np.float32), "mx8")
+
+    for cfg in (FPGA_DDR4_CFG, RTL_EXACT_CFG):
+        bank = cfg.sram_bank_bytes
+        s_x, s_y = 0x0000, 0x1000
+        w_ping = 4 * bank
+        w_pong = 6 * bank
+        w_same_bank = w_ping + 0x10000  # Same bank as w_ping, disjoint byte range (both < 128 KB)
+
+        def _run_conflict_case(prefetch_dst: int) -> tuple[np.ndarray, object]:
+            sim = TileSim(dram_mb=4, cfg=cfg)
+            d_x = 0x0000
+            sim.dram_write_bf16(d_x, x_bf16)
+            d_w0 = 0x2000
+            w0_sz = sim.dram_write_quant(d_w0, w0_q)
+            d_w1 = (d_w0 + w0_sz + 63) & ~63
+            w1_sz = sim.dram_write_quant(d_w1, w1_q)
+            prog = [
+                Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=d_x, size=x_bf16.size * 2),
+                Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FmtCode.MX8), sram_addr=w_ping, dram_addr=d_w0, size=w0_sz),
+                wait_dma(1 << 0),
+                # Concurrent prefetch into either separate bank (clean) or same bank (contended)
+                Inst(op=Op.DMA_LOAD, slot=1, fmt=int(FmtCode.MX8), sram_addr=prefetch_dst, dram_addr=d_w1, size=w1_sz),
+                Inst(op=Op.MATMUL_MX8, dst=s_y, src0=s_x, src1=w_ping, dim0=2, dim1=128, dim2=256),
+                wait_dma(1 << 1),
+                wait_comp(),
+                Inst(op=Op.HALT),
+            ]
+            st = sim.run(prog)
+            return sim.sram_read_bf16(s_y, (2, 128)), st
+
+        out_clean, clean = _run_conflict_case(w_pong)
+        out_stalled, stalled = _run_conflict_case(w_same_bank)
+        assert np.array_equal(out_clean, out_stalled), "Bank conflict altered functional output"
+        assert clean.bank_conflicts == 0 and clean.bank_conflict_stall_cycles == 0
+        assert clean.overlap_cycles > 0
+        assert stalled.bank_conflicts > 0, f"{cfg.name}: expected bank_conflicts > 0"
+        assert stalled.bank_conflict_stall_cycles > 0, f"{cfg.name}: expected bank_conflict_stall_cycles > 0"
+        assert stalled.total_cycles > clean.total_cycles, (
+            f"{cfg.name}: stalled cycles ({stalled.total_cycles}) <= clean ({clean.total_cycles})"
+        )
+        assert stalled.dma_busy_cycles == clean.dma_busy_cycles + stalled.bank_conflict_stall_cycles
+        assert stalled.overlap_cycles < clean.overlap_cycles
+
+        # 1a. Multi-DMA stall propagation: stalling slot=0 (bank 4) must shift queued slot=1 (bank 6)
+        v_a = bf16_round((rng.standard_normal((4096,)) * 0.5).astype(np.float32))
+        v_b = bf16_round((rng.standard_normal((4096,)) * 0.5).astype(np.float32))
+
+        def _run_multi_dma(vec_src0: int) -> tuple[np.ndarray, object]:
+            sim_m = TileSim(dram_mb=4, cfg=cfg)
+            sim_m.sram_write_bf16(vec_src0, v_a)
+            sim_m.sram_write_bf16(0x4000, v_b)
+            prog_m = [
+                Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FmtCode.BF16), sram_addr=4 * bank, dram_addr=0x00000, size=32768),
+                Inst(op=Op.DMA_LOAD, slot=1, fmt=int(FmtCode.BF16), sram_addr=6 * bank, dram_addr=0x10000, size=32768),
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=0x8000, src0=vec_src0, src1=0x4000, dim0=1, dim1=4096),
+                wait_dma(1 << 1),
+                wait_comp(),
+                Inst(op=Op.HALT),
+            ]
+            st_m = sim_m.run(prog_m)
+            return sim_m.sram_read_bf16(0x8000, (4096,)), st_m
+
+        m_clean_out, m_clean = _run_multi_dma(0x0000)
+        m_stalled_out, m_stalled = _run_multi_dma(4 * bank + 0x10000)
+        assert np.array_equal(m_clean_out, m_stalled_out)
+        assert m_clean.bank_conflicts == 0 and m_clean.bank_conflict_stall_cycles == 0
+        assert m_stalled.bank_conflicts > 0 and m_stalled.bank_conflict_stall_cycles > 0
+        assert m_stalled.total_cycles > m_clean.total_cycles, (
+            f"{cfg.name} multi-DMA: stalled ({m_stalled.total_cycles}) <= clean ({m_clean.total_cycles})"
+        )
+        assert m_stalled.dma_busy_cycles <= m_stalled.total_cycles, (
+            f"{cfg.name} multi-DMA: dma_busy_cycles ({m_stalled.dma_busy_cycles}) > total_cycles ({m_stalled.total_cycles})"
+        )
+        assert m_stalled.dma_busy_cycles == m_clean.dma_busy_cycles + m_stalled.bank_conflict_stall_cycles
+
+    # 1b. Backward-compatible cosim manifest verification (legacy manifest lacking optional TileConfig fields)
+    with tempfile.TemporaryDirectory() as td:
+        sim_b = TileSim(dram_mb=4, cfg=FPGA_DDR4_CFG)
+        sim_b.dram_write_bf16(0, x_bf16)
+        prog_b = [
+            Inst(op=Op.DMA_LOAD, slot=0, fmt=int(FmtCode.BF16), sram_addr=0, dram_addr=0, size=x_bf16.size * 2),
+            wait_dma(1 << 0),
+            Inst(op=Op.DMA_STORE, slot=0, fmt=int(FmtCode.BF16), sram_addr=0, dram_addr=0x2000, size=x_bf16.size * 2),
+            wait_dma(1 << 0),
+            Inst(op=Op.HALT),
+        ]
+        export_cosim_bundle(
+            td, sim=sim_b, program=prog_b, dram_used=0x4000,
+            outputs=[{"name": "x_copy", "dram_addr": 0x2000, "size": x_bf16.size * 2}], name="legacy_cfg_compat"
+        )
+        mpath = Path(td) / "manifest.json"
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        for opt_k in ("dram_wr_bw_gbs", "rtl_exact", "issue_cyc"):
+            m["tile_cfg"].pop(opt_k, None)
+        mpath.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        verify_cosim_bundle(td)
+
+    # 2. CLI --profile rtl-exact parsing
+    ap = build_parser()
+    parsed = ap.parse_args(["run", "--model", "foo", "--profile", "rtl-exact"])
+    assert parsed.profile == "rtl-exact"
+    assert ap.parse_args(["run", "--model", "foo", "--profile", "edge"]).profile == "edge"
+    assert ap.parse_args(["run", "--model", "foo", "--profile", "fpga"]).profile == "fpga"
+    with redirect_stderr(io.StringIO()):
+        try:
+            ap.parse_args(["run", "--model", "foo", "--profile", "invalid"])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("Expected SystemExit for invalid --profile")
+
+    # 3. Live RTL_EXACT_CFG vs Vvelta_axi_top calibration across 3+ real workloads (<= 10% cycle error)
+    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+    if not axi_bin.is_file():
+        return
+
+    def _assert_calibrated(label: str, out_sim: np.ndarray, res_sim, out_rtl: np.ndarray, res_rtl) -> None:
+        assert res_rtl.tag == "[verilator-axi4]"
+        assert res_sim.bank_conflicts == 0 and res_rtl.bank_conflicts == 0, (
+            f"{label}: bank_conflicts sim={res_sim.bank_conflicts} rtl={res_rtl.bank_conflicts}"
+        )
+        assert np.array_equal(out_sim, out_rtl), (
+            f"{label}: RTL vs Sim output mismatch (max={np.max(np.abs(out_sim - out_rtl))})"
+        )
+        rel_err = abs(res_sim.cycles - res_rtl.cycles) / res_rtl.cycles
+        assert rel_err <= 0.10, (
+            f"{label}: RTL_EXACT_CFG cycle error {rel_err * 100:.2f}% > 10% "
+            f"(sim={res_sim.cycles}, rtl={res_rtl.cycles})"
+        )
+
+    # 3a. DiT AdaLN-Zero MX8 block
+    rng_d = np.random.default_rng(2027)
+    tok = bf16_round((rng_d.standard_normal((16, 64)) * 0.4).astype(np.float32))
+    nw = bf16_round((rng_d.standard_normal((64,)) * 0.2 + 1.0).astype(np.float32))
+    sc = bf16_round((rng_d.standard_normal((1, 64)) * 0.2 + 1.0).astype(np.float32))
+    sh = bf16_round((rng_d.standard_normal((1, 64)) * 0.1).astype(np.float32))
+    gt = bf16_round((rng_d.standard_normal((1, 64)) * 0.3).astype(np.float32))
+    w1_q = quantize((rng_d.standard_normal((128, 64)) * 0.1).astype(np.float32), "mx8")
+    w2_q = quantize((rng_d.standard_normal((64, 128)) * 0.1).astype(np.float32), "mx8")
+
+    sb_d = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    prog_d, y_d, dram_used_d = compile_dit_adaln_mlp_block(
+        sim=sb_d.sim, tokens=tok, norm_w=nw, scale_mod=sc, shift_mod=sh, gate_mod=gt, w_fc1_q=w1_q, w_fc2_q=w2_q
+    )
+    dram_init_d = bytes(sb_d.sim.dram[:dram_used_d])
+    res_d_sim = sb_d.execute(prog_d, dram_used_d)
+    out_d_sim = sb_d.read_bf16(y_d, (16, 64))
+
+    vb_d = VerilatorAXIBackend(axi_bin, dram_mb=4, cfg=RTL_EXACT_CFG)
+    vb_d.write_dram(0, dram_init_d)
+    res_d_rtl = vb_d.execute(prog_d, dram_used_d)
+    out_d_rtl = vb_d.read_bf16(y_d, (16, 64))
+    _assert_calibrated("DiT-AdaLN-MX8", out_d_sim, res_d_sim, out_d_rtl, res_d_rtl)
+
+    # 3b. Tiled FlashAttention (seq_len=512, hd=128 in 1 MB SRAM)
+    rng_f = np.random.default_rng(1010)
+    seq_len, hd, max_ctx, n_h, n_kv = 512, 128, 4096, 8, 2
+    group, pos = n_h // n_kv, 511
+    q_fa = bf16_round((rng_f.standard_normal((n_h, hd)).astype(np.float32) * 0.6))
+    k_fa = bf16_round((rng_f.standard_normal((n_kv, seq_len, hd)).astype(np.float32) * 0.5))
+    v_fa = bf16_round((rng_f.standard_normal((n_kv, seq_len, hd)).astype(np.float32) * 0.7))
+    b_kv = flash_attn_tile_size(RTL_EXACT_CFG, hd)
+    consts_arr, consts_meta = build_flash_attn_consts(b_kv, hd)
+
+    dram_ptr = 0
+    def _dalloc(n: int) -> int:
+        nonlocal dram_ptr
+        a = dram_ptr
+        dram_ptr = (dram_ptr + n + 63) & ~63
+        return a
+
+    q_dram = _dalloc(n_h * hd * 2)
+    k_new_dram = _dalloc(n_kv * hd * 2)
+    v_new_dram = _dalloc(n_kv * hd * 2)
+    scale_dram = _dalloc(64)
+    consts_dram = _dalloc(consts_meta["nbytes"])
+    kc_dram = _dalloc(n_kv * max_ctx * hd * 2)
+    vc_dram = _dalloc(n_kv * max_ctx * hd * 2)
+    out_dram = _dalloc(n_h * hd * 2)
+    dram_mb_fa = max(8, (dram_ptr + (1 << 20) - 1) >> 20) + 4
+
+    sram_fa = SRAMPlan.for_cfg(RTL_EXACT_CFG)
+    s_q = sram_fa.alloc(n_h * hd * 2)
+    s_k = sram_fa.alloc(n_kv * hd * 2)
+    s_v = sram_fa.alloc(n_kv * hd * 2)
+    s_o = sram_fa.alloc(n_h * hd * 2)
+    s_scale = sram_fa.alloc(64)
+    fa = alloc_flash_attn_sram(sram_fa, RTL_EXACT_CFG, hd=hd, group=group, b_kv=b_kv)
+    bf16_fmt = int(FmtCode.BF16)
+    prog_fa: list[Inst] = [
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_q, dram_addr=q_dram, size=n_h * hd * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_k, dram_addr=k_new_dram, size=n_kv * hd * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_v, dram_addr=v_new_dram, size=n_kv * hd * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_scale, dram_addr=scale_dram, size=2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.consts, dram_addr=consts_dram, size=consts_meta["nbytes"]),
+        wait_dma(1 << 2),
+    ]
+    emit_tiled_flash_attention(
+        prog_fa, fa=fa, s_q=s_q, s_k=s_k, s_v=s_v, s_o=s_o, s_scale=s_scale,
+        k_cache_dram=kc_dram, v_cache_dram=vc_dram, n_h=n_h, n_kv=n_kv, hd=hd, pos=pos, max_ctx=max_ctx, store_kv=True
+    )
+    prog_fa.extend([
+        Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=s_o, dram_addr=out_dram, size=n_h * hd * 2),
+        wait_dma(1 << 2),
+        Inst(op=Op.HALT),
+    ])
+    prog_fa_bytes = encode_program(prog_fa)
+
+    def _run_fa(be):
+        be.write_bf16(q_dram, q_fa)
+        be.write_bf16(k_new_dram, k_fa[:, pos, :])
+        be.write_bf16(v_new_dram, v_fa[:, pos, :])
+        be.write_bf16(scale_dram, np.array([1.0 / math.sqrt(hd)], dtype=np.float32))
+        be.write_bf16(consts_dram, consts_arr)
+        kv_stride = max_ctx * hd * 2
+        for kvh in range(n_kv):
+            be.write_bf16(kc_dram + kvh * kv_stride, k_fa[kvh, :pos, :])
+            be.write_bf16(vc_dram + kvh * kv_stride, v_fa[kvh, :pos, :])
+        res = be.execute(prog_fa_bytes, dram_ptr)
+        return be.read_bf16(out_dram, (n_h, hd)), res
+
+    out_fa_sim, res_fa_sim = _run_fa(SimBackend(dram_mb=dram_mb_fa, cfg=RTL_EXACT_CFG))
+    out_fa_rtl, res_fa_rtl = _run_fa(VerilatorAXIBackend(axi_bin, dram_mb=dram_mb_fa, cfg=RTL_EXACT_CFG))
+    _assert_calibrated("FlashAttn-512-hd128", out_fa_sim, res_fa_sim, out_fa_rtl, res_fa_rtl)
+
+    # 3c. Real Qwen/Qwen3.5-2B 2-layer hybrid (if cached)
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        m_sim = CompiledHybridModel(
+            store_q, backend=SimBackend(dram_mb=256, cfg=RTL_EXACT_CFG),
+            n_layers=2, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16
+        )
+        m_rtl = CompiledHybridModel(
+            store_q, backend=VerilatorAXIBackend(axi_bin, dram_mb=256, cfg=RTL_EXACT_CFG),
+            n_layers=2, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16
+        )
+        out_q_sim, res_q_sim = m_sim.decode_step(760, 0)
+        out_q_rtl, res_q_rtl = m_rtl.decode_step(760, 0)
+        _assert_calibrated("Qwen3.5-2B-2L", out_q_sim, res_q_sim, out_q_rtl, res_q_rtl)
+
+    # 3d. Real SmolLM-135M layer 0 (if cached)
+    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if smol_hub.exists() and list(smol_hub.iterdir()):
+        store_s = SafetensorsStore.open(sorted(smol_hub.iterdir())[0])
+        c_sim = CompiledTransformer(
+            store_s, backend=SimBackend(dram_mb=128, cfg=RTL_EXACT_CFG),
+            n_layers=1, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256
+        )
+        c_rtl = CompiledTransformer(
+            store_s, backend=VerilatorAXIBackend(axi_bin, dram_mb=128, cfg=RTL_EXACT_CFG),
+            n_layers=1, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256
+        )
+        out_s_sim, res_s_sim = c_sim.run_token_exec(504, 0)
+        out_s_rtl, res_s_rtl = c_rtl.run_token_exec(504, 0)
+        _assert_calibrated("SmolLM-135M-1L", out_s_sim, res_s_sim, out_s_rtl, res_s_rtl)
+
+
 def main() -> None:
     tests = [
         test_package_metadata,
@@ -1949,6 +2227,7 @@ def main() -> None:
         test_scheduler_emit_loop_bit_exact_and_guards,
         test_tiled_flash_attention_4k_ctx_1mb_sram,
         test_fp32_deltanet_state_and_pytorch_parity,
+        test_rtl_exact_calibration_and_bank_conflict_stalls,
     ]
     for fn in tests:
         fn()

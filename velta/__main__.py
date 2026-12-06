@@ -10,7 +10,7 @@ from velta.compile import CompiledTransformer
 from velta.hybrid import CompiledHybridModel
 from velta.ir import GGUFStore, SafetensorsStore
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG
 
 
 def _resolve_model(path_str: str) -> Path:
@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--prompt", default="The capital of France is")
     r.add_argument("--tokens", type=int, default=8, help="Number of new tokens to generate")
     r.add_argument("--backend", choices=["sim", "verilator-axi4", "fpga"], default="sim")
-    r.add_argument("--profile", choices=["edge", "fpga"], default="edge")
+    r.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge")
     r.add_argument("--fmt", choices=["mx4", "int4", "mx8", "int8", "bf16"], default="mx4")
     r.add_argument("--layers", type=int, default=None, help="Optional layer cap (e.g. 1 for fast Verilator runs)")
     r.add_argument(
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> None:
 
     model_path = _resolve_model(args.model)
     store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
-    cfg = EDGE_LPDDR5X_CFG if args.profile == "edge" else FPGA_DDR4_CFG
+    cfg = {"edge": EDGE_LPDDR5X_CFG, "fpga": FPGA_DDR4_CFG, "rtl-exact": RTL_EXACT_CFG}[args.profile]
     is_hybrid = isinstance(store, SafetensorsStore) and "layer_types" in store.config.get("text_config", store.config)
 
     backend: VeltaBackend
@@ -74,7 +74,8 @@ def main(argv: list[str] | None = None) -> None:
         backend = SimBackend(dram_mb=dram_mb, cfg=cfg)
     elif args.backend == "verilator-axi4":
         dram_mb = args.dram_mb if args.dram_mb is not None else 128
-        backend = VerilatorAXIBackend(axi_bin=args.axi_bin, dram_mb=dram_mb, cfg=FPGA_DDR4_CFG)
+        rtl_cfg = RTL_EXACT_CFG if args.profile == "rtl-exact" else FPGA_DDR4_CFG
+        backend = VerilatorAXIBackend(axi_bin=args.axi_bin, dram_mb=dram_mb, cfg=rtl_cfg)
     else:
         dram_mb = args.dram_mb if args.dram_mb is not None else 64
         backend = FPGAMmioBackend(
