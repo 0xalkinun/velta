@@ -1,0 +1,401 @@
+"""Profiler, hardware sanitizer fault-injection, `velta verify` CLI, and doc-snippet tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import numpy as np
+
+import velta
+from tests import ROOT
+from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
+
+
+def test_profiler_sanitizer_and_verify_cli() -> None:
+    """VEL-21 Slice 2: Profiler, static+dynamic hardware sanitizer, and 1-command verify CLI [sim]."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    from velta.compiler import CompiledGraph, _encode_typed, compile_graph
+    from velta.ir import IRGraph
+    from velta.isa import Inst, Op, VecOp, WAIT_COMP, WAIT_DMA, encode_program
+    from velta.profiler import profile_compiled, profile_program
+    from velta.quant import pack_blocks, quantize
+    from velta.sanitizer import DynamicSanitizer, sanitize_program, sanitize_static
+    from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, TileSim
+    from velta.verify import verify_target
+
+    # 0. Pure-NumPy import isolation check (import velta MUST NEVER import torch)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    iso = subprocess.run(
+        [sys.executable, "-c", "import sys, velta; assert 'torch' not in sys.modules; assert len(velta.CANONICAL_OPS) == 25"],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert iso.returncode == 0, f"Pure-NumPy import check failed: {iso.stderr}"
+
+    # 1a. Profiler on CompiledGraph with pc_spans IR attribution
+    rng = np.random.default_rng(21)
+    g = IRGraph("prof_mlp")
+    x_t = g.input("x", (1, 64), "bf16")
+    w1_t = g.weight("w1", rng.standard_normal((128, 64)).astype(np.float32) * 0.1)
+    w2_t = g.weight("w2", rng.standard_normal((64, 128)).astype(np.float32) * 0.1)
+    h1 = g.silu(g.linear(x_t, w1_t))
+    y_t = g.linear(h1, w2_t)
+    g.mark_output(y_t)
+    cg = compile_graph(g, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx8")
+    assert len(cg.pc_spans) >= 2, f"Expected pc_spans recorded on CompiledGraph, got {cg.pc_spans}"
+
+    x_in = rng.standard_normal((1, 64)).astype(np.float32) * 0.2
+    prep = profile_compiled(cg, {"x": x_in})
+    assert prep.tag == "[sim]" and prep.cycles > 0 and prep.insts > 0
+    assert prep.dram_bw_gbs > 0.0 and prep.dram_bw_pct_roofline > 0.0
+    assert prep.icache_misses >= 1 and prep.bank_conflicts == 0
+    assert any(":" in h.label for h in prep.hotspots), f"Expected IR op labels in hotspots: {prep.hotspots}"
+    tbl = prep.format_table(top=5)
+    assert "[sim]" in tbl and "Top-" in tbl and "I-Cache:" in tbl
+    jdict = json.loads(prep.to_json())
+    assert jdict["cycles"] == prep.cycles and len(jdict["hotspots"]) == len(prep.hotspots)
+    ctrace = prep.to_chrome_trace()
+    assert ctrace["displayTimeUnit"] == "ns"
+    x_evs = [e for e in ctrace["traceEvents"] if e.get("ph") == "X"]
+    assert len(x_evs) == len(prep.events) and len(x_evs) > 0
+    for ev in x_evs[:5]:
+        assert ev["pid"] == 0 and isinstance(ev["tid"], int)
+        assert {"pc", "bytes", "flops", "bank_mask"}.issubset(ev["args"].keys())
+
+    # 1b. Profiler on @velta.kernel with double-buffered DMA/MAC overlap
+    @velta.kernel
+    def overlap_gemm(k: velta.KernelCtx):
+        x_d = k.arg("x", (8, 64), "bf16")
+        w0_d = k.arg("w0", (64, 64), "mx8")
+        w1_d = k.arg("w1", (64, 64), "mx8")
+        out_d = k.arg("out", (8, 64), "bf16", output=True)
+        sx = k.sram((8, 64), "bf16", bank=0)
+        sw0 = k.sram((64, 64), "mx8", bank=1)
+        sw1 = k.sram((64, 64), "mx8", bank=2)
+        so0 = k.sram((8, 64), "bf16", bank=3)
+        so1 = k.sram((8, 64), "bf16", bank=4)
+        k.load(sx, x_d, slot=0)
+        k.load(sw0, w0_d, slot=0)
+        k.wait_dma(slot=0)
+        # Overlap DMA loading w1 into bank 2 while MAC computes w0 on banks 0,1,3
+        k.load(sw1, w1_d, slot=1)
+        k.matmul(sx, sw0, so0)
+        k.wait_dma(slot=1)
+        k.wait_comp()
+        k.matmul(sx, sw1, so1)
+        k.wait_comp()
+        k.store(out_d, so1, slot=2)
+        k.wait_dma(slot=2)
+
+    ck = overlap_gemm.compile(cfg=RTL_EXACT_CFG)
+    k_inputs = {
+        "x": rng.standard_normal((8, 64)).astype(np.float32) * 0.2,
+        "w0": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+        "w1": rng.standard_normal((64, 64)).astype(np.float32) * 0.1,
+    }
+    krep = profile_compiled(ck, k_inputs)
+    assert krep.cycles > 0 and krep.dma_pct > 0 and krep.mac_pct > 0
+    assert krep.overlap_pct > 0 and krep.bank_conflicts == 0
+
+    # 2. Hardware Sanitizer fault-injection suite
+    cfg = RTL_EXACT_CFG
+    sram_bytes = cfg.sram_kb * 1024
+    bank_sz = cfg.sram_bank_bytes
+
+    # 2a. Valid CompiledGraph and @velta.kernel pass cleanly
+    cg_dram = bytearray(max(cg.dram_used, 64))
+    for addr, blob in cg.dram_images:
+        cg_dram[addr : addr + len(blob)] = blob
+    x_addr, x_shp, x_dt = cg.io_addrs["x"]
+    raw_x = _encode_typed(x_in.reshape(x_shp), x_dt)
+    cg_dram[x_addr : x_addr + len(raw_x)] = raw_x
+    s_valid_cg = sanitize_program(cg.program, cg_dram, EDGE_LPDDR5X_CFG)
+    assert s_valid_cg.passed and s_valid_cg.bank_conflicts == 0 and s_valid_cg.oob_count == 0
+    assert s_valid_cg.uninit_reads == 0 and s_valid_cg.nan_count == 0 and s_valid_cg.inf_count == 0
+
+    ck_dram = bytearray(max(ck.dram_used, 64))
+    for addr, blob in ck.dram_images:
+        ck_dram[addr : addr + len(blob)] = blob
+    for nm, val in k_inputs.items():
+        buf = ck.args[nm]
+        raw_v = pack_blocks(quantize(val, buf.dtype)) if buf.dtype == "mx8" else _encode_typed(val, buf.dtype)
+        ck_dram[buf.addr : buf.addr + len(raw_v)] = raw_v
+    s_valid_ck = sanitize_program(ck.program, ck_dram, cfg)
+    assert s_valid_ck.passed, s_valid_ck.format_report()
+
+    # 2b. Deliberate bank conflict (DMA_LOAD to bank 0 + MATMUL reading bank 0 without WAIT_DMA)
+    bc_dram = bytearray(8192)
+    bc_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=256),
+        Inst(op=Op.DMA_LOAD, slot=1, sram_addr=bank_sz, dram_addr=256, size=256),
+        Inst(op=Op.WAIT, flags=WAIT_DMA, subop=0x3),
+        # Concurrent DMA into bank 0 (offset 512) while MATMUL reads bank 0 (offset 0)
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=512, dram_addr=512, size=2048),
+        Inst(op=Op.MATMUL_BF16, dst=2 * bank_sz, src0=0, src1=bank_sz, dim0=4, dim1=4, dim2=32),
+        Inst(op=Op.WAIT, flags=WAIT_DMA | WAIT_COMP),
+        Inst(op=Op.HALT),
+    ])
+    bc_static = sanitize_static(bc_prog, cfg, dram_bytes=len(bc_dram))
+    assert not bc_static.passed and bc_static.bank_conflicts >= 1
+    assert any(f.kind == "bank_conflict" for f in bc_static.findings)
+    dyn_bc = DynamicSanitizer(cfg)
+    sim_bc = TileSim(dram_mb=0, cfg=cfg)
+    sim_bc.dram = bytearray(bc_dram)
+    sim_bc.run(bc_prog, sanitizer=dyn_bc)
+    assert dyn_bc.bank_conflicts >= 1 and any(f.kind == "bank_conflict" for f in dyn_bc.findings)
+    bc_both = sanitize_program(bc_prog, bc_dram, cfg)
+    assert not bc_both.passed and bc_both.bank_conflicts >= 1
+
+    # 2c. Deliberate static DRAM OOB + dynamic DMA_GATHER DRAM OOB
+    oob_dram_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=1024, size=256),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.HALT),
+    ])
+    oob_s = sanitize_program(oob_dram_prog, bytearray(512), cfg)
+    assert not oob_s.passed and oob_s.oob_count >= 1
+    assert any(f.kind == "dram_oob" for f in oob_s.findings)
+
+    gather_dram = bytearray(256)
+    gather_dram[0:8] = np.array([0, 99], dtype="<u4").tobytes()  # row 99 * 32B = 3168B > 256B!
+    gather_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=16),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.DMA_GATHER, slot=1, sram_addr=bank_sz, dram_addr=0, size=(2 << 12) | 32, stride=0),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.HALT),
+    ])
+    g_static = sanitize_static(gather_prog, cfg, dram_bytes=len(gather_dram))
+    assert g_static.passed, f"Static gather check should pass before runtime idx OOB: {g_static.format_report()}"
+    g_dyn = sanitize_program(gather_prog, gather_dram, cfg)
+    assert not g_dyn.passed and g_dyn.dynamic_checked and g_dyn.oob_count >= 1
+    assert any(f.kind == "dram_oob" for f in g_dyn.findings)
+
+    # 2d. Deliberate SRAM OOB
+    sram_oob_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=sram_bytes - 16, dram_addr=0, size=64),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.HALT),
+    ])
+    s_soob = sanitize_program(sram_oob_prog, bytearray(1024), cfg)
+    assert not s_soob.passed and s_soob.oob_count >= 1
+    assert any(f.kind == "sram_oob" for f in s_soob.findings)
+
+    # 2e. Deliberate uninitialized SRAM read (VEC + DMA_STORE)
+    uninit_prog = encode_program([
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=64, src0=0, dim0=1, dim1=16),
+        Inst(op=Op.WAIT, flags=WAIT_COMP),
+        Inst(op=Op.DMA_STORE, slot=0, sram_addr=512, dram_addr=0, size=32),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.HALT),
+    ])
+    s_uninit = sanitize_program(uninit_prog, bytearray(1024), cfg)
+    assert not s_uninit.passed and s_uninit.uninit_reads >= 2
+    assert any(f.kind == "uninit_sram_read" for f in s_uninit.findings)
+
+    # 2f. Deliberate NaN / Inf propagation through VEC_ADD into SRAM & DRAM output
+    nan_dram = bytearray(1024)
+    a_bits = np.array([0x7FC0, 0x7F80, 0x3F80, 0xFF80, 0x3F80, 0x3F80, 0x3F80, 0x3F80], dtype="<u2")  # 1 NaN, 2 Inf
+    b_bits = np.full(8, 0x3F80, dtype="<u2")  # 1.0 in BF16
+    nan_dram[0:16] = a_bits.tobytes()
+    nan_dram[16:32] = b_bits.tobytes()
+    nan_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=32),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=64, src0=0, src1=16, dim0=1, dim1=8),
+        Inst(op=Op.WAIT, flags=WAIT_COMP),
+        Inst(op=Op.DMA_STORE, slot=1, sram_addr=64, dram_addr=64, size=16),
+        Inst(op=Op.WAIT, flags=WAIT_DMA),
+        Inst(op=Op.HALT),
+    ])
+    s_nan = sanitize_program(nan_prog, nan_dram, cfg, output_slices=[("y", 64, 16, "bf16")])
+    assert not s_nan.passed and s_nan.nan_count > 0 and s_nan.inf_count > 0
+    assert any(f.kind == "nan_inf" for f in s_nan.findings)
+
+    # 2g. Deliberate alignment, invalid dim, missing HALT, and bad program format
+    bad_align = sanitize_static(encode_program([
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=64, src0=1, dim0=1, dim1=8),
+        Inst(op=Op.HALT),
+    ]), cfg)
+    assert not bad_align.passed and any(f.kind == "alignment" and f.severity == "ERROR" for f in bad_align.findings)
+
+    bad_k = sanitize_static(encode_program([
+        Inst(op=Op.MATMUL_MX8, dst=2 * bank_sz, src0=0, src1=bank_sz, dim0=1, dim1=32, dim2=17),
+        Inst(op=Op.HALT),
+    ]), cfg)
+    assert not bad_k.passed and any(f.kind == "invalid_dim" for f in bad_k.findings)
+
+    bad_rope = sanitize_static(encode_program([
+        Inst(op=Op.ROPE, dst=bank_sz, src0=0, src1=64, dim0=2, dim1=15),
+        Inst(op=Op.HALT),
+    ]), cfg)
+    assert not bad_rope.passed and any(f.kind == "invalid_dim" for f in bad_rope.findings)
+
+    no_halt = sanitize_static(encode_program([Inst(op=Op.WAIT, flags=WAIT_COMP)]), cfg)
+    assert not no_halt.passed and any(f.kind == "missing_halt" for f in no_halt.findings)
+
+    bad_fmt = sanitize_static(b"\x00" * 10, cfg)
+    assert not bad_fmt.passed and any(f.kind == "program_format" for f in bad_fmt.findings)
+
+    # 3. 1-Command Verification (`verify_target`) across 4 architectures
+    for tgt, fmt in (("smollm", "mx8"), ("qwen3.5", "bf16"), ("dit", "mx8"), ("cnn", "bf16")):
+        vr = verify_target(tgt, fmt=fmt, cfg=RTL_EXACT_CFG)
+        assert vr.passed, f"verify_target({tgt!r}, fmt={fmt!r}) failed:\n{vr.format_table()}"
+        assert vr.bank_conflicts_static == 0 and vr.bank_conflicts_runtime == 0
+        assert vr.sanitizer_passed and vr.cosine >= 0.99 and "[sim]" in vr.tags
+
+    # 4. Real CLI subprocess tests (profile, sanitize pass & fail, verify)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        trace_p = tdp / "dit_trace.json"
+        prof_p = tdp / "dit_prof.json"
+        ver_p = tdp / "smollm_verify.json"
+        bad_vbin = tdp / "bad_bc.vbin"
+        bad_vbin.write_bytes(bc_prog)
+
+        r_prof = subprocess.run(
+            [sys.executable, "-m", "velta", "profile", "--target", "dit", "--fmt", "mx8",
+             "--chrome-trace", str(trace_p), "--json", str(prof_p)],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_prof.returncode == 0 and "[sim]" in r_prof.stdout, r_prof.stderr
+        assert trace_p.is_file() and json.loads(trace_p.read_text())["displayTimeUnit"] == "ns"
+        assert prof_p.is_file() and json.loads(prof_p.read_text())["cycles"] > 0
+
+        r_san = subprocess.run(
+            [sys.executable, "-m", "velta", "sanitize", "--target", "dit", "--fmt", "mx8"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_san.returncode == 0 and "PASS" in r_san.stdout, r_san.stderr
+
+        r_san_bad = subprocess.run(
+            [sys.executable, "-m", "velta", "sanitize", "--target", str(bad_vbin), "--profile", "rtl-exact"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_san_bad.returncode == 1 and "FAIL" in r_san_bad.stdout and "bank_conflict" in r_san_bad.stdout
+
+        r_ver = subprocess.run(
+            [sys.executable, "-m", "velta", "verify", "--target", "smollm", "--fmt", "mx8", "--json", str(ver_p)],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_ver.returncode == 0 and "[sim]" in r_ver.stdout and "PASS" in r_ver.stdout, r_ver.stderr
+        assert ver_p.is_file() and json.loads(ver_p.read_text())["passed"] is True
+
+    # 5. Adversarial regressions (ULP NaN/Inf/len, overflow verify, stateful slices, interval overlap, subop dedup)
+    import math as _math
+    import struct as _struct
+    import types as _types
+    from velta.verify import _raw_ulp_diff, output_slices_for_graph, resolve_target
+
+    # 5a. _raw_ulp_diff corner cases (BF16 + FP32)
+    u16 = lambda v: _struct.pack("<H", v)
+    u32 = lambda v: _struct.pack("<I", v)
+    assert _raw_ulp_diff(u16(0x7FC0), u16(0x7FC0), "bf16") == 0xFFFF   # NaN == NaN -> sentinel
+    assert _raw_ulp_diff(u16(0x7F80), u16(0x7F7F), "bf16") == 0xFFFF   # +Inf vs max finite -> sentinel
+    assert _raw_ulp_diff(u16(0x7F80), u16(0xFF80), "bf16") == 0xFFFF   # +Inf vs -Inf -> sentinel
+    assert _raw_ulp_diff(u16(0x7F80), u16(0x7F80), "bf16") == 0        # +Inf == +Inf -> 0
+    assert _raw_ulp_diff(u16(0x0000), u16(0x8000), "bf16") == 0        # +0.0 vs -0.0 -> 0
+    assert _raw_ulp_diff(u16(0xBF80), u16(0xBF81), "bf16") == 1        # -1.0 vs -1.0078125 -> 1 ULP
+    assert _raw_ulp_diff(u32(0x7FC00000), u32(0x7FC00000), "fp32") == 0x7FFFFFFF
+    assert _raw_ulp_diff(u32(0x7F800000), u32(0x7F7FFFFF), "fp32") == 0x7FFFFFFF
+    assert _raw_ulp_diff(u32(0x00000000), u32(0x80000000), "fp32") == 0
+    assert _raw_ulp_diff(u32(0xBF800000), u32(0xBF800001), "fp32") == 1
+    try:
+        _raw_ulp_diff(u16(0x3F80), u16(0x3F80) * 2, "bf16")
+        raise AssertionError("Expected ValueError for mismatched ULP buffer lengths")
+    except ValueError:
+        pass
+
+    # 5b. verify_target on overflowing module (x * 1e38 * 1e38) must FAIL with cosine=0.0, max_abs_err=inf
+    import torch as _torch
+    import torch.nn as _nn
+
+    class _OverflowMod(_nn.Module):
+        def forward(self, x: _torch.Tensor) -> _torch.Tensor:
+            return (x * 1e38) * 1e38
+
+    _ov_mod_name = "_velta_test_overflow_target"
+    _ov_pkg = _types.ModuleType(_ov_mod_name)
+    _ov_pkg.make_overflow = lambda: (_OverflowMod().eval(), (_torch.ones(1, 8),))
+    sys.modules[_ov_mod_name] = _ov_pkg
+    try:
+        vr_ov = verify_target(f"{_ov_mod_name}:make_overflow", fmt="bf16", cfg=RTL_EXACT_CFG)
+        assert not vr_ov.passed and vr_ov.cosine == 0.0 and _math.isinf(vr_ov.max_abs_err)
+    finally:
+        sys.modules.pop(_ov_mod_name, None)
+
+    # 5c. output_slices_for_graph on stateful qwen3.5 includes persisted conv_state & rec_state + output
+    _, q_vel, q_steps, _ = resolve_target("qwen3.5")
+    vm_q = velta.compile(q_vel, q_steps[0], cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    q_slice_names = [nm for nm, _, _, _ in output_slices_for_graph(vm_q.compiled)]
+    assert len(q_slice_names) >= 3, f"Expected output + 2 states, got {q_slice_names}"
+    assert any("conv_state" in nm for nm in q_slice_names), f"Missing conv_state in {q_slice_names}"
+    assert any("rec_state" in nm for nm in q_slice_names), f"Missing rec_state in {q_slice_names}"
+
+    # 5d. Concurrent VEC + MATMUL + DMA on EDGE_LPDDR5X_CFG keeps exact interval overlap <= 100%
+    eb = EDGE_LPDDR5X_CFG.sram_bank_bytes
+    conc_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=4096),
+        Inst(op=Op.DMA_LOAD, slot=1, sram_addr=eb, dram_addr=4096, size=4096),
+        Inst(op=Op.DMA_LOAD, slot=2, sram_addr=2 * eb, dram_addr=8192, size=4096),
+        Inst(op=Op.WAIT, flags=WAIT_DMA, subop=0x7),
+        # Launch DMA on bank 4 while MAC uses banks 0,1,3 and VEC uses banks 2,5 concurrently
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * eb, dram_addr=0, size=65536),
+        Inst(op=Op.MATMUL_BF16, dst=3 * eb, src0=0, src1=eb, dim0=32, dim1=32, dim2=64),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=5 * eb, src0=2 * eb, dim0=1, dim1=2048),
+        Inst(op=Op.WAIT, flags=WAIT_DMA | WAIT_COMP),
+        Inst(op=Op.HALT),
+    ])
+    crep = profile_program(conc_prog, bytearray(65536), EDGE_LPDDR5X_CFG)
+    assert 0.0 <= crep.overlap_pct <= 100.0, f"overlap_pct out of bounds: {crep.overlap_pct}"
+    assert crep.overlap_cycles <= min(crep.cycles, crep.dma_cycles)
+    assert crep.overlap_cycles > 0
+
+    # 5e. Invalid subop emits exactly 1 finding (no duplicate)
+    bad_sub = sanitize_static(encode_program([
+        Inst(op=Op.VEC_ELEMWISE, subop=99, dst=64, src0=0, dim0=1, dim1=8),
+        Inst(op=Op.HALT),
+    ]), cfg)
+    assert not bad_sub.passed and len(bad_sub.findings) == 1 and bad_sub.findings[0].kind == "invalid_dim"
+
+
+def test_docs_snippets_runnable() -> None:
+    """Execute every fenced Python snippet in README.md and docs/guide.md & guard public repo hygiene."""
+    import importlib.util
+    import re
+
+    # 1. Zero private-repo leaks across public docs and velta/ package source
+    scan_files = [ROOT / "README.md", ROOT / "docs" / "isa.md", ROOT / "docs" / "guide.md"]
+    scan_files.extend(sorted((ROOT / "velta").glob("*.py")))
+    for fp in scan_files:
+        txt = fp.read_text(encoding="utf-8")
+        assert "velta-rtl" not in txt, f"Private repo reference 'velta-rtl' leaked in {fp.relative_to(ROOT)}"
+
+    # 2. Extract and run every fenced ```python block in README.md and docs/guide.md
+    has_torch = importlib.util.find_spec("torch") is not None
+    doc_specs = [(ROOT / "README.md", 2), (ROOT / "docs" / "guide.md", 4)]
+    for doc_path, min_blocks in doc_specs:
+        txt = doc_path.read_text(encoding="utf-8")
+        blocks = re.findall(r"```python\r?\n(.*?)```", txt, flags=re.S)
+        assert len(blocks) >= min_blocks, f"{doc_path.name}: expected >= {min_blocks} python blocks, got {len(blocks)}"
+        for idx, code in enumerate(blocks, 1):
+            needs_torch = (
+                "import torch" in code
+                or "velta.compile(" in code
+                or "velta.verify_target(" in code
+                or "resolve_target(" in code
+            )
+            if needs_torch and not has_torch:
+                continue
+            ns: dict = {"__name__": "__main__"}
+            exec(compile(code, f"{doc_path.name}:python-block-{idx}", "exec"), ns)
+
+
+TESTS = (
+    test_profiler_sanitizer_and_verify_cli,
+    test_docs_snippets_runnable,
+)

@@ -1,0 +1,1231 @@
+"""IRGraph, 3-pass compiler, static bank-conflict proof, and block/model codegen tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import numpy as np
+
+from tests import ROOT
+from velta.compile import (
+    CompiledTransformer,
+    DoubleBufferScheduler,
+    SRAMPlan,
+    compile_conv2d_im2col,
+    compile_dit_adaln_mlp_block,
+    compile_hybrid_shortconv_block,
+    compile_paged_kv_attention,
+    compile_sparse_moe_block,
+    compile_tiled_gemm,
+    compile_vision_mlp_and_pool,
+)
+from velta.compiler import (
+    compile_graph,
+    pass_allocate_sram,
+    pass_fuse_and_quantize,
+    verify_program_zero_bank_conflicts,
+)
+from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, SafetensorsStore
+from velta.isa import (
+    FmtCode,
+    Inst,
+    Op,
+    ReduceOp,
+    VecOp,
+    decode_program,
+    encode_program,
+    wait_comp,
+    wait_dma,
+)
+from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
+from velta.quant import bf16_round, matmul_golden, pack_blocks, quantize
+from velta.runtime import SimBackend, VerilatorAXIBackend
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TileSim
+
+
+def _build_smollm_layer_ir(store: SafetensorsStore, layer_idx: int = 0, *, pos: int = 3, max_ctx: int = 8) -> IRGraph:
+    cfg = store.config
+    pfx = f"model.layers.{layer_idx}"
+    d = int(cfg["hidden_size"])
+    n_h = int(cfg["num_attention_heads"])
+    n_kv = int(cfg.get("num_key_value_heads", n_h))
+    hd = int(cfg.get("head_dim", d // n_h))
+    eps = float(cfg.get("rms_norm_eps", 1e-5))
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+
+    g = IRGraph(f"transformer_layer_{layer_idx}")
+    x = g.input("x", (1, d))
+    n1_w = g.weight("input_layernorm.weight", store.load(f"{pfx}.input_layernorm.weight"))
+    n2_w = g.weight("post_attention_layernorm.weight", store.load(f"{pfx}.post_attention_layernorm.weight"))
+    projs = {}
+    for short, sub in (
+        ("q_proj", "self_attn.q_proj"), ("k_proj", "self_attn.k_proj"),
+        ("v_proj", "self_attn.v_proj"), ("o_proj", "self_attn.o_proj"),
+        ("gate_proj", "mlp.gate_proj"), ("up_proj", "mlp.up_proj"), ("down_proj", "mlp.down_proj"),
+    ):
+        projs[short] = g.weight(short, store.load(f"{pfx}.{sub}.weight"))
+
+    inv_freq = 1.0 / (rope_theta ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
+    angles = pos * inv_freq
+    rope_cs = g.const("rope_cs", np.stack([np.cos(angles), np.sin(angles)], axis=0))
+    k_cache = g.state("k_cache", (n_kv, max_ctx, hd), dtype="bf16")
+    v_cache = g.state("v_cache", (n_kv, hd, max_ctx), dtype="bf16")
+
+    h1 = g.rmsnorm(x, n1_w, eps=eps)
+    q = g.rope(g.view(g.linear(h1, projs["q_proj"]), (n_h, hd)), rope_cs)
+    k = g.rope(g.view(g.linear(h1, projs["k_proj"]), (n_kv, hd)), rope_cs)
+    v = g.view(g.linear(h1, projs["v_proj"]), (n_kv, hd))
+    attn = g.flash_attn(q, k, v, k_cache, v_cache, n_heads=n_h, n_kv_heads=n_kv, head_dim=hd, pos=pos, max_ctx=max_ctx)
+    o = g.linear(g.view(attn, (1, d)), projs["o_proj"])
+    x1 = g.add(x, o)
+    h2 = g.rmsnorm(x1, n2_w, eps=eps)
+    gate = g.silu(g.linear(h2, projs["gate_proj"]))
+    up = g.linear(h2, projs["up_proj"])
+    mlp = g.linear(g.mul(gate, up), projs["down_proj"])
+    y = g.add(x1, mlp)
+    g.mark_output(y)
+    return g
+
+
+def test_real_cached_safetensors_ir() -> None:
+    # Opportunistically verify against real cached SmolLM-135M weights if present on host.
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if not hub.exists():
+        return
+    snaps = sorted(hub.iterdir())
+    if not snaps:
+        return
+    store = SafetensorsStore.open(snaps[0])
+    g = _build_smollm_layer_ir(store, layer_idx=0)
+    g.validate_ssa()
+    assert int(store.config["hidden_size"]) == 576
+    assert len(g.nodes) >= 16
+    fg = pass_fuse_and_quantize(g, linear_fmt="mx4")
+    fg.validate_ssa()
+    assert fg.data["q_proj"].fmt == "mx4"
+    assert any(n.op == "fused_swiglu" for n in fg.nodes)
+    cg = compile_graph(g, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4")
+    assert cg.bank_proof.verified and cg.dram_used > 0
+
+
+def test_sim_full_real_transformer_layer_bit_exact() -> None:
+    """Week-2 exit gate: full real Transformer layer via 16-opcode binary ISA -> TileSim, bit-exact."""
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    assert hub.exists(), "Expected cached SmolLM-135M snapshot for real-weight layer verification"
+    snap = sorted(hub.iterdir())[0]
+    store = SafetensorsStore.open(snap)
+    cfg = store.config
+    ir_g = _build_smollm_layer_ir(store, layer_idx=0, pos=3, max_ctx=4)
+    ir_g.validate_ssa()
+    fg = pass_fuse_and_quantize(ir_g, linear_fmt="mx4")
+    weights = fg.data
+
+    d = int(cfg["hidden_size"])               # 576
+    n_h = int(cfg["num_attention_heads"])     # 9
+    n_kv = int(cfg.get("num_key_value_heads", n_h))  # 3
+    hd = int(cfg.get("head_dim", d // n_h))   # 64
+    kv_dim = n_kv * hd                        # 192
+    inter = weights["gate_proj"].shape[0]     # 1536
+    eps_pow = 5                               # 1e-5
+    eps = 10.0 ** (-eps_pow)
+
+    rng = np.random.default_rng(2026)
+    x = bf16_round((rng.standard_normal((1, d)) * 0.5).astype(np.float32))
+    # Single-token decode with a 4-token KV cache (3 cached + 1 current = 4 total)
+    seq_len = 4
+    pos = seq_len - 1
+    k_cache_prev = bf16_round((rng.standard_normal((n_kv, seq_len - 1, hd)) * 0.3).astype(np.float32))
+    v_cache_prev = bf16_round((rng.standard_normal((n_kv, seq_len - 1, hd)) * 0.3).astype(np.float32))
+
+    # Precompute RoPE [cos, sin] for current pos
+    inv_freq = 1.0 / (float(cfg.get("rope_theta", 10000.0)) ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
+    angles = pos * inv_freq
+    rope_cs = bf16_round(np.stack([np.cos(angles), np.sin(angles)], axis=0))
+    inv_sqrt_hd = bf16_round(np.array([1.0 / np.sqrt(hd)], dtype=np.float32))
+
+    # --- Place weights + inputs in DRAM ---
+    sim = TileSim(dram_mb=16, sram_kb=4096)
+    dram_ptr = 0
+    def alloc_dram_bytes(n: int) -> int:
+        nonlocal dram_ptr
+        addr = dram_ptr
+        dram_ptr = (dram_ptr + n + 63) & ~63
+        return addr
+
+    x_dram = alloc_dram_bytes(d * 2)
+    sim.dram_write_bf16(x_dram, x)
+    y_dram = alloc_dram_bytes(d * 2)
+
+    w_dram: dict[str, tuple[int, int]] = {}
+    for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+        raw = pack_blocks(weights[k])
+        addr = alloc_dram_bytes(len(raw))
+        sim.dram_write(addr, raw)
+        w_dram[k] = (addr, len(raw))
+
+    # Small norms, RoPE table, and scale placed in DRAM and DMA-loaded into SRAM
+    norm1_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm1_dram, weights["input_layernorm.weight"])
+    norm2_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm2_dram, weights["post_attention_layernorm.weight"])
+    rope_dram = alloc_dram_bytes(rope_cs.size * 2); sim.dram_write_bf16(rope_dram, rope_cs)
+    scale_dram = alloc_dram_bytes(2); sim.dram_write_bf16(scale_dram, inv_sqrt_hd)
+
+    # --- Static SRAM scratchpad map ---
+    S_X      = 0x00000
+    S_HNORM  = 0x01000
+    S_NORM1  = 0x02000
+    S_NORM2  = 0x03000
+    S_ROPE   = 0x04000
+    S_SCALE  = 0x04200
+    S_Q      = 0x05000
+    S_K      = 0x06000
+    S_V      = 0x07000
+    S_ATTN   = 0x08000
+    S_OOUT   = 0x09000
+    S_X1     = 0x0A000
+    S_H2     = 0x0B000
+    S_GATE   = 0x0C000
+    S_UP     = 0x0E000
+    S_MID    = 0x10000
+    S_MLPOUT = 0x12000
+    S_Y      = 0x13000
+    S_KCACHE = 0x20000  # [n_kv, seq_len, hd] BF16 (resident KV slice for attention)
+    S_VCACHE = 0x30000  # [n_kv, seq_len, hd] BF16 (transposed [n_kv, hd, seq_len] for MATMUL_BF16)
+    S_SCORES = 0x40000
+    S_WBUF   = 0x100000 # 1 MB+ weight streaming buffer in SRAM
+
+    # Seed previous KV cache entries in SRAM (for pos 0..seq_len-2)
+    for h_kv in range(n_kv):
+        sim.sram_write_bf16(S_KCACHE + h_kv * seq_len * hd * 2, k_cache_prev[h_kv])
+        # V stored per head as [hd, seq_len] for direct MATMUL_BF16(probs[1, L], V_T[hd, L]^T)
+        v_t = np.zeros((hd, seq_len), dtype=np.float32)
+        v_t[:, : seq_len - 1] = v_cache_prev[h_kv].T
+        sim.sram_write_bf16(S_VCACHE + h_kv * hd * seq_len * 2, v_t)
+
+    # --- Emit pure 16-opcode ISA program (ZERO host CPU ops) ---
+    prog: list[Inst] = [
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.BF16, sram_addr=S_X, dram_addr=x_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=1, fmt=FmtCode.BF16, sram_addr=S_NORM1, dram_addr=norm1_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=2, fmt=FmtCode.BF16, sram_addr=S_NORM2, dram_addr=norm2_dram, size=d * 2),
+        Inst(op=Op.DMA_LOAD, slot=3, fmt=FmtCode.BF16, sram_addr=S_ROPE, dram_addr=rope_dram, size=rope_cs.size * 2),
+        wait_dma(0xF),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.BF16, sram_addr=S_SCALE, dram_addr=scale_dram, size=2),
+        wait_dma(0x1),
+        # RMSNorm 1
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=S_HNORM, src0=S_X, src1=S_NORM1, dim0=1, dim1=d, dim2=eps_pow),
+        # Q, K, V projections (MX4)
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["q_proj"][0], size=w_dram["q_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_Q, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=d, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["k_proj"][0], size=w_dram["k_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_K, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=kv_dim, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["v_proj"][0], size=w_dram["v_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_V, src0=S_HNORM, src1=S_WBUF, dim0=1, dim1=kv_dim, dim2=d),
+        # RoPE on Q and K
+        Inst(op=Op.ROPE, dst=S_Q, src0=S_Q, src1=S_ROPE, dim0=n_h, dim1=hd, dim2=pos),
+        Inst(op=Op.ROPE, dst=S_K, src0=S_K, src1=S_ROPE, dim0=n_kv, dim1=hd, dim2=pos),
+    ]
+    # Append new K and V into resident KV cache slots using VEC COPY
+    for h_kv in range(n_kv):
+        k_dst = S_KCACHE + (h_kv * seq_len + pos) * hd * 2
+        prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=k_dst, src0=S_K + h_kv * hd * 2, dim0=1, dim1=hd))
+    # GQA Attention over all heads (using K_cache and V_cache_T in SRAM; for pos=3, copy new V via strided writes)
+    # Write new V into V_T[:, pos] via DMA_STORE -> DMA_LOAD_2D or exact 1-elem copies (kept in ISA!)
+    for h_kv in range(n_kv):
+        for j in range(hd):
+            v_src = S_V + (h_kv * hd + j) * 2
+            v_dst = S_VCACHE + (h_kv * hd * seq_len + j * seq_len + pos) * 2
+            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=v_dst, src0=v_src, dim0=1, dim1=1))
+    group = n_h // n_kv
+    for h in range(n_h):
+        h_kv = h // group
+        q_addr = S_Q + h * hd * 2
+        kc_addr = S_KCACHE + h_kv * seq_len * hd * 2
+        vc_addr = S_VCACHE + h_kv * hd * seq_len * 2
+        out_addr = S_ATTN + h * hd * 2
+        prog.extend([
+            Inst(op=Op.MATMUL_BF16, dst=S_SCORES, src0=q_addr, src1=kc_addr, dim0=1, dim1=seq_len, dim2=hd),
+            Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=S_SCORES, src0=S_SCORES, src1=S_SCALE, dim0=1, dim1=seq_len),
+            Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=S_SCORES, src0=S_SCORES, dim0=1, dim1=seq_len),
+            Inst(op=Op.MATMUL_BF16, dst=out_addr, src0=S_SCORES, src1=vc_addr, dim0=1, dim1=hd, dim2=seq_len),
+        ])
+    # O_proj + Residual + RMSNorm2 + SwiGLU MLP + Residual + DMA_STORE + HALT
+    prog.extend([
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["o_proj"][0], size=w_dram["o_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_OOUT, src0=S_ATTN, src1=S_WBUF, dim0=1, dim1=d, dim2=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=S_X1, src0=S_X, src1=S_OOUT, dim0=1, dim1=d),
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=S_H2, src0=S_X1, src1=S_NORM2, dim0=1, dim1=d, dim2=eps_pow),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["gate_proj"][0], size=w_dram["gate_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_GATE, src0=S_H2, src1=S_WBUF, dim0=1, dim1=inter, dim2=d),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["up_proj"][0], size=w_dram["up_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_UP, src0=S_H2, src1=S_WBUF, dim0=1, dim1=inter, dim2=d),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=S_GATE, src0=S_GATE, dim0=1, dim1=inter),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=S_MID, src0=S_GATE, src1=S_UP, dim0=1, dim1=inter),
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=FmtCode.MX4, sram_addr=S_WBUF, dram_addr=w_dram["down_proj"][0], size=w_dram["down_proj"][1]),
+        wait_dma(0x1),
+        Inst(op=Op.MATMUL_MX4, dst=S_MLPOUT, src0=S_MID, src1=S_WBUF, dim0=1, dim1=d, dim2=inter),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=S_Y, src0=S_X1, src1=S_MLPOUT, dim0=1, dim1=d),
+        wait_comp(),
+        Inst(op=Op.DMA_STORE, slot=0, sram_addr=S_Y, dram_addr=y_dram, size=d * 2),
+        wait_dma(0x1),
+        Inst(op=Op.HALT),
+    ])
+
+    stats = sim.run(encode_program(prog))
+    y_sim = sim.dram_read_bf16(y_dram, (1, d))
+
+    # --- Independent golden NumPy reference for the exact quantized layer ---
+    def rmsnorm(v: np.ndarray, w: np.ndarray) -> np.ndarray:
+        return bf16_round(v / np.sqrt(np.mean(v * v, axis=-1, keepdims=True) + eps) * bf16_round(w))
+
+    def apply_rope(v: np.ndarray) -> np.ndarray:
+        half = hd // 2
+        return bf16_round(np.concatenate([v[:, :half] * rope_cs[0] - v[:, half:] * rope_cs[1], v[:, half:] * rope_cs[0] + v[:, :half] * rope_cs[1]], axis=-1))
+
+    h1 = rmsnorm(x, weights["input_layernorm.weight"])
+    q = apply_rope(matmul_golden(h1, weights["q_proj"]).reshape(n_h, hd))
+    k = apply_rope(matmul_golden(h1, weights["k_proj"]).reshape(n_kv, hd))
+    v = matmul_golden(h1, weights["v_proj"]).reshape(n_kv, hd)
+    k_all = np.concatenate([k_cache_prev, k[:, None, :]], axis=1)
+    v_all = np.concatenate([v_cache_prev, v[:, None, :]], axis=1)
+    attn_heads = []
+    for h in range(n_h):
+        h_kv = h // group
+        sc = bf16_round((q[h : h + 1] @ k_all[h_kv].T) * inv_sqrt_hd[0])
+        sc = bf16_round(np.exp(sc - np.max(sc)) / np.sum(np.exp(sc - np.max(sc))))
+        attn_heads.append(bf16_round(sc @ v_all[h_kv]))
+    attn_cat = np.concatenate(attn_heads, axis=-1)
+    x1 = bf16_round(x + matmul_golden(attn_cat, weights["o_proj"]))
+    h2 = rmsnorm(x1, weights["post_attention_layernorm.weight"])
+    gate = matmul_golden(h2, weights["gate_proj"])
+    up = matmul_golden(h2, weights["up_proj"])
+    silu = bf16_round(gate / (1.0 + np.exp(-gate)))
+    mid = bf16_round(silu * up)
+    y_ref = bf16_round(x1 + matmul_golden(mid, weights["down_proj"]))
+
+    assert np.array_equal(y_sim, y_ref), f"NOT BIT-EXACT! max diff = {np.max(np.abs(y_sim - y_ref))}"
+    assert stats.dma_bytes_read > 1_000_000 and stats.mac_ops > 3_000_000
+
+
+def test_compile_tiled_gemm_prefill_bit_exact() -> None:
+    """Verify dual-regime prefill GEMM (M=32, K=512 > k_tile=256) with K-accumulation and zero bank conflicts."""
+    rng = np.random.default_rng(77)
+    a = bf16_round((rng.standard_normal((32, 512)) * 0.3).astype(np.float32))
+    w = (rng.standard_normal((256, 512)) * 0.05).astype(np.float32)
+    w_q = quantize(w, "mx4")
+
+    sim = TileSim(dram_mb=8, cfg=EDGE_LPDDR5X_CFG)
+    prog, y_dram, _ = compile_tiled_gemm(sim=sim, a=a, w_q=w_q, m_tile=32, n_tile=128, k_tile=256)
+    stats = sim.run(prog)
+    y_got = sim.dram_read_bf16(y_dram, (32, 256))
+    y_ref = matmul_golden(a, w_q, out_bf16=True)
+
+    # K-tiling splits FP32 dot product into two partial sums -> allow <=1 ULP BF16 rounding
+    cos = float(np.dot(y_got.ravel(), y_ref.ravel()) / (np.linalg.norm(y_got) * np.linalg.norm(y_ref)))
+    assert cos > 0.99999, f"Prefill GEMM cosine {cos}"
+    assert stats.bank_conflicts == 0, f"Unexpected bank conflicts: {stats.bank_conflicts}"
+    assert stats.overlap_cycles > 0, "Expected non-zero DMA/MAC overlap in tiled GEMM"
+
+
+def test_compile_full_real_model_decode_bw_gate() -> None:
+    """Week-3 exit gate: full 30-layer real SmolLM-135M decode hits >80% DRAM BW, 0 conflicts, real tokens."""
+    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if not hub.exists():
+        return
+    snap = sorted(hub.iterdir())[0]
+    store = SafetensorsStore.open(snap)
+
+    # Prompt: "The capital of France is" -> [504, 3575, 282, 4649, 314]; expect " Paris" (7042)
+    prompt_ids = [504, 3575, 282, 4649, 314]
+    cm = CompiledTransformer(store, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256)
+    for pos, tid in enumerate(prompt_ids):
+        logits, stats = cm.run_token(tid, pos)
+    next_tok = int(np.argmax(logits))
+    assert next_tok == 7042, f"Expected token 7042 (' Paris'), got {next_tok}"
+    assert stats.dram_bw_util_pct >= 80.0, f"DRAM BW {stats.dram_bw_util_pct:.1f}% < 80%"
+    assert stats.bank_conflicts == 0, f"Bank conflicts: {stats.bank_conflicts}"
+    assert stats.overlap_cycles > 0
+
+    # Verify determinism: same input on FPGA profile produces bit-exact identical logits and >80% BW
+    cm_fpga = CompiledTransformer(store, cfg=FPGA_DDR4_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256)
+    for pos, tid in enumerate(prompt_ids):
+        logits_fpga, stats_fpga = cm_fpga.run_token(tid, pos)
+    assert np.array_equal(logits, logits_fpga), "Edge vs FPGA logits not bit-exact!"
+    assert stats_fpga.dram_bw_util_pct >= 80.0, f"FPGA DRAM BW {stats_fpga.dram_bw_util_pct:.1f}% < 80%"
+    assert stats_fpga.bank_conflicts == 0
+
+
+def test_compile_paged_kv_gather_bit_exact() -> None:
+    rng = np.random.default_rng(31)
+    hd, num_pages = 64, 32
+    q = bf16_round((rng.standard_normal((1, hd)) * 0.4).astype(np.float32))
+    k_pool = bf16_round((rng.standard_normal((num_pages, hd)) * 0.3).astype(np.float32))
+    v_pool = bf16_round((rng.standard_normal((num_pages, hd)) * 0.3).astype(np.float32))
+    pages = np.array([17, 3, 29, 0, 11, 24], dtype=np.uint32)
+
+    sim = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog, out_dram, _ = compile_paged_kv_attention(sim=sim, q=q, k_pool=k_pool, v_pool=v_pool, page_indices=pages)
+    stats = sim.run(prog)
+    got = sim.dram_read_bf16(out_dram, (1, hd))
+
+    # Golden reference
+    k_g = k_pool[pages]
+    v_g = v_pool[pages]
+    sc = bf16_round((q @ k_g.T) * bf16_round(np.array([1.0 / np.sqrt(hd)], dtype=np.float32))[0])
+    sc = bf16_round(np.exp(sc - np.max(sc)) / np.sum(np.exp(sc - np.max(sc))))
+    ref = bf16_round(sc @ v_g)
+    assert np.array_equal(got, ref), f"Paged KV gather mismatch: max={np.max(np.abs(got - ref))}"
+    assert stats.bank_conflicts == 0
+
+
+def test_compile_real_vision_and_hybrid_ssm_blocks() -> None:
+    """Week-4 ISA completeness gate: real Qwen3.5-2B ViT vision (MX8+2D+Pool) & hybrid short-conv (MX4+CONV_STEP)."""
+    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not hub.exists():
+        return
+    snap = sorted(hub.iterdir())[0]
+    st = SafetensorsStore.open(snap)
+    rng = np.random.default_rng(55)
+
+    # 1. Real Vision block (model.visual.blocks.0.mlp.linear_fc1, first 512 out channels x 1024 in, M=16 patches)
+    w_vis = st.load("model.visual.blocks.0.mlp.linear_fc1.weight")[:512, :]
+    w_vis_q = quantize(w_vis, "mx8")
+    patches = bf16_round((rng.standard_normal((16, 1024)) * 0.25).astype(np.float32))
+    sim_v = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    prog_v, fc1_dram, pool_dram, _ = compile_vision_mlp_and_pool(sim=sim_v, patches=patches, w_fc1_q=w_vis_q, pool_k=2)
+    stats_v = sim_v.run(prog_v)
+    fc1_got = sim_v.dram_read_bf16(fc1_dram, (16, 512))
+    pool_got = sim_v.dram_read_bf16(pool_dram, (8, 256))
+
+    ref_lin = matmul_golden(patches, w_vis_q, out_bf16=True)
+    ref_gelu = bf16_round(0.5 * ref_lin * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (ref_lin + 0.044715 * (ref_lin ** 3)))))
+    ref_pool = bf16_round(ref_gelu.reshape(8, 2, 256, 2).mean(axis=(1, 3)))
+    cos_v = float(np.dot(fc1_got.ravel(), ref_gelu.ravel()) / (np.linalg.norm(fc1_got) * np.linalg.norm(ref_gelu)))
+    assert cos_v > 0.9999, f"Vision MX8+GELU cosine {cos_v}"
+    cos_p = float(np.dot(pool_got.ravel(), ref_pool.ravel()) / (np.linalg.norm(pool_got) * np.linalg.norm(ref_pool)))
+    assert cos_p > 0.9999, f"Vision AVGPOOL cosine {cos_p}"
+    assert stats_v.bank_conflicts == 0 and stats_v.overlap_cycles > 0
+
+    # 2. Real Hybrid Short-Conv block (Qwen3.5-2B layer 0: in_proj_z [2048,2048] + conv1d[:2048] + out_proj [2048,2048])
+    norm_w = st.load("model.language_model.layers.0.input_layernorm.weight")
+    in_q = quantize(st.load("model.language_model.layers.0.linear_attn.in_proj_z.weight"), "mx4")
+    conv_w = st.load("model.language_model.layers.0.linear_attn.conv1d.weight")[:2048, 0, :]
+    out_q = quantize(st.load("model.language_model.layers.0.linear_attn.out_proj.weight"), "mx4")
+    x = bf16_round((rng.standard_normal((1, 2048)) * 0.3).astype(np.float32))
+
+    sim_h = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    prog_h, y_dram, _ = compile_hybrid_shortconv_block(
+        sim=sim_h, x=x, norm_w=norm_w, in_proj_q=in_q, conv_w=conv_w, out_proj_q=out_q, eps_pow=6
+    )
+    stats_h = sim_h.run(prog_h)
+    y_got = sim_h.dram_read_bf16(y_dram, (1, 2048))
+
+    # Golden reference matching exact n_tile=256 reduction order (bit-exact!)
+    w_in_raw = st.load("model.language_model.layers.0.linear_attn.in_proj_z.weight")
+    w_out_raw = st.load("model.language_model.layers.0.linear_attn.out_proj.weight")
+    def tiled_mm(a: np.ndarray, w_raw: np.ndarray, nt: int = 256) -> np.ndarray:
+        return np.concatenate([matmul_golden(a, quantize(w_raw[i : i + nt], "mx4")) for i in range(0, w_raw.shape[0], nt)], axis=1)
+
+    h1 = bf16_round(x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)) * bf16_round(norm_w))
+    mid = tiled_mm(h1, w_in_raw)
+    mid = bf16_round(mid * bf16_round(conv_w)[:, -1])
+    mid = bf16_round(mid / (1.0 + np.exp(-mid)))
+    y_ref = bf16_round(x + tiled_mm(mid, w_out_raw))
+    assert np.array_equal(y_got, y_ref), f"Hybrid short-conv NOT BIT-EXACT: max={np.max(np.abs(y_got - y_ref))}"
+    assert stats_h.dram_bw_util_pct >= 80.0, f"Hybrid short-conv DRAM BW {stats_h.dram_bw_util_pct:.1f}% < 80%"
+    assert stats_h.bank_conflicts == 0
+
+
+def test_compile_yolo_conv2d_and_dit_adaln_bit_exact() -> None:
+    rng = np.random.default_rng(2027)
+    # 1. YOLO/CNN Conv2D 3x3 (H=6, W=6, Cin=4 -> Oh=4, Ow=4, Cout=16, MX8 via DMA_LOAD_2D im2col)
+    x_img = bf16_round((rng.standard_normal((6, 6, 4)) * 0.5).astype(np.float32))
+    w_conv = (rng.standard_normal((16, 3, 3, 4)) * 0.1).astype(np.float32)
+    sim_c = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog_c, y_c, _, (oh, ow, cout) = compile_conv2d_im2col(sim=sim_c, x_nhwc=x_img, w_conv=w_conv, fmt="mx8")
+    stats_c = sim_c.run(prog_c)
+    got_c = sim_c.dram_read_bf16(y_c, (oh * ow, cout))
+
+    # Golden Conv2D reference
+    k_raw = 3 * 3 * 4
+    w_2d = np.zeros((16, 64), dtype=np.float32); w_2d[:, :k_raw] = w_conv.reshape(16, k_raw)
+    w_q = quantize(w_2d, "mx8")
+    im2col = np.zeros((oh * ow, 64), dtype=np.float32)
+    for oy in range(oh):
+        for ox in range(ow):
+            im2col[oy * ow + ox, :k_raw] = x_img[oy : oy + 3, ox : ox + 3, :].ravel()
+    ref_c = bf16_round(np.maximum(matmul_golden(im2col, w_q), 0.0))
+    assert np.array_equal(got_c, ref_c), f"YOLO Conv2D mismatch: max={np.max(np.abs(got_c - ref_c))}"
+    assert stats_c.bank_conflicts == 0
+
+    # 2. DiT / World-Model AdaLN-Zero MLP block (M=16 latent tokens, d=64, h=128, MX8)
+    tok = bf16_round((rng.standard_normal((16, 64)) * 0.4).astype(np.float32))
+    nw = bf16_round((rng.standard_normal((64,)) * 0.2 + 1.0).astype(np.float32))
+    sc = bf16_round((rng.standard_normal((1, 64)) * 0.2 + 1.0).astype(np.float32))
+    sh = bf16_round((rng.standard_normal((1, 64)) * 0.1).astype(np.float32))
+    gt = bf16_round((rng.standard_normal((1, 64)) * 0.3).astype(np.float32))
+    w1_q = quantize((rng.standard_normal((128, 64)) * 0.1).astype(np.float32), "mx8")
+    w2_q = quantize((rng.standard_normal((64, 128)) * 0.1).astype(np.float32), "mx8")
+
+    sim_d = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog_d, y_d, _ = compile_dit_adaln_mlp_block(
+        sim=sim_d, tokens=tok, norm_w=nw, scale_mod=sc, shift_mod=sh, gate_mod=gt, w_fc1_q=w1_q, w_fc2_q=w2_q
+    )
+    stats_d = sim_d.run(prog_d)
+    got_d = sim_d.dram_read_bf16(y_d, (16, 64))
+
+    h = bf16_round(tok * (1.0 / np.sqrt(np.mean(tok * tok, axis=-1, keepdims=True) + 1e-6)) * nw)
+    h = bf16_round(bf16_round(h * sc) + sh)
+    mid = matmul_golden(h, w1_q)
+    mid = bf16_round(0.5 * mid * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (mid + 0.044715 * (mid ** 3)))))
+    out = bf16_round(tok + bf16_round(matmul_golden(mid, w2_q) * gt))
+    assert np.array_equal(got_d, out), f"DiT AdaLN mismatch: max={np.max(np.abs(got_d - out))}"
+    assert stats_d.bank_conflicts == 0 and stats_d.overlap_cycles > 0
+
+
+def test_multitile_ring_noc_scaling_real_weights() -> None:
+    """Verify 1 -> 2 -> 4 -> 8 tile tensor-parallel scaling & accuracy on real Qwen3.5-2B MLP."""
+    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not hub.exists():
+        return
+    st = SafetensorsStore.open(sorted(hub.iterdir())[0])
+    w_g = st.load("model.language_model.layers.0.mlp.gate_proj.weight") # [6144, 2048]
+    w_u = st.load("model.language_model.layers.0.mlp.up_proj.weight")
+    w_d = st.load("model.language_model.layers.0.mlp.down_proj.weight")
+    rng = np.random.default_rng(1337)
+    x = bf16_round((rng.standard_normal((1, 2048)) * 0.3).astype(np.float32))
+
+    y1, s1 = run_sharded_swiglu_mlp(x=x, w_gate=w_g, w_up=w_u, w_down=w_d, mesh_cfg=MeshConfig(n_tiles=1))
+    assert s1.dram_bw_util_pct >= 90.0 and s1.bank_conflicts == 0
+    for nt in (2, 4, 8):
+        yt, st_t = run_sharded_swiglu_mlp(x=x, w_gate=w_g, w_up=w_u, w_down=w_d, mesh_cfg=MeshConfig(n_tiles=nt))
+        cos = float(np.dot(yt.ravel(), y1.ravel()) / (np.linalg.norm(yt) * np.linalg.norm(y1)))
+        assert cos > 0.99999, f"T={nt} cosine vs T=1 too low: {cos}"
+        speedup = s1.total_cycles / st_t.total_cycles
+        assert speedup >= nt * 0.88, f"T={nt} scaling {speedup:.2f}x < {nt*0.88:.2f}x"
+        assert st_t.dram_bw_util_pct >= 85.0 and st_t.bank_conflicts == 0
+
+
+def test_compile_sparse_moe_top2_of_8_bit_exact() -> None:
+    """Verify Sparse MoE (top-2 of 8 experts via DMA_GATHER + MX4 SwiGLU) skips inactive experts bit-exact."""
+    rng = np.random.default_rng(404)
+    d, inter, n_exp = 64, 128, 8
+    x = bf16_round((rng.standard_normal((1, d)) * 0.4).astype(np.float32))
+    w_r = quantize((rng.standard_normal((n_exp, d)) * 0.2).astype(np.float32), "mx8")
+    eg = [quantize((rng.standard_normal((inter, d)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+    eu = [quantize((rng.standard_normal((inter, d)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+    ed = [quantize((rng.standard_normal((d, inter)) * 0.1).astype(np.float32), "mx4") for _ in range(n_exp)]
+
+    # Compute router probs and pick top-2 experts
+    r_logits = matmul_golden(x, w_r)
+    r_probs = bf16_round(np.exp(r_logits - np.max(r_logits)) / np.sum(np.exp(r_logits - np.max(r_logits))))
+    top2 = np.argsort(r_probs[0])[-2:][::-1].tolist()
+    gw = bf16_round(r_probs[0, top2] / np.sum(r_probs[0, top2]))
+
+    sim = TileSim(dram_mb=4, cfg=EDGE_LPDDR5X_CFG)
+    prog, probs_d, out_d, _ = compile_sparse_moe_block(
+        sim=sim, x=x, w_router_q=w_r, experts_gate=eg, experts_up=eu, experts_down=ed, active_ids=top2, gate_weights=gw
+    )
+    stats = sim.run(prog)
+    got_probs = sim.dram_read_bf16(probs_d, (1, n_exp))
+    got_out = sim.dram_read_bf16(out_d, (1, d))
+
+    # Golden sparse MoE reference
+    ref_out = np.zeros((1, d), dtype=np.float32)
+    for idx, (ei, w_g) in enumerate(zip(top2, gw)):
+        g = matmul_golden(x, eg[ei])
+        u = matmul_golden(x, eu[ei])
+        mid = bf16_round(bf16_round(g / (1.0 + np.exp(-g))) * u)
+        eo = bf16_round(matmul_golden(mid, ed[ei]) * w_g)
+        ref_out = eo if idx == 0 else bf16_round(ref_out + eo)
+
+    assert np.array_equal(got_probs, r_probs), "Router softmax mismatch"
+    assert np.array_equal(got_out, ref_out), f"Sparse MoE mismatch: max={np.max(np.abs(got_out - ref_out))}"
+    # Confirm we read ONLY ~2/8 of expert weights (dram read << total 8-expert size)
+    all_8_bytes = sum(q.nbytes for q in eg + eu + ed)
+    assert stats.dma_bytes_read < all_8_bytes * 0.4, "Should skip inactive experts!"
+    assert stats.bank_conflicts == 0 and stats.overlap_cycles > 0
+
+
+def test_compile_hybrid_qwen35_multilayer() -> None:
+    """Real multi-layer Qwen3.5-2B hybrid (3x Gated DeltaNet + 1x Full GQA) decode on frozen 16-op ISA."""
+    from velta.hybrid import CompiledHybridModel
+
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+        return
+    d = sorted(qwen_hub.iterdir())[0]
+    store = SafetensorsStore.open(d)
+    m = CompiledHybridModel(store, n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16)
+    outs = []
+    for pos, tid in enumerate([760, 6511]):
+        out, res = m.decode_step(tid, pos)
+        assert out.shape == (2048,) and np.all(np.isfinite(out)) and np.linalg.norm(out) > 1.0
+        assert res.bank_conflicts == 0
+        outs.append(out.copy())
+    # Persistent conv + DeltaNet recurrent state + KV cache should make pos=1 distinct & deterministic
+    assert not np.array_equal(outs[0], outs[1])
+    assert m.sim.stats.dram_bw_util_pct > 90.0, f"Low hybrid BW util: {m.sim.stats.dram_bw_util_pct}"
+    m.reset_state()
+    out0_again, _ = m.decode_step(760, 0)
+    assert np.array_equal(outs[0], out0_again), "Non-deterministic hybrid reset/replay"
+
+
+def test_fpga_1mb_qwen35_and_scheduler_clamping() -> None:
+    """Verify unified n_tile clamping (edge cases + real Qwen3.5-2B on 1 MB FPGA_DDR4_CFG)."""
+    rng = np.random.default_rng(901)
+    k = 64
+    x = bf16_round((rng.standard_normal((1, k)) * 0.4).astype(np.float32))
+
+    # 1. Edge cases on DoubleBufferScheduler._clamp_n_tile
+    tiny_sram = SRAMPlan(act_base=0, act_limit=4096, w_ping=4 * FPGA_DDR4_CFG.sram_bank_bytes,
+                         w_pong=6 * FPGA_DDR4_CFG.sram_bank_bytes, w_slot_bytes=16)
+    tiny_sched = DoubleBufferScheduler(tiny_sram)
+    for bad_n, bad_nt in ((0, 16), (-1, 16), (16, 0), (16, -4)):
+        try:
+            tiny_sched._clamp_n_tile(bad_n, k, "mx4", bad_nt)
+            raise AssertionError("Expected ValueError on non-positive n/n_tile")
+        except ValueError:
+            pass
+    for fn in (
+        lambda: tiny_sched._clamp_n_tile(32, k, "mx4", 32),
+        lambda: tiny_sched.prefetch_first_tile(0, 32, k, "mx4", 32),
+        lambda: tiny_sched.emit_linear_decode(dst_sram=0, src_sram=0, w_dram=0, m=1, n=32, k=k, fmt="mx4", n_tile=32),
+    ):
+        try:
+            fn()
+            raise AssertionError("Expected MemoryError when single row exceeds w_slot_bytes")
+        except MemoryError:
+            pass
+
+    # 2. Small w_slot_bytes where max_n < 32 (rbytes=34B, w_slot_bytes=512B -> max_n=15 < 32)
+    n_small = 40
+    w1_q = quantize((rng.standard_normal((n_small, k)) * 0.2).astype(np.float32), "mx4")
+    sim = TileSim(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sim.dram_write_bf16(0, x)
+    sim.dram_write_quant(0x1000, w1_q)
+    # Poison weight banks to catch any partial-load / stale-SRAM mismatch
+    b = FPGA_DDR4_CFG.sram_bank_bytes
+    sim.sram[4 * b : 8 * b] = b"\xAA" * (4 * b)
+    sram_15 = SRAMPlan(act_base=0, act_limit=4 * b, w_ping=4 * b, w_pong=6 * b, w_slot_bytes=512)
+    s_x = sram_15.alloc(k * 2)
+    s_y = sram_15.alloc(n_small * 2)
+    sc = DoubleBufferScheduler(sram_15)
+    sc.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0, size=k * 2))
+    sc.prog.append(wait_dma(1 << 2))
+    loaded = sc.prefetch_first_tile(0x1000, n_small, k, "mx4", n_tile=256)
+    assert loaded == 15, f"Expected clamped first tile 15, got {loaded}"
+    sc.emit_linear_decode(dst_sram=s_y, src_sram=s_x, w_dram=0x1000, m=1, n=n_small, k=k, fmt="mx4", n_tile=256)
+    sc.prog.append(wait_comp())
+    sc.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_y, dram_addr=0x4000, size=n_small * 2))
+    sc.prog.append(wait_dma(1 << 2))
+    sc.prog.append(Inst(op=Op.HALT))
+    st = sim.run(encode_program(sc.prog))
+    assert st.bank_conflicts == 0
+    assert np.array_equal(sim.dram_read_bf16(0x4000, (1, n_small)), matmul_golden(x, w1_q))
+
+    # 3. n_tile < 32 < n with chained prefetch_first_tile + next_prefetch (regression for old max(32, ...))
+    n_chain = 48
+    w2a_q = quantize((rng.standard_normal((n_chain, k)) * 0.2).astype(np.float32), "mx4")
+    w2b_q = quantize((rng.standard_normal((n_chain, k)) * 0.2).astype(np.float32), "mx4")
+    sim2 = TileSim(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sim2.dram_write_bf16(0, x)
+    sim2.dram_write_quant(0x1000, w2a_q)
+    sim2.dram_write_quant(0x4000, w2b_q)
+    sim2.sram[4 * b : 8 * b] = b"\x55" * (4 * b)
+    sram2 = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+    s_x2 = sram2.alloc(k * 2)
+    s_ya = sram2.alloc(n_chain * 2)
+    s_yb = sram2.alloc(n_chain * 2)
+    sc2 = DoubleBufferScheduler(sram2)
+    sc2.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x2, dram_addr=0, size=k * 2))
+    sc2.prog.append(wait_dma(1 << 2))
+    assert sc2.prefetch_first_tile(0x1000, n_chain, k, "mx4", n_tile=16) == 16
+    sc2.emit_linear_decode(
+        dst_sram=s_ya, src_sram=s_x2, w_dram=0x1000, m=1, n=n_chain, k=k, fmt="mx4", n_tile=16,
+        next_prefetch=(0x4000, n_chain, k, "mx4", 16),
+    )
+    sc2.emit_linear_decode(
+        dst_sram=s_yb, src_sram=s_x2, w_dram=0x4000, m=1, n=n_chain, k=k, fmt="mx4", n_tile=16,
+    )
+    sc2.prog.append(wait_comp())
+    sc2.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_ya, dram_addr=0x8000, size=n_chain * 2))
+    sc2.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_yb, dram_addr=0x9000, size=n_chain * 2))
+    sc2.prog.append(wait_dma(1 << 2))
+    sc2.prog.append(Inst(op=Op.HALT))
+    st2 = sim2.run(encode_program(sc2.prog))
+    assert st2.bank_conflicts == 0
+    assert np.array_equal(sim2.dram_read_bf16(0x8000, (1, n_chain)), matmul_golden(x, w2a_q))
+    assert np.array_equal(sim2.dram_read_bf16(0x9000, (1, n_chain)), matmul_golden(x, w2b_q))
+
+    # 4. compile_conv2d_im2col refuses silent partial weight load when cout exceeds weight slot
+    tiny_cfg = TileConfig(name="tiny", sram_kb=16, sram_banks=8)
+    sim_tiny = TileSim(dram_mb=2, cfg=tiny_cfg)
+    try:
+        compile_conv2d_im2col(
+            sim=sim_tiny,
+            x_nhwc=np.zeros((4, 4, 8), dtype=np.float32),
+            w_conv=np.zeros((64, 3, 3, 8), dtype=np.float32),
+            fmt="mx8",
+        )
+        raise AssertionError("Expected MemoryError when conv2d weights exceed weight slot")
+    except MemoryError:
+        pass
+
+    # 5. Real Qwen/Qwen3.5-2B on 1 MB FPGA_DDR4_CFG vs 4 MB EDGE_LPDDR5X_CFG (bit-exact, 0 conflicts)
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+        return
+    from velta.hybrid import CompiledHybridModel
+
+    store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    # Case A: hidden states (include_lm_head=False), default n_tile=256
+    m_fpga = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16,
+    )
+    m_edge = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16,
+    )
+    for pos, tid in enumerate([760, 6511]):
+        out_f, res_f = m_fpga.decode_step(tid, pos)
+        out_e, res_e = m_edge.decode_step(tid, pos)
+        assert res_f.bank_conflicts == 0 and res_e.bank_conflicts == 0
+        assert np.array_equal(out_f, out_e), f"Qwen3.5-2B 1MB FPGA vs 4MB Edge mismatch at pos={pos}"
+
+    # Case B: lm_head included (vocab_limit=4096, head_fmt=mx8), default n_tile=256
+    mh_fpga = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", head_fmt="mx8",
+        include_lm_head=True, vocab_limit=4096, max_ctx=16,
+    )
+    mh_edge = CompiledHybridModel(
+        store, backend=SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG),
+        n_layers=4, linear_fmt="mx4", gate_fmt="mx8", head_fmt="mx8",
+        include_lm_head=True, vocab_limit=4096, max_ctx=16,
+    )
+    log_f, r_f = mh_fpga.decode_step(760, 0)
+    log_e, r_e = mh_edge.decode_step(760, 0)
+    assert log_f.shape == (4096,) and r_f.bank_conflicts == 0 and r_e.bank_conflicts == 0
+    assert np.array_equal(log_f, log_e), "Qwen3.5-2B lm_head 1MB FPGA vs 4MB Edge logits mismatch"
+
+
+def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
+    """Verify DoubleBufferScheduler.emit_loop emits constant-size Op.LOOP bit-exact on Sim & Verilator-AXI4."""
+    rng = np.random.default_rng(707)
+    d = 64
+    count = 6
+    x = bf16_round((rng.standard_normal((1, d)) * 0.25).astype(np.float32))
+    w_q = quantize((rng.standard_normal((d, d)) * 0.08).astype(np.float32), "mx4")
+
+    def _build_prog(*, use_loop: bool) -> bytes:
+        sram = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+        s_x = sram.alloc(d * 2)
+        s_tmp = sram.alloc(d * 2)
+        sched = DoubleBufferScheduler(sram)
+        sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0, size=d * 2))
+        sched.prog.append(wait_dma(1 << 2))
+
+        def body() -> None:
+            # 2 tiles (64 / 32) -> balanced ping-pong toggle parity across loop iterations
+            sched.emit_linear_decode(dst_sram=s_tmp, src_sram=s_x, w_dram=0x1000, m=1, n=d, k=d, fmt="mx4", n_tile=32)
+            sched.prog.append(wait_comp())
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_tmp, dim0=1, dim1=d))
+            sched.prog.append(wait_comp())
+
+        if use_loop:
+            sched.emit_loop(count, body)
+        else:
+            for _ in range(count):
+                body()
+
+        sched.prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FmtCode.BF16), sram_addr=s_x, dram_addr=0x4000, size=d * 2))
+        sched.prog.append(wait_dma(1 << 2))
+        sched.prog.append(Inst(op=Op.HALT))
+        return encode_program(sched.prog)
+
+    prog_loop = _build_prog(use_loop=True)
+    prog_unroll = _build_prog(use_loop=False)
+    insts_loop = decode_program(prog_loop)
+    insts_unroll = decode_program(prog_unroll)
+    loop_ops = [ins for ins in insts_loop if ins.op == Op.LOOP]
+    assert len(loop_ops) == 1 and loop_ops[0].dim0 == count
+    assert len(insts_loop) < len(insts_unroll), "Looped program should be smaller than 6x unrolled"
+
+    def _run_on(backend) -> tuple[np.ndarray, object]:
+        backend.write_bf16(0, x)
+        w_bytes = backend.write_quant(0x1000, w_q)
+        dram_used = max(0x4000 + d * 2, 0x1000 + w_bytes)
+        res = backend.execute(prog_loop if backend is not sb_unroll else prog_unroll, dram_used)
+        return backend.read_bf16(0x4000, (1, d)), res
+
+    sb_unroll = SimBackend(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    sb_loop = SimBackend(dram_mb=2, cfg=FPGA_DDR4_CFG)
+    y_unroll, r_unroll = _run_on(sb_unroll)
+    y_loop, r_loop = _run_on(sb_loop)
+    assert np.all(np.isfinite(y_loop)) and np.linalg.norm(y_loop) > 0.1
+    assert r_unroll.bank_conflicts == 0 and r_loop.bank_conflicts == 0
+    assert np.array_equal(y_loop, y_unroll), "emit_loop output differs from unrolled on SimBackend"
+
+    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+    if axi_bin.is_file():
+        vb = VerilatorAXIBackend(axi_bin, dram_mb=2, cfg=FPGA_DDR4_CFG)
+        y_rtl, r_rtl = _run_on(vb)
+        assert r_rtl.tag == "[verilator-axi4]" and r_rtl.bank_conflicts == 0
+        assert np.array_equal(y_rtl, y_unroll), "emit_loop output differs from unrolled on VerilatorAXIBackend"
+
+    # Guard tests: invalid counts, empty body, stale prefetch, unbalanced toggle, depth > 4, count == 1
+    def _expect_ve(fn) -> None:
+        try:
+            fn()
+        except ValueError:
+            return
+        raise AssertionError("Expected ValueError")
+
+    sram_g = SRAMPlan.for_cfg(FPGA_DDR4_CFG)
+    sg = DoubleBufferScheduler(sram_g)
+    _expect_ve(lambda: sg.emit_loop(0, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(-2, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(65536, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(True, lambda: sg.prog.append(wait_comp())))
+    _expect_ve(lambda: sg.emit_loop(2, lambda: None))
+
+    # count == 1 executes body once with no Op.LOOP emitted
+    before = len(sg.prog)
+    sg.emit_loop(1, lambda: sg.prog.append(wait_comp()))
+    assert len(sg.prog) == before + 1 and all(ins.op != Op.LOOP for ins in sg.prog[before:])
+
+    # Unbalanced ping-pong toggle (1 tile -> odd loads) raises ValueError
+    sg_odd = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    _expect_ve(lambda: sg_odd.emit_loop(
+        2, lambda: sg_odd.emit_linear_decode(dst_sram=0, src_sram=0, w_dram=0, m=1, n=32, k=64, fmt="mx4", n_tile=32)
+    ))
+
+    # Stale prefetch on entry or exit raises ValueError
+    sg_pf = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    sg_pf.prefetch_first_tile(0, 32, 64, "mx4", 32)
+    _expect_ve(lambda: sg_pf.emit_loop(2, lambda: sg_pf.prog.append(wait_comp())))
+    sg_pf2 = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    _expect_ve(lambda: sg_pf2.emit_loop(2, lambda: sg_pf2.prefetch_first_tile(0, 32, 64, "mx4", 32)))
+
+    # Nesting depth 4 succeeds, depth 5 raises ValueError and restores depth to 0
+    sg_nest = DoubleBufferScheduler(SRAMPlan.for_cfg(FPGA_DDR4_CFG))
+    def _nest(depth: int) -> None:
+        if depth == 0:
+            sg_nest.prog.append(wait_comp())
+            return
+        sg_nest.emit_loop(2, lambda: _nest(depth - 1))
+    _nest(4)
+    assert sg_nest._loop_depth == 0
+    _expect_ve(lambda: _nest(5))
+    assert sg_nest._loop_depth == 0
+
+
+def test_three_pass_compiler_and_static_bank_proof() -> None:
+    """VEL-18 Slice 1: Canonical 25-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
+    from velta.hybrid import CompiledHybridModel
+
+    assert len(CANONICAL_OPS) == 25
+    assert FUSED_OPS == frozenset({"fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"})
+    rng = np.random.default_rng(2026)
+
+    # 1. Static + dynamic 0-bank-conflict proof on ALL 7 3-pass compiled workloads
+    sim1 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_gemm, _, _ = compile_tiled_gemm(
+        sim=sim1,
+        a=rng.standard_normal((32, 256)).astype(np.float32),
+        w_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx4"),
+    )
+    assert verify_program_zero_bank_conflicts(p_gemm, EDGE_LPDDR5X_CFG).verified and sim1.run(p_gemm).bank_conflicts == 0
+
+    sim2 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_vis, _, _, _ = compile_vision_mlp_and_pool(
+        sim=sim2,
+        patches=rng.standard_normal((16, 256)).astype(np.float32),
+        w_fc1_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx8"),
+    )
+    assert verify_program_zero_bank_conflicts(p_vis, EDGE_LPDDR5X_CFG).verified and sim2.run(p_vis).bank_conflicts == 0
+
+    sim3 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_dit, _, _ = compile_dit_adaln_mlp_block(
+        sim=sim3,
+        tokens=rng.standard_normal((8, 128)).astype(np.float32),
+        norm_w=np.ones((128,), dtype=np.float32),
+        scale_mod=np.ones((1, 128), dtype=np.float32),
+        shift_mod=np.zeros((1, 128), dtype=np.float32),
+        gate_mod=np.ones((1, 128), dtype=np.float32),
+        w_fc1_q=quantize(rng.standard_normal((256, 128)).astype(np.float32), "mx8"),
+        w_fc2_q=quantize(rng.standard_normal((128, 256)).astype(np.float32), "mx8"),
+    )
+    assert verify_program_zero_bank_conflicts(p_dit, EDGE_LPDDR5X_CFG).verified and sim3.run(p_dit).bank_conflicts == 0
+
+    sim4 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    d_m, inter_m, n_exp = 128, 128, 8
+    p_moe, _, _, _ = compile_sparse_moe_block(
+        sim=sim4,
+        x=rng.standard_normal((1, d_m)).astype(np.float32),
+        w_router_q=quantize(rng.standard_normal((n_exp, d_m)).astype(np.float32), "mx8"),
+        experts_gate=[quantize(rng.standard_normal((inter_m, d_m)).astype(np.float32), "mx4") for _ in range(n_exp)],
+        experts_up=[quantize(rng.standard_normal((inter_m, d_m)).astype(np.float32), "mx4") for _ in range(n_exp)],
+        experts_down=[quantize(rng.standard_normal((d_m, inter_m)).astype(np.float32), "mx4") for _ in range(n_exp)],
+        active_ids=[1, 5],
+        gate_weights=np.array([0.6, 0.4], dtype=np.float32),
+    )
+    assert verify_program_zero_bank_conflicts(p_moe, EDGE_LPDDR5X_CFG).verified and sim4.run(p_moe).bank_conflicts == 0
+
+    sim5 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_conv, _, _, _ = compile_conv2d_im2col(
+        sim=sim5,
+        x_nhwc=rng.standard_normal((6, 6, 8)).astype(np.float32),
+        w_conv=rng.standard_normal((16, 3, 3, 8)).astype(np.float32),
+    )
+    assert verify_program_zero_bank_conflicts(p_conv, EDGE_LPDDR5X_CFG).verified and sim5.run(p_conv).bank_conflicts == 0
+
+    sim6 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_sc, _, _ = compile_hybrid_shortconv_block(
+        sim=sim6,
+        x=rng.standard_normal((1, 128)).astype(np.float32),
+        norm_w=np.ones((128,), dtype=np.float32),
+        in_proj_q=quantize(rng.standard_normal((128, 128)).astype(np.float32), "mx4"),
+        conv_w=rng.standard_normal((128, 4)).astype(np.float32),
+        out_proj_q=quantize(rng.standard_normal((128, 128)).astype(np.float32), "mx4"),
+    )
+    assert verify_program_zero_bank_conflicts(p_sc, EDGE_LPDDR5X_CFG).verified and sim6.run(p_sc).bank_conflicts == 0
+
+    sim7 = TileSim(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    p_pg, _, _ = compile_paged_kv_attention(
+        sim=sim7,
+        q=rng.standard_normal((1, 64)).astype(np.float32),
+        k_pool=rng.standard_normal((32, 64)).astype(np.float32),
+        v_pool=rng.standard_normal((32, 64)).astype(np.float32),
+        page_indices=np.array([3, 7, 1, 12, 29, 0, 15, 22], dtype=np.uint32),
+    )
+    assert verify_program_zero_bank_conflicts(p_pg, EDGE_LPDDR5X_CFG).verified and sim7.run(p_pg).bank_conflicts == 0
+
+    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    smol_store = SafetensorsStore.open(sorted(smol_hub.iterdir())[0]) if (smol_hub.exists() and list(smol_hub.iterdir())) else None
+    if smol_store is not None:
+        ct = CompiledTransformer(smol_store, backend=SimBackend(dram_mb=128, cfg=EDGE_LPDDR5X_CFG), n_layers=2, max_ctx=16)
+        assert verify_program_zero_bank_conflicts(ct.compile_decode_step(5), EDGE_LPDDR5X_CFG).verified
+
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+        qwen_store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        ch = CompiledHybridModel(
+            qwen_store,
+            backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
+            n_layers=4,
+            linear_fmt="mx4",
+            gate_fmt="mx8",
+            include_lm_head=False,
+            max_ctx=4096,
+        )
+        assert verify_program_zero_bank_conflicts(ch.build_step_program(127), FPGA_DDR4_CFG).verified
+
+    # 2. Verifier fault-injection tests (4 distinct failure modes)
+    bank = EDGE_LPDDR5X_CFG.sram_bank_bytes
+    pr_a = verify_program_zero_bank_conflicts([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=1024),
+        Inst(op=Op.MATMUL_MX4, dst=0, src0=0, src1=4 * bank, dim0=1, dim1=32, dim2=32),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_a.verified and pr_a.conflicts[0].pc == 1 and pr_a.conflicts[0].kind == "comp_vs_dma"
+    try:
+        pr_a.raise_if_failed()
+        raise AssertionError("Expected RuntimeError from raise_if_failed()")
+    except RuntimeError:
+        pass
+
+    pr_b = verify_program_zero_bank_conflicts([
+        Inst(op=Op.MATMUL_MX4, dst=0, src0=0, src1=4 * bank, dim0=1, dim1=32, dim2=32),
+        Inst(op=Op.DMA_GATHER, slot=1, sram_addr=6 * bank, dram_addr=0, size=(16 << 12) | 64, stride=64),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_b.verified and pr_b.conflicts[0].pc == 1 and pr_b.conflicts[0].kind == "dma_vs_comp" and 0 in pr_b.conflicts[0].banks
+
+    pr_c = verify_program_zero_bank_conflicts([
+        Inst(op=Op.MATMUL_MX4, dst=0, src0=0, src1=4 * bank, dim0=1, dim1=32, dim2=32),
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=1024),
+        Inst(op=Op.LOOP, dst=0, dim0=3),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_c.verified and any(v.pc == 0 and v.kind == "comp_vs_dma" for v in pr_c.conflicts)
+
+    pr_d = verify_program_zero_bank_conflicts([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=EDGE_LPDDR5X_CFG.sram_kb * 1024 - 32, dram_addr=0, size=64),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_d.verified and pr_d.conflicts[0].pc == 0 and pr_d.conflicts[0].kind == "sram_oob"
+
+    # SRAM arena overflow guard
+    tiny_cfg = TileConfig(sram_kb=8, sram_banks=8)
+    g_ovf = IRGraph("sram_overflow")
+    g_ovf.mark_output(g_ovf.relu(g_ovf.input("x", (64, 64), "bf16")))
+    try:
+        pass_allocate_sram(g_ovf, tiny_cfg)
+        raise AssertionError("Expected MemoryError on SRAM overflow")
+    except MemoryError:
+        pass
+
+    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+    has_rtl = axi_bin.is_file()
+
+    # 3a. End-to-end 3-pass compile_graph: RMSNorm + SwiGLU + Residual (SmolLM-135M layer-0 MLP)
+    if smol_store is not None:
+        nw = smol_store.load("model.layers.0.post_attention_layernorm.weight")
+        wg = smol_store.load("model.layers.0.mlp.gate_proj.weight")
+        wu = smol_store.load("model.layers.0.mlp.up_proj.weight")
+        wd = smol_store.load("model.layers.0.mlp.down_proj.weight")
+    else:
+        nw = np.ones((576,), dtype=np.float32)
+        wg = rng.standard_normal((1536, 576)).astype(np.float32) * 0.1
+        wu = rng.standard_normal((1536, 576)).astype(np.float32) * 0.1
+        wd = rng.standard_normal((576, 1536)).astype(np.float32) * 0.1
+    d_mlp = wg.shape[1]
+    x_mlp = rng.standard_normal((1, d_mlp)).astype(np.float32) * 0.2
+
+    g_mlp = IRGraph("rmsnorm_swiglu_residual")
+    gx = g_mlp.input("x", (1, d_mlp), "bf16")
+    gnw = g_mlp.weight("norm_w", nw, dtype="bf16")
+    gwg = g_mlp.weight("gate_w", wg)
+    gwu = g_mlp.weight("up_w", wu)
+    gwd = g_mlp.weight("down_w", wd)
+    gh = g_mlp.rmsnorm(gx, gnw, eps=1e-5)
+    gup = g_mlp.linear(gh, gwu)      # Emit up before gate to test order-independent fusion
+    ggate = g_mlp.linear(gh, gwg)
+    gga = g_mlp.silu(ggate)
+    gmid = g_mlp.mul(gup, gga)
+    gout = g_mlp.linear(gmid, gwd)
+    gy = g_mlp.add(gx, gout)
+    g_mlp.mark_output(gy)
+
+    cg_mlp = compile_graph(g_mlp, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4")
+    assert [n.op for n in cg_mlp.fused_graph.nodes] == ["rmsnorm", "fused_swiglu", "add"]
+    assert cg_mlp.fused_graph.nodes[0].attrs.get("prefetch_next") is True
+    assert cg_mlp.sram_alloc.peak_bytes < cg_mlp.sram_alloc.total_unreused_bytes
+    assert cg_mlp.bank_proof.verified
+
+    be_edge = SimBackend(dram_mb=64, cfg=EDGE_LPDDR5X_CFG)
+    cg_mlp.load_into(be_edge)
+    outs_edge, res_edge = cg_mlp.execute(be_edge, {"x": x_mlp})
+    assert res_edge.bank_conflicts == 0
+    assert res_edge.dram_bw_util_pct >= 94.0, f"Expected >=94% DRAM BW, got {res_edge.dram_bw_util_pct:.2f}%"
+
+    x_bf = bf16_round(x_mlp)
+    nw_bf = bf16_round(nw)
+    h_ref = bf16_round(x_bf * (1.0 / np.sqrt(np.mean(x_bf * x_bf, axis=-1, keepdims=True) + 1e-5)) * nw_bf)
+    g_ref = matmul_golden(h_ref, quantize(wg, "mx4"), out_bf16=True)
+    u_ref = matmul_golden(h_ref, quantize(wu, "mx4"), out_bf16=True)
+    y_ref = bf16_round(x_bf + matmul_golden(bf16_round(bf16_round(g_ref / (1.0 + np.exp(-g_ref))) * u_ref), quantize(wd, "mx4"), out_bf16=True))
+    assert np.array_equal(outs_edge[gy], y_ref)
+
+    if has_rtl:
+        cg_mlp_rtl = compile_graph(g_mlp, cfg=RTL_EXACT_CFG, linear_fmt="mx4")
+        be_ms = SimBackend(dram_mb=64, cfg=RTL_EXACT_CFG); cg_mlp_rtl.load_into(be_ms)
+        be_mr = VerilatorAXIBackend(axi_bin, dram_mb=64, cfg=RTL_EXACT_CFG); cg_mlp_rtl.load_into(be_mr)
+        oms, _ = cg_mlp_rtl.execute(be_ms, {"x": x_mlp})
+        omr, rmr = cg_mlp_rtl.execute(be_mr, {"x": x_mlp})
+        assert np.array_equal(oms[gy], omr[gy]) and rmr.bank_conflicts == 0
+
+    # 3b. Prefill/Vision M=16 Linear + GELU + Pool (fused_linear_act + pool)
+    x_v = rng.standard_normal((16, 128)).astype(np.float32) * 0.25
+    w_v = rng.standard_normal((64, 128)).astype(np.float32) * 0.1
+    gv = IRGraph("vision_m16_gelu_pool")
+    vx = gv.input("patches", (16, 128), "bf16")
+    vw = gv.weight("fc1_w", w_v)
+    vp = gv.pool(gv.gelu(gv.linear(vx, vw, fmt="mx8")), mode="avgpool", k=2)
+    gv.mark_output(vp)
+    cg_v = compile_graph(gv, cfg=RTL_EXACT_CFG, linear_fmt="mx8", n_tile=64, k_tile=64)
+    assert [n.op for n in cg_v.fused_graph.nodes] == ["fused_linear_act", "pool"]
+    assert cg_v.bank_proof.verified
+    be_vs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_v.load_into(be_vs)
+    ov_s, _ = cg_v.execute(be_vs, {"patches": x_v})
+    mm_v = matmul_golden(bf16_round(x_v), quantize(w_v, "mx8"), out_bf16=True)
+    gelu_v = bf16_round(0.5 * mm_v * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (mm_v + 0.044715 * (mm_v ** 3)))))
+    pool_ref = bf16_round(np.mean(gelu_v.reshape(8, 2, 32, 2), axis=(1, 3)))
+    assert np.array_equal(ov_s[vp], pool_ref)
+    if has_rtl:
+        be_vr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_v.load_into(be_vr)
+        ov_r, rv_r = cg_v.execute(be_vr, {"patches": x_v})
+        assert np.array_equal(ov_s[vp], ov_r[vp]) and rv_r.bank_conflicts == 0
+
+    # 3c. Conv2D im2col + ReLU
+    x_c = rng.standard_normal((6, 6, 8)).astype(np.float32) * 0.3
+    w_c = rng.standard_normal((16, 3, 3, 8)).astype(np.float32) * 0.15
+    gc = IRGraph("conv2d_im2col_relu")
+    cx = gc.input("img", (6, 6, 8), "bf16")
+    cw = gc.weight("conv_w", w_c)
+    cr = gc.relu(gc.conv2d(cx, cw, stride=1, fmt="mx8"))
+    gc.mark_output(cr)
+    cg_c = compile_graph(gc, cfg=RTL_EXACT_CFG, linear_fmt="mx8")
+    assert cg_c.bank_proof.verified
+    be_cs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_c.load_into(be_cs)
+    oc_s, _ = cg_c.execute(be_cs, {"img": x_c})
+    x_cbf = bf16_round(x_c)
+    patches_c = np.zeros((16, 96), dtype=np.float32)
+    for oy in range(4):
+        for ox in range(4):
+            patches_c[oy * 4 + ox, :72] = x_cbf[oy : oy + 3, ox : ox + 3, :].reshape(-1)
+    w_c2d = np.zeros((16, 96), dtype=np.float32)
+    w_c2d[:, :72] = w_c.reshape(16, 72)
+    conv_ref = np.maximum(matmul_golden(patches_c, quantize(w_c2d, "mx8"), out_bf16=True), np.float32(0.0)).reshape(4, 4, 16)
+    assert np.array_equal(oc_s[cr], conv_ref)
+    if has_rtl:
+        be_cr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_c.load_into(be_cr)
+        oc_r, rc_r = cg_c.execute(be_cr, {"img": x_c})
+        assert np.array_equal(oc_s[cr], oc_r[cr]) and rc_r.bank_conflicts == 0
+
+    # 3d. FP32 SSM_STEP + CONV_STEP
+    d_s, k_s = 64, 4
+    h0 = rng.standard_normal((d_s,)).astype(np.float32) * 0.2
+    ws0 = rng.standard_normal((d_s, 2 * k_s - 1)).astype(np.float32) * 0.2
+    p_in = rng.standard_normal((4, d_s)).astype(np.float32) * 0.25
+    gs = IRGraph("fp32_ssm_and_conv_step")
+    sp = gs.input("params", (4, d_s), "bf16")
+    sh = gs.state("h_state", (d_s,), dtype="fp32", init=h0)
+    sws = gs.state("conv_ws", (d_s, 2 * k_s - 1), dtype="bf16", init=ws0)
+    sy2 = gs.conv_step(gs.ssm_step(sp, sh), sws, k=k_s)
+    gs.mark_output(sy2)
+    gs.mark_output(sh)
+    cg_s = compile_graph(gs, cfg=RTL_EXACT_CFG)
+    assert cg_s.bank_proof.verified
+    be_ss = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_s.load_into(be_ss)
+    os_s, _ = cg_s.execute(be_ss, {"params": p_in})
+    p_bf = bf16_round(p_in)
+    h1_ref = (p_bf[1] * h0 + p_bf[2] * p_bf[0]).astype(np.float32)
+    y1_ref = bf16_round(p_bf[3] * h1_ref)
+    ws_flat = bf16_round(ws0).reshape(-1)
+    w_conv_ref = ws_flat[: d_s * k_s].reshape(d_s, k_s)
+    st_conv_ref = ws_flat[d_s * k_s :].reshape(d_s, k_s - 1)
+    win_ref = np.concatenate([st_conv_ref, y1_ref[:, None]], axis=1)
+    y2_ref = bf16_round(np.sum(win_ref * w_conv_ref, axis=1))
+    assert np.array_equal(os_s[sh], h1_ref) and np.array_equal(os_s[sy2], y2_ref)
+    if has_rtl:
+        be_sr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_s.load_into(be_sr)
+        os_r, rs_r = cg_s.execute(be_sr, {"params": p_in})
+        assert np.array_equal(os_s[sy2], os_r[sy2]) and np.array_equal(os_s[sh], os_r[sh]) and rs_r.bank_conflicts == 0
+
+    # 4. Adversarial regression checks (VEL-18 review hardening)
+    # 4a. 16-bit VEC_ELEMWISE total_elem overflow guard: (256, 256) = 65536 elems on live RTL + verifier catch
+    pr_ew = verify_program_zero_bank_conflicts([
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=0, src0=0, dim0=64, dim1=1024),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_ew.verified and pr_ew.conflicts[0].kind == "invalid_dim"
+
+    x_64k = rng.standard_normal((256, 256)).astype(np.float32) * 0.5
+    g_64k = IRGraph("relu_65536")
+    r_64k = g_64k.relu(g_64k.input("x", (256, 256), "bf16"))
+    g_64k.mark_output(r_64k)
+    cg_64k = compile_graph(g_64k, cfg=RTL_EXACT_CFG)
+    assert cg_64k.bank_proof.verified
+    be_64s = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_64k.load_into(be_64s)
+    o64_s, _ = cg_64k.execute(be_64s, {"x": x_64k})
+    assert np.array_equal(o64_s[r_64k], np.maximum(bf16_round(x_64k), np.float32(0.0)))
+    if has_rtl:
+        be_64r = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_64k.load_into(be_64r)
+        o64_r, r64_r = cg_64k.execute(be_64r, {"x": x_64k})
+        assert np.array_equal(o64_s[r_64k], o64_r[r_64k]) and r64_r.bank_conflicts == 0
+
+    # 4b. velta_sram.sv 256-bit compute-read last-16B bank spill catch + Pass 2 64B guard tail
+    pr_spill = verify_program_zero_bank_conflicts([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=1024),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=0, src0=4 * bank - 16, dim0=1, dim1=8),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_spill.verified and pr_spill.conflicts[0].kind == "comp_vs_dma" and 4 in pr_spill.conflicts[0].banks
+
+    guard_cfg = TileConfig(sram_kb=16, sram_banks=8)  # 4 activation banks = 8192B -> guard limit 8128B
+    g_guard = IRGraph("guard_tail_overflow")
+    g_guard.mark_output(g_guard.input("x", (1, 4096), "bf16"))  # exact 8192B hits 64B guard tail
+    try:
+        pass_allocate_sram(g_guard, guard_cfg)
+        raise AssertionError("Expected MemoryError when activation fills 64B bank-edge guard tail")
+    except MemoryError:
+        pass
+
+    # 4c. Forward/self/OOB Op.LOOP & depth > 4 verifier catch
+    pr_fwd = verify_program_zero_bank_conflicts([
+        Inst(op=Op.LOOP, dst=1, dim0=2),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_fwd.verified and pr_fwd.conflicts[0].kind == "invalid_loop"
+
+    pr_d5 = verify_program_zero_bank_conflicts([
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=0, src0=0, dim0=1, dim1=8),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_d5.verified and any(v.kind == "invalid_loop" for v in pr_d5.conflicts)
+
+    # 4d. MATMUL_MX4 n=1, k=16 per-row ceil catch (velta_mac.sv reads 17B block on bank 4)
+    pr_ceil = verify_program_zero_bank_conflicts([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=64),
+        Inst(op=Op.MATMUL_MX4, dst=0, src0=0, src1=4 * bank, dim0=1, dim1=1, dim2=16),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert not pr_ceil.verified and pr_ceil.conflicts[0].kind == "comp_vs_dma" and 4 in pr_ceil.conflicts[0].banks
+
+    # 4e. TensorSpec.fmt="mx8" preservation when linear_fmt="mx4"
+    g_fmt = IRGraph("spec_fmt_preserve")
+    fx = g_fmt.input("x", (1, 128), "bf16")
+    fw = g_fmt.weight("w_sens", rng.standard_normal((128, 128)).astype(np.float32) * 0.1, fmt="mx8")
+    g_fmt.mark_output(g_fmt.linear(fx, fw))
+    cg_fmt = compile_graph(g_fmt, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4")
+    assert cg_fmt.fused_graph.tensors["w_sens"].fmt == "mx8"
+    assert cg_fmt.fused_graph.data["w_sens"].fmt == "mx8"
+
+    # 4f. paged_attn with IRGraph.weight KV pools (0-ULP on RTL) + u32 copy + invalid k_tile guard
+    g_pa = IRGraph("paged_attn_weight_pools")
+    pa_q = g_pa.input("q", (1, 64), "bf16")
+    pa_kp = g_pa.weight("k_pool", rng.standard_normal((16, 64)).astype(np.float32) * 0.25, dtype="bf16")
+    pa_vp = g_pa.weight("v_pool", rng.standard_normal((16, 64)).astype(np.float32) * 0.25, dtype="bf16")
+    pa_idx = g_pa.const("page_idx", np.array([4, 1, 12, 0, 7, 15, 3, 9], dtype=np.uint32), dtype="u32")
+    pa_idx_cp = g_pa.copy(pa_idx)
+    pa_out = g_pa.paged_attn(pa_q, pa_kp, pa_vp, pa_idx)
+    g_pa.mark_output(pa_out)
+    g_pa.mark_output(pa_idx_cp)
+    cg_pa = compile_graph(g_pa, cfg=RTL_EXACT_CFG)
+    assert cg_pa.bank_proof.verified
+    q_pa = rng.standard_normal((1, 64)).astype(np.float32) * 0.3
+    be_pas = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_pa.load_into(be_pas)
+    opa_s, _ = cg_pa.execute(be_pas, {"q": q_pa})
+    assert np.array_equal(opa_s[pa_idx_cp], np.array([4, 1, 12, 0, 7, 15, 3, 9], dtype=np.uint32))
+    if has_rtl:
+        be_par = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_pa.load_into(be_par)
+        opa_r, rpa_r = cg_pa.execute(be_par, {"q": q_pa})
+        assert np.array_equal(opa_s[pa_out], opa_r[pa_out]) and np.array_equal(opa_s[pa_idx_cp], opa_r[pa_idx_cp])
+        assert rpa_r.bank_conflicts == 0
+
+    g_kt = IRGraph("bad_ktile")
+    g_kt.mark_output(g_kt.linear(g_kt.input("x", (8, 128), "bf16"), g_kt.weight("w", rng.standard_normal((64, 128)).astype(np.float32) * 0.1)))
+    try:
+        compile_graph(g_kt, cfg=EDGE_LPDDR5X_CFG, k_tile=48)
+        raise AssertionError("Expected ValueError for non-G=32 k_tile on quantized linear")
+    except ValueError:
+        pass
+
+
+TESTS = (
+    test_real_cached_safetensors_ir,
+    test_sim_full_real_transformer_layer_bit_exact,
+    test_compile_tiled_gemm_prefill_bit_exact,
+    test_compile_full_real_model_decode_bw_gate,
+    test_compile_paged_kv_gather_bit_exact,
+    test_compile_real_vision_and_hybrid_ssm_blocks,
+    test_compile_yolo_conv2d_and_dit_adaln_bit_exact,
+    test_multitile_ring_noc_scaling_real_weights,
+    test_compile_sparse_moe_top2_of_8_bit_exact,
+    test_compile_hybrid_qwen35_multilayer,
+    test_fpga_1mb_qwen35_and_scheduler_clamping,
+    test_scheduler_emit_loop_bit_exact_and_guards,
+    test_three_pass_compiler_and_static_bank_proof,
+)

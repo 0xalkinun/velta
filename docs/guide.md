@@ -41,7 +41,9 @@ assert compiled(x).shape == (1, 32)
 
 ## 2. Custom Fused Kernels (`@velta.kernel`)
 
-`@velta.kernel` compiles typed `DramBuf` and `SramBuf` ops directly to Velta's 128-bit ISA with compile-time checks for SRAM/DRAM bounds, byte alignment, dtype legality, and zero bank conflicts. Pin ping-pong tiles to distinct SRAM banks (`bank=4`, `bank=5`) so async DMA overlaps compute without stalls, and use `with k.loop(count):` for zero-overhead hardware loops (up to 4 levels deep).
+`@velta.kernel` compiles typed `DramBuf` and `SramBuf` ops directly to Velta's 128-bit ISA with compile-time checks for SRAM/DRAM bounds, byte alignment, dtype legality, and zero bank conflicts.
+
+Each tile exposes **8 independent SRAM banks (`0..7`)** and **4 async DMA slots (`0..3`)** — place active DMA and compute buffers on distinct banks so async prefetch overlaps compute with zero bank conflicts, and use `with k.loop(count):` for zero-overhead hardware loops (up to 4 levels deep).
 
 ```python
 import numpy as np
@@ -52,17 +54,20 @@ def overlapped_loop_kernel(k, m: int, n: int, d: int):
     x_d = k.arg("x", (m, d), "bf16")
     w0_d, w1_d = k.arg("w0", (n, d), "mx4"), k.arg("w1", (n, d), "mx4")
     y_d = k.arg("y", (m, n), "bf16", output=True)
-    x_s, y_s = k.sram((m, d), "bf16", bank=0), k.sram((m, n), "bf16", bank=1)
+    x_s = k.sram((m, d), "bf16", bank=0)
+    acc_s = k.sram((m, n), "fp32", bank=1)            # FP32 accumulator on bank 1
+    y_s = k.sram((m, n), "bf16", bank=2)
     w_ping, w_pong = k.sram((n, d), "mx4", bank=4), k.sram((n, d), "mx4", bank=5)
     k.load(x_s, x_d, slot=0)
     k.load(w_ping, w0_d, slot=1)
     k.wait_dma()
-    k.load(w_pong, w1_d, slot=2)                      # Prefetch bank 5 while computing bank 4
+    k.matmul(x_s, w_ping, acc_s)                      # Initialize FP32 accumulator
+    k.load(w_pong, w1_d, slot=2)                      # Prefetch bank 5 while looping on bank 4
     with k.loop(2):
-        k.matmul(x_s, w_ping, y_s)
+        k.matmul(x_s, w_ping, acc_s, accumulate=True) # Accumulate 2x into FP32 acc_s
     k.wait_all()
-    k.matmul(x_s, w_pong, y_s)
-    k.silu(y_s, y_s)
+    k.matmul(x_s, w_pong, acc_s, accumulate=True)     # Add prefetched w_pong tile
+    k.silu(acc_s, y_s)                                # Fused FP32 -> BF16 SiLU
     k.wait_comp()
     k.store(y_d, y_s, slot=0)
     k.wait_dma()
@@ -85,7 +90,7 @@ assert out["y"].shape == (4, 64)
 
 - `kind="sim"` — Host DRAM buffer + in-process cycle-accurate simulator callback (`[sim]`).
 - `kind="verilator"` — Out-of-process AXI4-MM/AXI4-Lite co-sim binary (`verilator_bin=...` or `VELTA_VERILATOR_BIN` env var; supports `dram_mode="fixed"|"ddr4"|"lpddr5x"`).
-- `kind="mmio"` — Direct Linux `mmap` over `/dev/uio*` or VFIO AXI4-Lite BAR (`0x00..0x58` control, telemetry, and I-cache registers) plus contiguous FPGA DRAM (`[fpga]`).
+- `kind="mmio"` — Direct Linux `mmap` over `/dev/uio*`, `/dev/mem`, or `/dev/xdma*` AXI4-Lite BAR (`0x00..0x58` control, telemetry, and I-cache registers) plus contiguous FPGA DRAM (`[fpga]`).
 
 ```python
 import numpy as np
@@ -125,6 +130,7 @@ from velta.verify import resolve_target
 rep = velta.verify_target("cnn", fmt="mx8")
 assert rep.passed and rep.bank_conflicts_static == 0 and rep.bank_conflicts_runtime == 0
 
+# resolve_target() returns (ref_model, vel_model, input_steps, meta)
 _, mod, steps, _ = resolve_target("cnn")
 vm = velta.compile(mod, steps[0], cfg=velta.RTL_EXACT_CFG, linear_fmt="mx8")
 prof = velta.profile_compiled(vm, steps[0], cfg=velta.RTL_EXACT_CFG)

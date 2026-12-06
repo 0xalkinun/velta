@@ -1,0 +1,766 @@
+"""PyTorch FX frontend (`velta.compile` / `velta.torch_backend`) and real-architecture tests."""
+
+from __future__ import annotations
+
+import numpy as np
+
+import velta
+from velta.compiler import compile_graph
+from velta.ir import IRGraph
+from velta.runtime import SimBackend
+from velta.sim import EDGE_LPDDR5X_CFG
+from velta.verify import resolve_target
+
+
+def _cos(a, b) -> float:
+    import torch.nn.functional as F
+
+    return float(F.cosine_similarity(a.detach().float().reshape(1, -1), b.detach().float().reshape(1, -1)).item())
+
+
+def test_torch_frontend_compile_and_backend() -> None:
+    """Zero-rewrite PyTorch frontend: isolation, SmolLM-135M, Whisper, DiT, CNN, stateful."""
+    import subprocess
+    import sys
+    import velta
+
+    # 1. Pure-NumPy isolation check: `import velta` must NEVER import torch
+    chk = subprocess.run(
+        [sys.executable, "-B", "-c", "import sys, velta; assert 'torch' not in sys.modules"],
+        capture_output=True, text=True, check=False,
+    )
+    assert chk.returncode == 0, f"torch leaked on `import velta`: {chk.stderr}"
+
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from transformers.utils import logging as hf_logging
+
+    hf_logging.set_verbosity_error()
+    hf_logging.disable_progress_bar()
+
+    # 2. Real cached HuggingFaceTB/SmolLM-135M MLP (velta.compile + torch.compile) & Full Layer 0
+    _, l0, _, _ = resolve_target("smollm")
+    mlp = l0.l0.mlp
+    torch.manual_seed(0)
+    x_smol = torch.randn(1, 4, mlp.gate_proj.in_features)
+    with torch.no_grad():
+        y_mlp_ref = mlp(x_smol)
+
+    vm_mlp = velta.compile(mlp, (x_smol,), linear_fmt="bf16")
+    y_mlp_v = vm_mlp(x_smol)
+    assert "fused_swiglu" in [n.op for n in vm_mlp.compiled.fused_graph.nodes]
+    assert vm_mlp.bank_proof.verified and vm_mlp.last_result is not None and vm_mlp.last_result.bank_conflicts == 0
+    assert _cos(y_mlp_v, y_mlp_ref) > 0.999, f"SmolLM MLP velta.compile cos={_cos(y_mlp_v, y_mlp_ref):.6f}"
+
+    be = velta.torch_backend(linear_fmt="bf16")
+    c_mlp = torch.compile(mlp, backend=be)
+    with torch.no_grad():
+        y_mlp_tc = c_mlp(x_smol)
+    vmod_tc = be.compiled_modules[0]
+    assert "fused_swiglu" in [n.op for n in vmod_tc.compiled.fused_graph.nodes]
+    assert vmod_tc.bank_proof.verified and vmod_tc.last_result is not None and vmod_tc.last_result.bank_conflicts == 0
+    assert _cos(y_mlp_tc, y_mlp_ref) > 0.999, f"SmolLM MLP torch.compile cos={_cos(y_mlp_tc, y_mlp_ref):.6f}"
+
+    with torch.no_grad():
+        y_l0_ref = l0(x_smol)
+    vm_l0 = velta.compile(l0, (x_smol,), linear_fmt="bf16")
+    y_l0_v = vm_l0(x_smol)
+    l0_ops = [n.op for n in vm_l0.compiled.fused_graph.nodes]
+    assert l0_ops.count("rmsnorm") == 2 and l0_ops.count("fused_swiglu") == 1
+    assert vm_l0.bank_proof.verified and vm_l0.last_result is not None and vm_l0.last_result.bank_conflicts == 0
+    assert _cos(y_l0_v, y_l0_ref) > 0.999, f"SmolLM Layer 0 cos={_cos(y_l0_v, y_l0_ref):.6f}"
+
+    # 3. Real cached openai/whisper-small EncoderLayer (LayerNorm + biased Linear + SDPA + GELU)
+    _, wenc, [(xw,)], _ = resolve_target("whisper")
+    with torch.no_grad():
+        yw_ref = wenc(xw)
+    vm_w = velta.compile(wenc, (xw,), linear_fmt="bf16")
+    yw_v = vm_w(xw)
+    assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
+    assert _cos(yw_v, yw_ref) > 0.999, f"Whisper EncoderLayer cos={_cos(yw_v, yw_ref):.6f}"
+
+    # 4. DiT AdaLN-Zero block + TinyCNN (Conv2d padding + bias + ReLU + MaxPool2d + AvgPool2d + Bilinear)
+    torch.manual_seed(0)
+    class _DiTAdaLN(nn.Module):
+        def __init__(self, d: int = 128) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(d, elementwise_affine=False)
+            self.ada = nn.Sequential(nn.SiLU(), nn.Linear(d, 3 * d))
+            self.mlp = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
+
+        def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            shift, scale, gate = self.ada(c).chunk(3, dim=-1)
+            h = self.norm(x) * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+            return x + gate.unsqueeze(1) * self.mlp(h)
+
+    dit = _DiTAdaLN(128).eval()
+    xd, cd = torch.randn(1, 8, 128), torch.randn(1, 128)
+    with torch.no_grad():
+        yd_ref = dit(xd, cd)
+    vm_dit = velta.compile(dit, (xd, cd), linear_fmt="bf16")
+    yd_v = vm_dit(xd, cd)
+    assert vm_dit.bank_proof.verified and vm_dit.last_result is not None and vm_dit.last_result.bank_conflicts == 0
+    assert _cos(yd_v, yd_ref) > 0.999, f"DiT AdaLN-Zero cos={_cos(yd_v, yd_ref):.6f}"
+
+    class _TinyCNN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Conv2d(3, 16, kernel_size=3, padding=1),
+                nn.ReLU(),
+                nn.MaxPool2d(2),
+                nn.Conv2d(16, 32, kernel_size=3, padding=1),
+                nn.ReLU(),
+                nn.AvgPool2d(2),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(self.net(x), scale_factor=2, mode="bilinear", align_corners=True)
+
+    cnn = _TinyCNN().eval()
+    xc = torch.randn(1, 3, 8, 8)
+    with torch.no_grad():
+        yc_ref = cnn(xc)
+    vm_cnn = velta.compile(cnn, (xc,), linear_fmt="bf16")
+    yc_v = vm_cnn(xc)
+    assert tuple(yc_v.shape) == tuple(yc_ref.shape)
+    assert vm_cnn.bank_proof.verified and vm_cnn.last_result is not None and vm_cnn.last_result.bank_conflicts == 0
+    assert _cos(yc_v, yc_ref) > 0.999, f"TinyCNN cos={_cos(yc_v, yc_ref):.6f}"
+
+    # 5. Stateful multi-step recurrent nn.Module (4 consecutive steps, zero host copy DRAM persistence)
+    class _RecurrentCell(nn.Module):
+        def __init__(self, d: int = 64) -> None:
+            super().__init__()
+            self.in_proj = nn.Linear(d, d)
+            self.out_proj = nn.Linear(d, d)
+            self.register_buffer("state", torch.zeros(1, d))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = torch.sigmoid(self.in_proj(x)) + 0.75 * self.state
+            self.state.copy_(h)
+            return self.out_proj(h)
+
+    rc_ref = _RecurrentCell(64).eval()
+    rc_vel = _RecurrentCell(64).eval()
+    rc_vel.load_state_dict(rc_ref.state_dict())
+    xs = [torch.randn(1, 64) for _ in range(4)]
+    vm_rc = velta.compile(rc_vel, (xs[0],), linear_fmt="bf16")
+    assert vm_rc.bank_proof.verified
+    for step, xi in enumerate(xs):
+        with torch.no_grad():
+            yr = rc_ref(xi)
+        yv = vm_rc(xi)
+        assert vm_rc.last_result is not None and vm_rc.last_result.bank_conflicts == 0
+        assert _cos(yv, yr) > 0.999, f"Stateful step {step} cos={_cos(yv, yr):.6f}"
+    vm_rc.sync_states_to_module()
+    assert _cos(rc_vel.state, rc_ref.state) > 0.999
+
+    # 6. Unsupported ATen op raises clear NotImplementedError (never silently miscompiles)
+    class _Unsupported(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.sin(x)
+
+    try:
+        velta.compile(_Unsupported().eval(), (torch.randn(1, 16),))
+        raise AssertionError("Expected NotImplementedError for unsupported aten.sin")
+    except NotImplementedError:
+        pass
+
+    # 7. Adversarial regressions (equal-numel broadcast, returned+mutated state, 3D SDPA mask + hd_v,
+    #    cross-domain cast rejection, RMSNorm eps/alpha, dual-use weight, input/0D shapes, .item(), 1D t/matmul)
+    # 7a. Equal-numel non-identical broadcast shapes
+    g_eq = IRGraph("eq_numel_bcast_guard")
+    for s_a, s_b in (((1, 4), (4, 1)), ((2, 1, 3), (1, 2, 3)), ((4, 1), (4,))):
+        ta, tb = g_eq.input(f"a_{s_a}", s_a), g_eq.input(f"b_{s_b}", s_b)
+        try:
+            g_eq.add(ta, tb)
+            raise AssertionError(f"Expected ValueError for equal-numel broadcast {s_a} + {s_b}")
+        except ValueError:
+            pass
+
+    class _EqBcast(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor, e: torch.Tensor, f: torch.Tensor):
+            return a + b, c * d, e + f
+
+    eq_ins = (torch.randn(1, 4), torch.randn(4, 1), torch.randn(2, 1, 3), torch.randn(1, 2, 3), torch.randn(4, 1), torch.randn(4))
+    eq_m = _EqBcast().eval()
+    with torch.no_grad():
+        eq_refs = eq_m(*eq_ins)
+    vm_eq = velta.compile(eq_m, eq_ins, linear_fmt="bf16")
+    eq_outs = vm_eq(*eq_ins)
+    assert vm_eq.bank_proof.verified and vm_eq.last_result is not None and vm_eq.last_result.bank_conflicts == 0
+    for o, r in zip(eq_outs, eq_refs):
+        assert tuple(o.shape) == tuple(r.shape) and _cos(o, r) > 0.9999
+
+    # 7b. State both returned AND mutated (pure IR + PyTorch clone() + copy_())
+    g_srm = IRGraph("state_ret_mut")
+    x_srm = g_srm.input("x", (1, 8), "bf16")
+    s0_np = np.arange(1, 9, dtype=np.float32).reshape(1, 8)
+    s_srm = g_srm.state("s", (1, 8), dtype="bf16", init=s0_np)
+    g_srm.update_state(s_srm, g_srm.add(s_srm, x_srm))
+    g_srm.mark_output(s_srm)
+    cg_srm = compile_graph(g_srm, cfg=EDGE_LPDDR5X_CFG, linear_fmt="bf16")
+    be_srm = SimBackend(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    cg_srm.load_into(be_srm)
+    cur_s = s0_np.copy()
+    for step in range(3):
+        xk_np = np.full((1, 8), float(step + 1), dtype=np.float32)
+        od_srm, r_srm = cg_srm.execute(be_srm, {"x": xk_np})
+        assert r_srm.bank_conflicts == 0 and np.allclose(od_srm[s_srm], cur_s, atol=1e-2)
+        cur_s = cur_s + xk_np
+
+    class _CloneMut(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("state", torch.arange(1, 9, dtype=torch.float32).reshape(1, 8))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            old = self.state.clone()
+            self.state.copy_(self.state + x)
+            return old
+
+    cm_ref, cm_vel = _CloneMut().eval(), _CloneMut().eval()
+    vm_cm = velta.compile(cm_vel, (torch.ones(1, 8),), linear_fmt="bf16")
+    for step in range(3):
+        xk = torch.full((1, 8), float(step + 1))
+        with torch.no_grad():
+            yr = cm_ref(xk)
+        yv = vm_cm(xk)
+        assert vm_cm.last_result is not None and vm_cm.last_result.bank_conflicts == 0
+        assert torch.allclose(yv, yr, atol=1e-2)
+    vm_cm.sync_states_to_module()
+    assert torch.allclose(cm_vel.state, cm_ref.state, atol=1e-2)
+
+    # 7c. 3D attn_mask with B=2, H=4 and distinct V head_dim (hd_v != hd_q)
+    class _SDPA3D(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+    q3, k3, v3, m3 = torch.randn(2, 4, 6, 16), torch.randn(2, 4, 6, 16), torch.randn(2, 4, 6, 24), torch.randn(4, 6, 6) * 0.5
+    sdpa3 = _SDPA3D().eval()
+    with torch.no_grad():
+        y3_ref = sdpa3(q3, k3, v3, m3)
+    vm3 = velta.compile(sdpa3, (q3, k3, v3, m3), linear_fmt="bf16")
+    y3_v = vm3(q3, k3, v3, m3)
+    assert tuple(y3_v.shape) == (2, 4, 6, 24) and vm3.bank_proof.verified and vm3.last_result is not None and vm3.last_result.bank_conflicts == 0
+    assert _cos(y3_v, y3_ref) > 0.9999
+
+    # 7d. Cross-domain dtype casts (bool->float, float->int, int->bool) rejected
+    class _B2F(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.float()
+
+    class _F2I(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.to(torch.int32)
+
+    class _I2B(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.to(torch.bool)
+
+    for bad_m, bad_in in (
+        (_B2F().eval(), (torch.tensor([True, False, True, False]),)),
+        (_F2I().eval(), (torch.randn(1, 8),)),
+        (_I2B().eval(), (torch.tensor([0, 2, 0, 5], dtype=torch.int32),)),
+    ):
+        try:
+            velta.compile(bad_m, bad_in, linear_fmt="bf16")
+            raise AssertionError(f"Expected NotImplementedError for cross-domain cast in {type(bad_m).__name__}")
+        except NotImplementedError:
+            pass
+
+    # 7e. RMSNorm eps=1.0 rejected (no silent clamp) & alpha=10.0 honored (1e-5 * 10 = 1e-4)
+    class _RMSBadEps(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.w * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1.0))
+
+    try:
+        velta.compile(_RMSBadEps().eval(), (torch.randn(1, 4, 16),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for RMSNorm eps=1.0")
+    except NotImplementedError:
+        pass
+
+    class _RMSAlpha10(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.w * (x * torch.rsqrt(torch.add(x.pow(2).mean(-1, keepdim=True), 1e-5, alpha=10.0)))
+
+    x_tiny = torch.randn(1, 4, 32) * 1e-2
+    ma10 = _RMSAlpha10().eval()
+    with torch.no_grad():
+        ya_ref = ma10(x_tiny)
+    vm_a10 = velta.compile(ma10, (x_tiny,), linear_fmt="bf16")
+    ya_v = vm_a10(x_tiny)
+    assert "rmsnorm" in [n.op for n in vm_a10.compiled.fused_graph.nodes]
+    assert vm_a10.bank_proof.verified and vm_a10.last_result is not None and vm_a10.last_result.bank_conflicts == 0
+    assert torch.allclose(ya_v, ya_ref, rtol=2e-2, atol=2e-2)
+
+    # 7f. Dual-use weight (F.linear + w.mean(-1)) in both bf16 and mx8
+    class _DualWeight(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.randn(64, 64) * 0.2 + 0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.linear(x, self.w) + self.w.mean(dim=-1)
+
+    dw_m = _DualWeight().eval()
+    xdw = torch.randn(1, 4, 64)
+    with torch.no_grad():
+        ydw_ref = dw_m(xdw)
+    for dw_fmt in ("bf16", "mx8"):
+        vm_dw = velta.compile(dw_m, (xdw,), linear_fmt=dw_fmt)
+        ydw_v = vm_dw(xdw)
+        assert vm_dw.bank_proof.verified and vm_dw.last_result is not None and vm_dw.last_result.bank_conflicts == 0
+        assert _cos(ydw_v, ydw_ref) > 0.999 and torch.allclose(ydw_v, ydw_ref, rtol=5e-2, atol=5e-2)
+
+    # 7g. Exact input shape validation (reject equal-numel mismatch) & 0D () output shape
+    class _Sum0D(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.sum()
+
+    x7 = torch.randn(1, 4, 8)
+    s0d = _Sum0D().eval()
+    with torch.no_grad():
+        y7_ref = s0d(x7)
+    vm7 = velta.compile(s0d, (x7,), linear_fmt="bf16")
+    y7_v = vm7(x7)
+    assert y7_v.shape == torch.Size([]) and abs(float(y7_v.item()) - float(y7_ref.item())) < 0.2
+    try:
+        vm7(torch.randn(1, 8, 4))
+        raise AssertionError("Expected ValueError for equal-numel wrong-shape input")
+    except ValueError:
+        pass
+
+    # 7h. Const-folded scalar .item()
+    class _ItemAdd(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("k", torch.tensor(3.25))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.k.item()
+
+    ia_m = _ItemAdd().eval()
+    x8 = torch.randn(1, 8)
+    with torch.no_grad():
+        y8_ref = ia_m(x8)
+    vm8 = velta.compile(ia_m, (x8,), linear_fmt="bf16")
+    y8_v = vm8(x8)
+    assert vm8.bank_proof.verified and vm8.last_result is not None and vm8.last_result.bank_conflicts == 0
+    assert torch.allclose(y8_v, y8_ref, atol=5e-2)
+
+    # 7i. 1D t() and 1D matmul (1D@1D, 1D@2D, 2D@1D, 3D@1D, 1D@3D)
+    class _Matmul1D(nn.Module):
+        def forward(self, v1: torch.Tensor, v2: torch.Tensor, m2: torch.Tensor, m3: torch.Tensor):
+            a = v1.t()
+            return torch.matmul(a, v2), torch.matmul(a, m2), torch.matmul(m2, v2), torch.matmul(m3, v2), torch.matmul(a, m3)
+
+    m1d = _Matmul1D().eval()
+    ins9 = (torch.randn(16), torch.randn(16), torch.randn(16, 16), torch.randn(2, 16, 16))
+    with torch.no_grad():
+        refs9 = m1d(*ins9)
+    vm9 = velta.compile(m1d, ins9, linear_fmt="bf16")
+    outs9 = vm9(*ins9)
+    assert vm9.bank_proof.verified and vm9.last_result is not None and vm9.last_result.bank_conflicts == 0
+    for o, r in zip(outs9, refs9):
+        assert tuple(o.shape) == tuple(r.shape) and torch.allclose(o, r, rtol=3e-2, atol=5e-2)
+
+    # 7j. Scalar broadcast leading singleton rank promotion
+    class _ScalarRankPromo(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c", torch.tensor([[[2.0]]]))
+
+        def forward(self, x: torch.Tensor, s: torch.Tensor):
+            return (x + s).transpose(0, 1), (x * self.c).transpose(0, 1), (x / self.c).transpose(0, 1)
+
+    srp_m = _ScalarRankPromo().eval()
+    xs_42, ss_111 = torch.randn(4, 2), torch.randn(1, 1, 1)
+    with torch.no_grad():
+        srp_refs = srp_m(xs_42, ss_111)
+    vm_srp = velta.compile(srp_m, (xs_42, ss_111), linear_fmt="bf16")
+    srp_outs = vm_srp(xs_42, ss_111)
+    assert vm_srp.bank_proof.verified and vm_srp.last_result is not None and vm_srp.last_result.bank_conflicts == 0
+    for o, r in zip(srp_outs, srp_refs):
+        assert tuple(o.shape) == (4, 1, 2) and tuple(o.shape) == tuple(r.shape) and torch.allclose(o, r, rtol=2e-2, atol=2e-2)
+
+    # 7k. Reject non-floating (u32) operands in floating-point compute ops
+    class _FloatPlusBool(nn.Module):
+        def forward(self, x: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+            return x + m
+
+    class _IntPlusInt(nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a + b
+
+    class _BoolSum(nn.Module):
+        def forward(self, m: torch.Tensor) -> torch.Tensor:
+            return m.sum()
+
+    class _IntOutSum(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.sum(dim=-1, dtype=torch.int64)
+
+    class _ComplexId(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    for bad_m, bad_in in (
+        (_FloatPlusBool().eval(), (torch.randn(1, 8), torch.tensor([[True, False] * 4]))),
+        (_IntPlusInt().eval(), (torch.arange(8, dtype=torch.int64), torch.arange(8, dtype=torch.int64))),
+        (_IntPlusInt().eval(), (torch.arange(8, dtype=torch.int8), torch.arange(8, dtype=torch.int8))),
+        (_BoolSum().eval(), (torch.tensor([True, False, True, True]),)),
+        (_IntOutSum().eval(), (torch.randn(1, 8),)),
+        (_ComplexId().eval(), (torch.randn(1, 8, dtype=torch.complex64),)),
+    ):
+        try:
+            velta.compile(bad_m, bad_in, linear_fmt="bf16")
+            raise AssertionError(f"Expected NotImplementedError for {type(bad_m).__name__}")
+        except NotImplementedError:
+            pass
+
+    # 7l. Reductions with dim=None / empty dims (full reduction with keepdim=True and amax())
+    class _FullRed(nn.Module):
+        def forward(self, x: torch.Tensor):
+            return x.sum(dim=None, keepdim=True), x.mean(dim=None, keepdim=True), x.amax()
+
+    fr_m = _FullRed().eval()
+    x_fr = torch.randn(2, 4, 8)
+    with torch.no_grad():
+        fr_refs = fr_m(x_fr)
+    vm_fr = velta.compile(fr_m, (x_fr,), linear_fmt="bf16")
+    fr_outs = vm_fr(x_fr)
+    assert vm_fr.bank_proof.verified and vm_fr.last_result is not None and vm_fr.last_result.bank_conflicts == 0
+    for o, r in zip(fr_outs, fr_refs):
+        assert tuple(o.shape) == tuple(r.shape) and torch.allclose(o, r, rtol=3e-2, atol=5e-2)
+
+    # 7m. conv2d(x, w) + update_state(s, x) keeps x in SRAM and persists to DRAM state
+    g_cs = IRGraph("conv_state_upd")
+    xc_in = g_cs.input("x", (4, 4, 4), "bf16")
+    wc_in = g_cs.weight("w", np.random.default_rng(11).standard_normal((8, 3, 3, 4)).astype(np.float32) * 0.1)
+    sc_st = g_cs.state("s", (4, 4, 4), dtype="bf16", init=np.zeros((4, 4, 4), dtype=np.float32))
+    yc_out = g_cs.conv2d(xc_in, wc_in, padding=(1, 1))
+    g_cs.update_state(sc_st, xc_in)
+    g_cs.mark_output(yc_out)
+    cg_cs = compile_graph(g_cs, cfg=EDGE_LPDDR5X_CFG, linear_fmt="bf16")
+    assert cg_cs.bank_proof.verified
+    be_cs = SimBackend(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    cg_cs.load_into(be_cs)
+    x_val = np.arange(64, dtype=np.float32).reshape(4, 4, 4) * 0.25
+    _, r_cs = cg_cs.execute(be_cs, {"x": x_val})
+    assert r_cs.bank_conflicts == 0
+    st_addr, st_shp, _ = cg_cs.io_addrs[sc_st]
+    persisted_x = be_cs.read_bf16(st_addr, st_shp)
+    assert np.allclose(persisted_x, x_val, atol=1e-2)
+
+
+def test_torch_frontend_architectures_and_quant() -> None:
+    """VEL-19 Slice 2: 5 distinct real architectures (bf16/mx8/mx4) + torch.compile backend [sim]."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
+    from transformers.models.siglip.modeling_siglip import SiglipEncoderLayer, SiglipVisionEmbeddings
+
+    # 1. Dense LLM: real cached SmolLM-135M Layer 0 (bf16, mx8, mx4 + torch.compile backend)
+    _, smol_mod, [(x_smol,)], _ = resolve_target("smollm")
+    with torch.no_grad():
+        y_smol_ref = smol_mod(x_smol)
+    for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995), ("mx4", 0.985)):
+        vm = velta.compile(smol_mod, (x_smol,), linear_fmt=fmt)
+        y = vm(x_smol)
+        assert vm.bank_proof.verified and vm.last_result is not None and vm.last_result.bank_conflicts == 0
+        assert _cos(y, y_smol_ref) >= min_cos, f"SmolLM-135M [{fmt}] cos={_cos(y, y_smol_ref):.6f} < {min_cos}"
+    tb_smol = velta.torch_backend(linear_fmt="mx8")
+    smol_tc = torch.compile(smol_mod, backend=tb_smol, fullgraph=True)
+    with torch.no_grad():
+        y_smol_tc = smol_tc(x_smol)
+    assert len(tb_smol.compiled_modules) == 1 and tb_smol.compiled_modules[0].bank_proof.verified
+    assert tb_smol.compiled_modules[0].last_result is not None and tb_smol.compiled_modules[0].last_result.bank_conflicts == 0
+    assert _cos(y_smol_tc, y_smol_ref) >= 0.9995
+
+    # 2. Hybrid SSM / Gated DeltaNet (Qwen3.5 architecture, real cached Qwen3.5-2B Layer 0 weight slice)
+    for fmt, min_cos in (("bf16", 0.999), ("mx8", 0.998)):
+        dn_ref, dn_vel, dn_steps, _ = resolve_target("qwen3.5")
+        xs_dn = [s[0] for s in dn_steps]
+        vm_dn = velta.compile(dn_vel, (xs_dn[0],), linear_fmt=fmt)
+        assert vm_dn.bank_proof.verified
+        for step, xk in enumerate(xs_dn):
+            with torch.no_grad():
+                yr = dn_ref(xk)
+            yv = vm_dn(xk)
+            assert vm_dn.last_result is not None and vm_dn.last_result.bank_conflicts == 0
+            assert _cos(yv, yr) >= min_cos, f"DeltaNet [{fmt}] step {step} cos={_cos(yv, yr):.6f} < {min_cos}"
+        vm_dn.sync_states_to_module()
+        assert _cos(dn_vel.rec_state, dn_ref.rec_state) >= min_cos
+        assert _cos(dn_vel.conv_state, dn_ref.conv_state) >= 0.999
+
+    # 3. Vision Transformer (real transformers SiglipVisionEmbeddings + SiglipEncoderLayer) + CNN
+    torch.manual_seed(13)
+    scfg = SiglipVisionConfig(
+        hidden_size=128, intermediate_size=256, num_hidden_layers=1,
+        num_attention_heads=4, image_size=28, patch_size=14, _attn_implementation="sdpa",
+    )
+
+    class _SiglipBlock(nn.Module):
+        def __init__(self, cfg: SiglipVisionConfig) -> None:
+            super().__init__()
+            self.emb = SiglipVisionEmbeddings(cfg)
+            self.enc = SiglipEncoderLayer(cfg)
+
+        def forward(self, px: torch.Tensor) -> torch.Tensor:
+            out = self.enc(self.emb(px), attention_mask=None)
+            return out[0] if isinstance(out, tuple) else out
+
+    sig_mod = _SiglipBlock(scfg).eval()
+    x_sig = torch.randn(1, 3, 28, 28) * 0.5
+    with torch.no_grad():
+        y_sig_ref = sig_mod(x_sig)
+    for fmt in ("bf16", "mx8"):
+        vm_s = velta.compile(sig_mod, (x_sig,), linear_fmt=fmt)
+        y_s = vm_s(x_sig)
+        assert vm_s.bank_proof.verified and vm_s.last_result is not None and vm_s.last_result.bank_conflicts == 0
+        assert _cos(y_s, y_sig_ref) >= 0.9999
+    tb_sig = velta.torch_backend(linear_fmt="mx8")
+    sig_tc = torch.compile(sig_mod, backend=tb_sig, fullgraph=True)
+    with torch.no_grad():
+        y_sig_tc = sig_tc(x_sig)
+    assert len(tb_sig.compiled_modules) == 1 and tb_sig.compiled_modules[0].bank_proof.verified
+    assert tb_sig.compiled_modules[0].last_result is not None and tb_sig.compiled_modules[0].last_result.bank_conflicts == 0
+    assert _cos(y_sig_tc, y_sig_ref) >= 0.9999
+
+    class _VisionCNN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1 = nn.Conv2d(4, 16, kernel_size=3, padding=1)
+            self.c2 = nn.Conv2d(16, 16, kernel_size=3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.max_pool2d(F.relu(self.c1(x)), kernel_size=2)
+            h = F.interpolate(h, scale_factor=2.0, mode="bilinear", align_corners=True)
+            return F.avg_pool2d(F.gelu(self.c2(h), approximate="tanh"), kernel_size=2)
+
+    cnn_m = _VisionCNN().eval()
+    x_cnn = torch.randn(1, 4, 8, 8)
+    with torch.no_grad():
+        y_cnn_ref = cnn_m(x_cnn)
+    vm_cnn = velta.compile(cnn_m, (x_cnn,), linear_fmt="mx8")
+    y_cnn = vm_cnn(x_cnn)
+    assert vm_cnn.bank_proof.verified and vm_cnn.last_result is not None and vm_cnn.last_result.bank_conflicts == 0
+    assert tuple(y_cnn.shape) == tuple(y_cnn_ref.shape) and _cos(y_cnn, y_cnn_ref) >= 0.999
+
+    # 4. Audio Transformer: real cached openai/whisper-small EncoderLayer 0 (bf16, mx8)
+    _, w_mod, [(x_w,)], _ = resolve_target("whisper")
+    with torch.no_grad():
+        y_w_ref = w_mod(x_w)
+    for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995)):
+        vm_w = velta.compile(w_mod, (x_w,), linear_fmt=fmt)
+        y_w = vm_w(x_w)
+        assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
+        assert _cos(y_w, y_w_ref) >= min_cos
+
+    # 5. Diffusion Transformer: DiT AdaLN-Zero block (bf16, mx8, mx4 + torch.compile backend)
+    _, dit_mod, [(x_dit, c_dit)], _ = resolve_target("dit")
+    with torch.no_grad():
+        y_dit_ref = dit_mod(x_dit, c_dit)
+    for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9999), ("mx4", 0.99)):
+        vm_d = velta.compile(dit_mod, (x_dit, c_dit), linear_fmt=fmt)
+        y_d = vm_d(x_dit, c_dit)
+        assert vm_d.bank_proof.verified and vm_d.last_result is not None and vm_d.last_result.bank_conflicts == 0
+        assert _cos(y_d, y_dit_ref) >= min_cos
+    tb_dit = velta.torch_backend(linear_fmt="mx4")
+    dit_tc = torch.compile(dit_mod, backend=tb_dit, fullgraph=True)
+    with torch.no_grad():
+        y_dit_tc = dit_tc(x_dit, c_dit)
+    assert len(tb_dit.compiled_modules) == 1 and tb_dit.compiled_modules[0].bank_proof.verified
+    assert _cos(y_dit_tc, y_dit_ref) >= 0.99
+
+    # 6. General ATen op edge cases (conv1d g=1 & depthwise, softplus beta, abs, clamp, L2-norm) & strict rejections
+    class _OpSuite(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c1_g1 = nn.Conv1d(16, 32, kernel_size=3, stride=2, padding=1, bias=True)
+            self.c1_dw = nn.Conv1d(16, 16, kernel_size=3, stride=2, padding=1, groups=16, bias=True)
+
+        def forward(self, x1: torch.Tensor, xv: torch.Tensor):
+            return (
+                self.c1_g1(x1),
+                self.c1_dw(x1),
+                F.softplus(xv, beta=2.0) + F.softplus(xv, beta=0.5),
+                torch.abs(xv) + torch.clamp(xv, -1.2, 1.5),
+                xv * torch.rsqrt((xv * xv).sum(dim=-1, keepdim=True) + 1e-6),
+            )
+
+    op_m = _OpSuite().eval()
+    x1_t, xv_t = torch.randn(2, 16, 10), torch.linspace(-8.0, 8.0, 64).view(2, 32)
+    with torch.no_grad():
+        op_refs = op_m(x1_t, xv_t)
+    vm_op = velta.compile(op_m, (x1_t, xv_t), linear_fmt="bf16")
+    op_outs = vm_op(x1_t, xv_t)
+    assert vm_op.bank_proof.verified and vm_op.last_result is not None and vm_op.last_result.bank_conflicts == 0
+    for o, r in zip(op_outs, op_refs):
+        assert tuple(o.shape) == tuple(r.shape) and _cos(o, r) >= 0.9995
+    zero_outs = vm_op(x1_t, torch.zeros_like(xv_t))
+    assert torch.isfinite(zero_outs[4]).all() and float(zero_outs[4].abs().max()) == 0.0
+
+    class _BadNormP1(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.normalize(x, p=1.0, dim=-1)
+
+    class _BadConvDil(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c = nn.Conv1d(8, 8, 3, dilation=2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.c(x)
+
+    class _BadConvGrp(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c = nn.Conv1d(8, 8, 3, groups=2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.c(x)
+
+    class _BadSoftplus(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.softplus(x, beta=1.0, threshold=1.0)
+
+    class _BadDynEmb(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(16, 8)
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.e(idx)
+
+    class _BadRmsEps12(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-12) * self.w
+
+    for bad_m, bad_in in (
+        (_BadNormP1(), (torch.randn(2, 16),)),
+        (_BadConvDil(), (torch.randn(1, 8, 8),)),
+        (_BadConvGrp(), (torch.randn(1, 8, 8),)),
+        (_BadSoftplus(), (torch.randn(1, 8),)),
+        (_BadDynEmb(), (torch.tensor([1, 3, 5], dtype=torch.long),)),
+        (_BadRmsEps12(), (torch.randn(1, 4, 16),)),
+    ):
+        try:
+            velta.compile(bad_m.eval(), bad_in, linear_fmt="bf16")
+            raise AssertionError(f"Expected NotImplementedError for {type(bad_m).__name__}")
+        except NotImplementedError:
+            pass
+
+    # 7. Adversarial regression tests:
+    # 7a. torch.compile(..., backend=velta.torch_backend()) rejects mutated buffers (never silently corrupts state)
+    class _MutCopy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("s", torch.zeros(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.s.copy_(self.s + x)
+            return self.s + 1.0
+
+    class _MutTAdd(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("s", torch.zeros(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.s.t().add_(x)
+            return self.s + 1.0
+
+    class _MutOutKw(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("s", torch.zeros(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            torch.add(self.s, x, out=self.s)
+            return self.s + 1.0
+
+    class _MutIAdd(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("s", torch.zeros(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.s += x
+            return self.s + 1.0
+
+    x_mut = torch.ones(4, 4)
+    for mut_cls in (_MutCopy, _MutTAdd, _MutOutKw, _MutIAdd):
+        mut_m = mut_cls().eval()
+        mut_tc = torch.compile(mut_m, backend=velta.torch_backend(linear_fmt="bf16"), fullgraph=True)
+        try:
+            with torch.no_grad():
+                mut_tc(x_mut)
+            raise AssertionError(f"Expected BackendCompilerFailed/NotImplementedError for {mut_cls.__name__}")
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc} {getattr(exc, 'inner_exception', '')}"
+            assert "NotImplementedError" in msg or isinstance(exc, NotImplementedError), f"Unexpected error for {mut_cls.__name__}: {msg}"
+
+    # 7b. _match_l2norm must reject denominator broadcast beyond x_shp: (1, 16) / norm.expand(4, 16)
+    class _BadL2Expand(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            n = torch.linalg.vector_norm(x, ord=2.0, dim=-1, keepdim=True).clamp_min(1e-6)
+            return x / n.expand(4, 16)
+
+    try:
+        velta.compile(_BadL2Expand().eval(), (torch.randn(1, 16),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for L2-norm denominator broadcast beyond x_shp")
+    except NotImplementedError:
+        pass
+
+    # 7c. Pattern A F.normalize sqrt(d) pre-scaling: d=128, ||x||_2 = 1e-3 -> < 2% relative error
+    class _L2SmallNorm(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.normalize(x, p=2.0, dim=-1, eps=1e-6)
+
+    torch.manual_seed(77)
+    x_sm = torch.randn(2, 128)
+    x_sm = x_sm / x_sm.norm(dim=-1, keepdim=True) * 1e-3
+    l2m = _L2SmallNorm().eval()
+    with torch.no_grad():
+        y_l2_ref = l2m(x_sm)
+    vm_l2 = velta.compile(l2m, (x_sm,), linear_fmt="bf16")
+    y_l2 = vm_l2(x_sm)
+    assert vm_l2.bank_proof.verified and vm_l2.last_result is not None and vm_l2.last_result.bank_conflicts == 0
+    rel_err = float((y_l2 - y_l2_ref).norm() / y_l2_ref.norm())
+    assert rel_err < 0.02, f"F.normalize d=128 ||x||=1e-3 rel_err={rel_err:.4f} >= 0.02"
+
+    # 7d. aten.clamp_max keyword argument form
+    class _ClampMaxKw(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.clamp_max(x, max=0.5)
+
+    cm_m = _ClampMaxKw().eval()
+    x_cm = torch.linspace(-2.0, 2.0, 16).view(2, 8)
+    with torch.no_grad():
+        y_cm_ref = cm_m(x_cm)
+    vm_cm2 = velta.compile(cm_m, (x_cm,), linear_fmt="bf16")
+    y_cm2 = vm_cm2(x_cm)
+    assert vm_cm2.bank_proof.verified and vm_cm2.last_result is not None and vm_cm2.last_result.bank_conflicts == 0
+    assert torch.allclose(y_cm2, y_cm_ref, rtol=2e-2, atol=2e-2)
+
+
+TESTS = (
+    test_torch_frontend_compile_and_backend,
+    test_torch_frontend_architectures_and_quant,
+)

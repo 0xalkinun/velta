@@ -11,9 +11,8 @@ import numpy as np
 
 from velta import __version__
 from velta.compile import CompiledTransformer
-from velta.compiler import _encode_typed
 from velta.hybrid import CompiledHybridModel
-from velta.ir import GGUFStore, SafetensorsStore
+from velta.ir import GGUFStore, SafetensorsStore, resolve_model_path
 from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
@@ -34,19 +33,6 @@ def _raise_torch_extra(exc: ImportError) -> NoReturn:
             f"Missing optional dependency {pkg!r}. Install with: pip install 'velta[torch]'"
         ) from exc
     raise exc
-
-
-def _resolve_model(path_str: str) -> Path:
-    p = Path(path_str).expanduser()
-    if p.exists():
-        return p
-    slug = "models--" + path_str.replace("/", "--")
-    snaps = Path.home() / ".cache" / "huggingface" / "hub" / slug / "snapshots"
-    if snaps.exists():
-        dirs = sorted(snaps.iterdir())
-        if dirs:
-            return dirs[0]
-    raise FileNotFoundError(f"Model path or cached HF repo not found: {path_str}")
 
 
 def _positive_int(val: str) -> int:
@@ -128,7 +114,7 @@ def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.dram_mb is not None and args.dram_mb <= 0:
         ap.error("--dram-mb must be positive")
 
-    model_path = _resolve_model(args.model)
+    model_path = resolve_model_path(args.model)
     store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
     cfg = _PROFILES[args.profile]
     is_hybrid = isinstance(store, SafetensorsStore) and "layer_types" in store.config.get("text_config", store.config)
@@ -251,13 +237,7 @@ def _cmd_sanitize(args: argparse.Namespace) -> None:
         except ImportError as exc:
             _raise_torch_extra(exc)
         cg = vm.compiled
-        dram = bytearray(max(cg.dram_used, 64))
-        for addr, blob in cg.dram_images:
-            dram[addr : addr + len(blob)] = blob
-        for nm, t in zip(vm._input_names, input_steps[0]):
-            addr, shape, dt = cg.io_addrs[nm]
-            raw = _encode_typed(t.detach().cpu().numpy().reshape(shape), dt)
-            dram[addr : addr + len(raw)] = raw
+        dram = cg.initial_dram(dict(zip(vm._input_names, input_steps[0])))
         out_slices = output_slices_for_graph(cg)
         rep = sanitize_program(cg.program, dram, cfg, output_slices=out_slices, run_dynamic=not args.static_only, strict=args.strict)
 

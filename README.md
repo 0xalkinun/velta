@@ -1,13 +1,13 @@
 # Velta
 
-Velta is a compiler-first, deterministic AI accelerator targeting commodity DRAM (`LPDDR5X` / `DDR4`) across LLMs, hybrid SSMs, vision, audio, and diffusion models. It combines a frozen 16-opcode, 128-bit ISA and native `G=32` `MX4`/`MX8` quantization with static compile-time `0`-bank-conflict proofs, a zero-rewrite PyTorch frontend, a `@velta.kernel` eDSL, and a pure-NumPy + zero-dependency C++17 runtime (`Apache-2.0`).
+Velta is a compiler-first, deterministic AI accelerator targeting commodity DRAM (`LPDDR5X` / `DDR4`) across LLMs, hybrid SSMs, vision, audio, and diffusion models. This repository (`Apache-2.0`) provides the frozen 16-opcode, 128-bit ISA, native `G=32` `MX4`/`MX8` quantization, a 3-pass compiler with static `0`-bank-conflict proofs, a zero-rewrite PyTorch frontend, a `@velta.kernel` eDSL, and a pure-NumPy + zero-dependency C++17 runtime.
 
 ## 60-Second Quickstart
 
 ```bash
 pip install -e .             # Pure-NumPy core (no PyTorch required)
 pip install -e '.[torch]'    # Optional PyTorch / HuggingFace frontend
-python3 test.py              # 38 end-to-end tests (pure NumPy + optional PyTorch)
+python3 test.py              # End-to-end test suite (pure NumPy + optional PyTorch)
 ```
 
 ### Zero-Rewrite PyTorch
@@ -66,6 +66,8 @@ velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 
 ## Verified Numbers
 
+> Provenance: `[sim]` cycle-accurate simulator (`TileSim`), `[verilator-axi4]` AXI4-MM RTL co-sim, `[verilator-axi4-ddr4]` AXI4-MM RTL + DDR4-2400 controller co-sim, `[rtx3090]` measured NVIDIA RTX 3090 GPU baseline.
+
 | Workload | Format | Provenance | Result |
 | :--- | :--- | :--- | :--- |
 | `SmolLM-135M` 30L decode (`EDGE_LPDDR5X_CFG`) | `MX4` + `MX8` | `[sim]` | `93.5%` DRAM BW util, `0` bank conflicts, exact next token (`" Paris"`) |
@@ -74,15 +76,15 @@ velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 | `SigLIP` vision & `DiT` AdaLN-Zero blocks | `MX8` | `[verilator-axi4]` | `cos=0.99999` / `0.999996`, `0-ULP` parity, `0` bank conflicts |
 | `Whisper-small` encoder block (`velta verify`) | `MX8` | `[sim]` | `cos=0.99993`, sanitizer `PASS`, `0` bank conflicts |
 | `RTL_EXACT_CFG` cycle calibration (4 workloads) | `MX4` / `MX8` / `BF16` | `[sim]` | `0.04%–2.45%` cycle error vs AXI4-MM RTL |
-| RTX 3090 BF16 skinny GEMV microbenchmark | `BF16` | `[rtx3090]` | `736.5 GB/s` (`78.7%` of `936 GB/s` peak) |
+| RTX 3090 GPU baseline (BF16 skinny GEMV) | `BF16` | `[rtx3090]` | `736.5 GB/s` (`78.7%` of `936 GB/s` peak) |
 
 ## Repository Map
 
-- **ISA, Quantization, IR & Compiler:** `velta/isa.py` (frozen 16-op 128-bit ISA), `velta/quant.py` (`G=32` `MX4`/`INT4`/`MX8`/`INT8`/`BF16`), `velta/ir.py` (25-op SSA IR + `safetensors`/`GGUF` loaders), `velta/compiler.py` (3-pass compiler + static `0`-bank-conflict proof), `velta/compile.py`, `velta/hybrid.py`, `velta/mesh.py`.
+- **ISA, Quantization, IR & Compiler:** `velta/isa.py` (frozen 16-op 128-bit ISA), `velta/quant.py` (`G=32` `MX4`/`INT4`/`MX8`/`INT8`/`BF16`), `velta/ir.py` (25-op SSA IR + model loaders), `velta/compiler.py` (3-pass compiler + bank-conflict proof), `velta/compile.py` (tiled block & FlashAttention codegen), `velta/hybrid.py` (hybrid SSM/GQA multi-layer runner), `velta/mesh.py` (multi-tile ring NoC sharding).
 - **Frontends & DSL:** `velta/torch_frontend.py` (`velta.compile`, `velta.torch_backend`), `velta/kernel.py` (`@velta.kernel` eDSL).
-- **Runtime & C++17 `libvelta`:** `velta/sim.py` (`TileSim`, `EDGE_LPDDR5X_CFG`, `FPGA_DDR4_CFG`, `RTL_EXACT_CFG`), `velta/runtime.py`, `velta/native.py`, `velta/csrc/` (`velta.h`, `libvelta.cpp`).
-- **Profiler, Sanitizer & Verify CLI:** `velta/profiler.py`, `velta/sanitizer.py`, `velta/verify.py`, `velta/__main__.py`.
-- **Benchmarks & Tests:** `bench/` (`roofline.py`, `quant_sweep.py`, `vla_pipeline.py`), `test.py`.
+- **Runtime & C++17 `libvelta`:** `velta/sim.py` (`TileSim` + 3 hardware profiles), `velta/runtime.py` (`Sim`, `VerilatorAXI`, `FPGAMmio` backends), `velta/native.py` (`NativeBackend` `ctypes` bridge), `velta/csrc/` (zero-dependency C++17 `libvelta`).
+- **Profiler, Sanitizer & Verify CLI:** `velta/profiler.py` (roofline & Chrome-trace profiler), `velta/sanitizer.py` (static + dynamic hardware sanitizer), `velta/verify.py` (accuracy & hardware parity harness), `velta/__main__.py` (`velta` CLI entrypoint).
+- **Benchmarks & Tests:** `bench/` (`roofline.py`, `quant_sweep.py`, `vla_pipeline.py`), `test.py` + `tests/` (modular end-to-end test suite).
 
 ## Documentation
 

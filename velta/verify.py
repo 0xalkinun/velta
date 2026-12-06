@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import CompiledGraph, _encode_typed
-from velta.ir import SafetensorsStore
+from velta.ir import SafetensorsStore, resolve_model_path
 from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import VerilatorAXIBackend
@@ -77,15 +77,6 @@ class VerifyReport:
         return json.dumps(self.to_dict(), indent=2)
 
 
-def _hf_snapshot(repo_id: str) -> Path | None:
-    slug = "models--" + repo_id.replace("/", "--")
-    snaps = Path.home() / ".cache" / "huggingface" / "hub" / slug / "snapshots"
-    if not snaps.is_dir():
-        return None
-    dirs = sorted(p for p in snaps.iterdir() if p.is_dir())
-    return dirs[-1] if dirs else None
-
-
 def resolve_target(target: str) -> tuple[Any, Any, list[tuple[Any, ...]], dict[str, Any]]:
     """Build (ref_model, vel_model, input_steps, meta) for a built-in target or `pkg.mod:factory`."""
     import torch
@@ -106,9 +97,7 @@ def resolve_target(target: str) -> tuple[Any, Any, list[tuple[Any, ...]], dict[s
         from transformers.models.llama.configuration_llama import LlamaConfig
         from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaRotaryEmbedding
 
-        snap = _hf_snapshot("HuggingFaceTB/SmolLM-135M")
-        if snap is None:
-            raise FileNotFoundError("Cached HuggingFaceTB/SmolLM-135M snapshot not found in ~/.cache/huggingface/hub")
+        snap = resolve_model_path("HuggingFaceTB/SmolLM-135M")
         st = SafetensorsStore.open(snap)
         lcfg = LlamaConfig.from_pretrained(str(snap), local_files_only=True)
         lcfg._attn_implementation = "sdpa"
@@ -135,7 +124,7 @@ def resolve_target(target: str) -> tuple[Any, Any, list[tuple[Any, ...]], dict[s
         return mod, mod, [(x,)], {"kind": "builtin", "source": str(snap)}
 
     if key == "qwen3.5":
-        snap = _hf_snapshot("Qwen/Qwen3.5-2B")
+        snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
         q_st = SafetensorsStore.open(snap) if snap is not None else None
 
         class _Qwen35GatedDeltaNetStep(nn.Module):
@@ -202,9 +191,7 @@ def resolve_target(target: str) -> tuple[Any, Any, list[tuple[Any, ...]], dict[s
         from transformers.models.whisper.configuration_whisper import WhisperConfig
         from transformers.models.whisper.modeling_whisper import WhisperEncoderLayer
 
-        snap = _hf_snapshot("openai/whisper-small")
-        if snap is None:
-            raise FileNotFoundError("Cached openai/whisper-small snapshot not found in ~/.cache/huggingface/hub")
+        snap = resolve_model_path("openai/whisper-small")
         st = SafetensorsStore.open(snap)
         wcfg = WhisperConfig.from_pretrained(str(snap), local_files_only=True)
         wcfg._attn_implementation = "sdpa"
@@ -394,13 +381,7 @@ def verify_target(
             min_cos = min(min_cos, cos)
 
     # Build clean initial step-0 DRAM image for profiler & hardware sanitizer
-    dram0 = bytearray(max(cg.dram_used, 64))
-    for addr, blob in cg.dram_images:
-        dram0[addr : addr + len(blob)] = blob
-    for nm, t in zip(vm._input_names, input_steps[0]):
-        addr, shape, dt = cg.io_addrs[nm]
-        raw = _encode_typed(t.detach().cpu().numpy().reshape(shape), dt)
-        dram0[addr : addr + len(raw)] = raw
+    dram0 = cg.initial_dram(dict(zip(vm._input_names, input_steps[0])))
     out_slices = output_slices_for_graph(cg)
     prof = profile_compiled(vm, input_steps[0], cfg=cfg)
     san = sanitize_program(cg.program, dram0, cfg, output_slices=out_slices)

@@ -12,7 +12,7 @@ import json
 from typing import Any, Sequence
 import numpy as np
 
-from velta.compiler import CompiledGraph, _encode_typed
+from velta.compiler import CompiledGraph
 from velta.isa import Inst
 from velta.kernel import CompiledKernel, _pack_io_value
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim, TraceEvent
@@ -323,18 +323,9 @@ def profile_compiled(
     """Profile a CompiledGraph, CompiledKernel, or VeltaModule cleanly [sim]."""
     if isinstance(compiled, CompiledGraph):
         use_cfg = cfg or compiled.cfg
-        dram = bytearray(max(compiled.dram_used, 64))
-        for addr, blob in compiled.dram_images:
-            dram[addr : addr + len(blob)] = blob
-        if isinstance(inputs, dict):
-            for name, arr in inputs.items():
-                if name not in compiled.io_addrs:
-                    raise KeyError(f"Unknown input {name!r}; known I/O: {sorted(compiled.io_addrs)}")
-                addr, shape, dt = compiled.io_addrs[name]
-                raw = _encode_typed(_to_numpy(arr).reshape(shape), dt)
-                dram[addr : addr + len(raw)] = raw
-        elif inputs is not None:
+        if inputs is not None and not isinstance(inputs, dict):
             raise TypeError("CompiledGraph inputs must be a dict mapping tensor names to arrays")
+        dram = compiled.initial_dram(inputs)
         return profile_program(compiled.program, dram, use_cfg, pc_spans=compiled.pc_spans)
 
     if isinstance(compiled, CompiledKernel):

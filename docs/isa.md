@@ -19,16 +19,24 @@ A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-c
   - `INT8` (`34 B / 32 elems`, `8.50 bpw`): `2B FP16` scale + `32B` signed `INT8 [-127, +127]` (**byte-compatible with GGUF `Q8_0`**).
   - `BF16` (`2 B / elem`, `16.0 bpw`): IEEE round-to-nearest-even `BF16` little-endian `uint16`.
 - **Accumulation & Vector:** `FP32` dot-product accumulation; `BF16` / `FP32` vector & state ops.
-- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM). Hardware profiles: `FPGA_DDR4_CFG` (`256 MAC/cycle`, `64`-lane VEC, `25.6 GB/s` DDR4) and calibrated `RTL_EXACT_CFG` (`32 MAC/cycle`, `8`-lane SIMD VEC, `128`-bit `2`-outstanding AXI4-MM @ `250 MHz`).
+- **v0.1 Tile Working Geometry:** `K_tile=256`, `N_tile=128`, `M_prefill=32` (`178 KB` peak double-buffered working set — fits cleanly in `1 MB` FPGA BRAM/URAM and `2–8 MB` ASIC SRAM).
+
+### Hardware Profiles (`velta/sim.py`)
+
+| Profile | Clock | Peak DRAM BW | MAC / VEC Engine | On-Chip SRAM | Target Role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `EDGE_LPDDR5X_CFG` | `1.0 GHz` | `136.5 GB/s` | `1024 MAC/cyc`, `128`-lane VEC | `4 MB` (`8` banks) | Edge ASIC target (`LPDDR5X`) |
+| `FPGA_DDR4_CFG` | `0.25 GHz` | `25.6 GB/s` | `256 MAC/cyc`, `64`-lane VEC | `1 MB` (`8` banks) | FPGA DDR4 target |
+| `RTL_EXACT_CFG` | `0.25 GHz` | `3.375 GB/s` rd / `1.825 GB/s` wr | `32 MAC/cyc`, `8`-lane SIMD VEC | `1 MB` (`8` banks) | Calibrated `128`-bit `2`-outstanding AXI4-MM RTL |
 
 ## 3. Minimal Instruction Set (16 Opcodes, Fixed 128-Bit Word)
 
 Every instruction is a fixed **16-byte (128-bit) little-endian word** for single-cycle RTL decode:
 
 - **Format A (Compute / Vector / State / Control — opcodes `0x4..0xF`):**
-  `[0] op(4b)|flags(4b)`, `[1] subop(8b)`, `[2..4] dst(24b)`, `[5..7] src0(24b)`, `[8..10] src1(24b)`, `[11..12] dim0(16b)`, `[13..15] dim1(12b)|dim2(12b)`
+  `[0] op[3:0] | flags[7:4]`, `[1] subop(8b)`, `[2..4] dst(24b)`, `[5..7] src0(24b)`, `[8..10] src1(24b)`, `[11..12] dim0(16b)`, `[13..15] dim1[11:0] | dim2[23:12]` (little-endian)
 - **Format B (Async DMA — opcodes `0x0..0x3`):**
-  `[0] op(4b)|flags(4b)`, `[1] slot(4b)|fmt(4b)`, `[2..4] sram_addr(24b)`, `[5..9] dram_addr(40b)`, `[10..12] size(24b)`, `[13..15] stride(24b)`
+  `[0] op[3:0] | flags[7:4]`, `[1] slot[3:0] | fmt[7:4]`, `[2..4] sram_addr(24b)`, `[5..9] dram_addr(40b)`, `[10..12] size(24b)`, `[13..15] stride(24b)` (little-endian)
 
 | Opcode | Category | Instruction | Role |
 | :--- | :--- | :--- | :--- |
@@ -36,9 +44,9 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 | `0x1` | **DMA** | `DMA_LOAD_2D` | Async 2D/strided load (`im2col` for Conv2D/3D, patch extraction) |
 | `0x2` | **DMA** | `DMA_GATHER` | Async indexed gather from DRAM to SRAM (KV-cache, MoE experts) |
 | `0x3` | **DMA** | `DMA_STORE` | Async store from SRAM to DRAM |
-| `0x4` | **Matrix** | `MATMUL_MX4` | Block-scaled 4-bit GEMV / GEMM (`MX4`, or `INT4` with `flags&1`; `FP32` acc) |
-| `0x5` | **Matrix** | `MATMUL_MX8` | Block-scaled 8-bit GEMV / GEMM (`MX8`, or `INT8` with `flags&1`; `FP32` acc) |
-| `0x6` | **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc; `flags&1` = FP32 `src1`, `flags&2` = transpose B `[K,N]` for attention V / state) |
+| `0x4` | **Matrix** | `MATMUL_MX4` | Block-scaled 4-bit GEMV / GEMM (`MX4`, or `INT4` with `flags&1`; `FP32` acc; `flags&4` = `MM_ACCUMULATE`, `flags&8` = `MM_OUT_FP32`) |
+| `0x5` | **Matrix** | `MATMUL_MX8` | Block-scaled 8-bit GEMV / GEMM (`MX8`, or `INT8` with `flags&1`; `FP32` acc; `flags&4` = `MM_ACCUMULATE`, `flags&8` = `MM_OUT_FP32`) |
+| `0x6` | **Matrix** | `MATMUL_BF16` | Native `BF16` GEMV / GEMM (`FP32` acc; `flags&1` = FP32 `src1`, `flags&2` = transpose B `[K,N]` for attention V / state, `flags&4` = `MM_ACCUMULATE`, `flags&8` = `MM_OUT_FP32`) |
 | `0x7` | **Vector** | `VEC_ELEMWISE` | Elementwise `BF16`/`FP32` ops (`ADD, SUB, MUL, SCALE, SILU, GELU, RELU, SIGMOID, EXP, COPY`; `flags[2:0]` = FP32 `dst`/`src1`/`src0`) |
 | `0x8` | **Vector** | `VEC_REDUCE` | Row reductions (`RMSNORM, SOFTMAX, SUM, MAX, MEAN`) |
 | `0x9` | **Vector** | `ROPE` | Rotary positional embedding update in SRAM |

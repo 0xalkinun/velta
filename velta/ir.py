@@ -12,10 +12,35 @@ import json
 import math
 from pathlib import Path
 import struct
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal, overload
 import numpy as np
 
 from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor, bf16_bits_to_fp32
+
+
+@overload
+def resolve_model_path(path_or_repo: str | Path, *, missing_ok: Literal[False] = False) -> Path: ...
+
+
+@overload
+def resolve_model_path(path_or_repo: str | Path, *, missing_ok: Literal[True]) -> Path | None: ...
+
+
+def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) -> Path | None:
+    """Resolve a local model path or cached HuggingFace Hub snapshot directory."""
+    raw = str(path_or_repo)
+    p = Path(raw).expanduser()
+    if p.exists():
+        return p
+    slug = "models--" + raw.replace("/", "--")
+    snaps = Path.home() / ".cache" / "huggingface" / "hub" / slug / "snapshots"
+    if snaps.is_dir():
+        dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
+        if dirs:
+            return dirs[-1]
+    if missing_ok:
+        return None
+    raise FileNotFoundError(f"Model path or cached HF repo not found: {raw}")
 
 
 # ---------------------------------------------------------------------------

@@ -718,6 +718,21 @@ class CompiledGraph:
         for addr, blob in self.dram_images:
             write_fn(addr, blob)
 
+    def initial_dram(self, inputs: dict[str, Any] | None = None) -> bytearray:
+        """Build a fresh DRAM byte image hydrated with weights, constants, and optional inputs."""
+        dram = bytearray(max(self.dram_used, 64))
+        for addr, blob in self.dram_images:
+            dram[addr : addr + len(blob)] = blob
+        if inputs:
+            for name, arr in inputs.items():
+                if name not in self.io_addrs:
+                    raise KeyError(f"Unknown input {name!r}; known I/O: {sorted(self.io_addrs)}")
+                addr, shape, dtype = self.io_addrs[name]
+                a_np = arr.detach().cpu().numpy() if hasattr(arr, "detach") and callable(arr.detach) else np.asarray(arr)
+                raw = _encode_typed(a_np.reshape(shape), dtype)
+                dram[addr : addr + len(raw)] = raw
+        return dram
+
     def execute(
         self,
         backend: VeltaBackend,
