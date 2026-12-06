@@ -7,7 +7,7 @@ and Chrome/Perfetto Trace Event JSON (`chrome://tracing` / ui.perfetto.dev).
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 import json
 from typing import Any, Sequence
 import numpy as np
@@ -18,13 +18,17 @@ from velta.kernel import CompiledKernel, _pack_io_value
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim, TraceEvent
 
 _ENGINE_TIDS: dict[str, int] = {
-    "DMA0": 0,
-    "DMA1": 1,
-    "DMA2": 2,
-    "DMA3": 3,
-    "MAC": 4,
-    "VEC": 5,
-    "WAIT": 6,
+    "DMA0": 0, "DMA1": 1, "DMA2": 2, "DMA3": 3, "MAC": 4, "VEC": 5, "WAIT": 6,
+}
+_ROUND_FIELDS: dict[str, int] = {
+    "time_ms": 6,
+    "dma_pct": 3,
+    "mac_pct": 3,
+    "vec_pct": 3,
+    "overlap_pct": 3,
+    "dram_bw_gbs": 4,
+    "dram_bw_pct_roofline": 3,
+    "energy_mj": 6,
 }
 
 
@@ -80,10 +84,15 @@ class ProfileReport:
         lines = [
             f"Velta Profile {self.tag} | {self.cfg_name}",
             f"  Cycles: {self.cycles:,} ({self.time_ms:.4f} ms @ {self.clock_ghz:g} GHz) | Insts: {self.insts:,}",
-            f"  DMA     {_bar(self.dma_pct)} {self.dma_pct:5.1f}% ({self.dma_cycles:,} cyc)",
-            f"  MAC     {_bar(self.mac_pct)} {self.mac_pct:5.1f}% ({self.mac_cycles:,} cyc)",
-            f"  VEC     {_bar(self.vec_pct)} {self.vec_pct:5.1f}% ({self.vec_cycles:,} cyc)",
-            f"  Overlap {_bar(self.overlap_pct)} {self.overlap_pct:5.1f}% ({self.overlap_cycles:,} cyc)",
+        ]
+        for name, pct, cyc in (
+            ("DMA    ", self.dma_pct, self.dma_cycles),
+            ("MAC    ", self.mac_pct, self.mac_cycles),
+            ("VEC    ", self.vec_pct, self.vec_cycles),
+            ("Overlap", self.overlap_pct, self.overlap_cycles),
+        ):
+            lines.append(f"  {name} {_bar(pct)} {pct:5.1f}% ({cyc:,} cyc)")
+        lines.extend((
             (
                 f"  DRAM: {self.dram_bytes / 1e6:.3f} MB | BW: {self.dram_bw_gbs:.2f} GB/s "
                 f"({self.dram_bw_pct_roofline:.1f}% roofline) | Bank conflicts: {self.bank_conflicts}"
@@ -92,11 +101,13 @@ class ProfileReport:
                 f"  I-Cache: {self.icache_hits:,} hits / {self.icache_misses:,} misses "
                 f"({ic_hit_pct:.1f}% hit) | Energy: {self.energy_mj:.4f} mJ"
             ),
-        ]
+        ))
         shown = self.hotspots[: max(top, 0)]
         if shown:
             lines.append(f"  Top-{len(shown)} Hotspots:")
-            lines.append(f"    {'Label':<28} {'Op':<14} {'Cnt':>5} {'Cycles':>10} {'%Cyc':>6} {'DMA KB':>9} {'MFLOPs':>9} {'Conf':>4}")
+            lines.append(
+                f"    {'Label':<28} {'Op':<14} {'Cnt':>5} {'Cycles':>10} {'%Cyc':>6} {'DMA KB':>9} {'MFLOPs':>9} {'Conf':>4}"
+            )
             lines.append("    " + "-" * 91)
             denom = max(self.cycles, 1)
             for h in shown:
@@ -109,31 +120,16 @@ class ProfileReport:
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "tag": self.tag,
-            "cfg_name": self.cfg_name,
-            "clock_ghz": self.clock_ghz,
-            "cycles": self.cycles,
-            "insts": self.insts,
-            "time_ms": round(self.time_ms, 6),
-            "dma_cycles": self.dma_cycles,
-            "mac_cycles": self.mac_cycles,
-            "vec_cycles": self.vec_cycles,
-            "overlap_cycles": self.overlap_cycles,
-            "dma_pct": round(self.dma_pct, 3),
-            "mac_pct": round(self.mac_pct, 3),
-            "vec_pct": round(self.vec_pct, 3),
-            "overlap_pct": round(self.overlap_pct, 3),
-            "dram_bytes": self.dram_bytes,
-            "dram_bw_gbs": round(self.dram_bw_gbs, 4),
-            "dram_bw_pct_roofline": round(self.dram_bw_pct_roofline, 3),
-            "bank_conflicts": self.bank_conflicts,
-            "icache_hits": self.icache_hits,
-            "icache_misses": self.icache_misses,
-            "energy_mj": round(self.energy_mj, 6),
-            "hotspots": [asdict(h) for h in self.hotspots],
-            "event_count": len(self.events),
-        }
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            if f.name in ("hotspots", "events"):
+                continue
+            val = getattr(self, f.name)
+            ndigits = _ROUND_FIELDS.get(f.name)
+            out[f.name] = round(val, ndigits) if ndigits is not None else val
+        out["hotspots"] = [asdict(h) for h in self.hotspots]
+        out["event_count"] = len(self.events)
+        return out
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)
@@ -143,34 +139,31 @@ class ProfileReport:
         us_per_cyc = 1.0 / (self.clock_ghz * 1000.0) if self.clock_ghz > 0 else 0.001
         trace_events: list[dict[str, Any]] = [
             {"name": "process_name", "ph": "M", "pid": 0, "tid": 0, "args": {"name": f"Velta {self.cfg_name}"}},
+            *(
+                {"name": "thread_name", "ph": "M", "pid": 0, "tid": tid, "args": {"name": eng}}
+                for eng, tid in _ENGINE_TIDS.items()
+            ),
         ]
-        for eng, tid in _ENGINE_TIDS.items():
-            trace_events.append({"name": "thread_name", "ph": "M", "pid": 0, "tid": tid, "args": {"name": eng}})
         for ev in self.events:
-            tid = _ENGINE_TIDS.get(ev.engine, 7)
-            ts = round(ev.start_cyc * us_per_cyc, 6)
-            dur = round(max(ev.end_cyc - ev.start_cyc, 0) * us_per_cyc, 6)
-            trace_events.append(
-                {
-                    "name": ev.label or ev.op,
-                    "cat": ev.engine,
-                    "ph": "X",
-                    "pid": 0,
-                    "tid": tid,
-                    "ts": ts,
-                    "dur": dur,
-                    "args": {
-                        "pc": ev.pc,
-                        "op": ev.op,
-                        "bytes": ev.bytes_moved,
-                        "flops": ev.flops,
-                        "bank_mask": f"0x{ev.bank_mask:x}",
-                        "conflicts": ev.conflicts,
-                        "start_cyc": ev.start_cyc,
-                        "end_cyc": ev.end_cyc,
-                    },
-                }
-            )
+            trace_events.append({
+                "name": ev.label or ev.op,
+                "cat": ev.engine,
+                "ph": "X",
+                "pid": 0,
+                "tid": _ENGINE_TIDS.get(ev.engine, 7),
+                "ts": round(ev.start_cyc * us_per_cyc, 6),
+                "dur": round(max(ev.end_cyc - ev.start_cyc, 0) * us_per_cyc, 6),
+                "args": {
+                    "pc": ev.pc,
+                    "op": ev.op,
+                    "bytes": ev.bytes_moved,
+                    "flops": ev.flops,
+                    "bank_mask": f"0x{ev.bank_mask:x}",
+                    "conflicts": ev.conflicts,
+                    "start_cyc": ev.start_cyc,
+                    "end_cyc": ev.end_cyc,
+                },
+            })
         return {"traceEvents": trace_events, "displayTimeUnit": "ns"}
 
 
@@ -185,11 +178,37 @@ def _resolve_label(
         return label_map[pc]
     if spans:
         idx = bisect_right(span_starts, pc) - 1
-        if idx >= 0:
-            s, e, lbl = spans[idx]
-            if s <= pc < e:
-                return lbl
+        if idx >= 0 and spans[idx][0] <= pc < spans[idx][1]:
+            return spans[idx][2]
     return op
+
+
+def _merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    valid = sorted((s, e) for s, e in spans if e > s)
+    if not valid:
+        return []
+    out = [valid[0]]
+    for s, e in valid[1:]:
+        ps, pe = out[-1]
+        if s <= pe:
+            if e > pe:
+                out[-1] = (ps, e)
+        else:
+            out.append((s, e))
+    return out
+
+
+def _intersect_len(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    i = j = tot = 0
+    while i < len(a) and j < len(b):
+        lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if hi > lo:
+            tot += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return tot
 
 
 def profile_program(
@@ -208,76 +227,29 @@ def profile_program(
 
     sorted_spans = sorted(pc_spans, key=lambda t: t[0])
     span_starts = [t[0] for t in sorted_spans]
-
     labeled: list[TraceEvent] = []
     agg: dict[tuple[str, str], list[int]] = {}
     for ev in raw_trace:
         lbl = ev.label or _resolve_label(ev.pc, ev.op, span_starts, sorted_spans, label_map)
-        lev = TraceEvent(
-            pc=ev.pc,
-            op=ev.op,
-            engine=ev.engine,
-            start_cyc=ev.start_cyc,
-            end_cyc=ev.end_cyc,
-            bytes_moved=ev.bytes_moved,
-            flops=ev.flops,
-            bank_mask=ev.bank_mask,
-            conflicts=ev.conflicts,
-            label=lbl,
-        )
-        labeled.append(lev)
-        dur = max(ev.end_cyc - ev.start_cyc, 0)
-        key = (lbl, ev.op)
-        rec = agg.get(key)
-        dma_b = ev.bytes_moved if ev.engine.startswith("DMA") else 0
-        if rec is None:
-            agg[key] = [1, dur, dma_b, ev.flops, ev.conflicts]
-        else:
-            rec[0] += 1
-            rec[1] += dur
-            rec[2] += dma_b
-            rec[3] += ev.flops
-            rec[4] += ev.conflicts
+        labeled.append(replace(ev, label=lbl))
+        rec = agg.setdefault((lbl, ev.op), [0, 0, 0, 0, 0])
+        rec[0] += 1
+        rec[1] += max(ev.end_cyc - ev.start_cyc, 0)
+        rec[2] += ev.bytes_moved if ev.engine.startswith("DMA") else 0
+        rec[3] += ev.flops
+        rec[4] += ev.conflicts
 
     hotspots = tuple(
         ProfileOpSummary(label=k[0], op=k[1], count=v[0], cycles=v[1], dma_bytes=v[2], flops=v[3], conflicts=v[4])
         for k, v in sorted(agg.items(), key=lambda kv: (-kv[1][1], -kv[1][3], kv[0]))
     )
-    def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        valid = sorted((s, e) for s, e in spans if e > s)
-        if not valid:
-            return []
-        out = [valid[0]]
-        for s, e in valid[1:]:
-            ps, pe = out[-1]
-            if s <= pe:
-                if e > pe:
-                    out[-1] = (ps, e)
-            else:
-                out.append((s, e))
-        return out
-
-    def _ilen(iv: list[tuple[int, int]]) -> int:
-        return sum(e - s for s, e in iv)
-
-    def _xlen(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
-        i = j = tot = 0
-        while i < len(a) and j < len(b):
-            lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
-            if hi > lo:
-                tot += hi - lo
-            if a[i][1] < b[j][1]:
-                i += 1
-            else:
-                j += 1
-        return tot
-
-    dma_u = _merge([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine.startswith("DMA")])
-    mac_u = _merge([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "MAC"])
-    vec_u = _merge([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "VEC"])
-    comp_u = _merge(mac_u + vec_u)
-    dma_cyc, mac_cyc, vec_cyc = _ilen(dma_u), _ilen(mac_u), _ilen(vec_u)
-    ov_cyc = _xlen(dma_u, comp_u)
+    dma_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine.startswith("DMA")])
+    mac_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "MAC"])
+    vec_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "VEC"])
+    dma_cyc = sum(e - s for s, e in dma_u)
+    mac_cyc = sum(e - s for s, e in mac_u)
+    vec_cyc = sum(e - s for s, e in vec_u)
+    ov_cyc = _intersect_len(dma_u, _merge_intervals(mac_u + vec_u))
 
     cyc = st.total_cycles
     pct = (lambda x: 100.0 * x / cyc) if cyc > 0 else (lambda _: 0.0)
@@ -322,14 +294,13 @@ def profile_compiled(
 ) -> ProfileReport:
     """Profile a CompiledGraph, CompiledKernel, or VeltaModule cleanly [sim]."""
     if isinstance(compiled, CompiledGraph):
-        use_cfg = cfg or compiled.cfg
         if inputs is not None and not isinstance(inputs, dict):
             raise TypeError("CompiledGraph inputs must be a dict mapping tensor names to arrays")
-        dram = compiled.initial_dram(inputs)
-        return profile_program(compiled.program, dram, use_cfg, pc_spans=compiled.pc_spans)
+        return profile_program(
+            compiled.program, compiled.initial_dram(inputs), cfg or compiled.cfg, pc_spans=compiled.pc_spans
+        )
 
     if isinstance(compiled, CompiledKernel):
-        use_cfg = cfg or compiled.cfg
         dram = bytearray(max(compiled.dram_used, 64))
         for addr, blob in compiled.dram_images:
             dram[addr : addr + len(blob)] = blob
@@ -340,7 +311,7 @@ def profile_compiled(
                 dram[buf.addr : buf.addr + len(raw)] = raw
         elif inputs is not None:
             raise TypeError("CompiledKernel inputs must be a dict mapping arg names to values")
-        return profile_program(compiled.program, dram, use_cfg)
+        return profile_program(compiled.program, dram, cfg or compiled.cfg)
 
     # Duck-typed VeltaModule (avoids importing torch_frontend / torch)
     if hasattr(compiled, "compiled") and isinstance(compiled.compiled, CompiledGraph):

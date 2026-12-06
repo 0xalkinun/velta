@@ -23,13 +23,15 @@ _VELTA_ERR_TIMEOUT = -4
 _VELTA_ERR_EXEC = -5
 _VELTA_ERR_UNSUPPORTED = -6
 
-_KIND_MAP = {
-    "sim": 0,
-    "verilator": 1,
-    "mmio": 2,
-}
-
+_KIND_MAP = {"sim": 0, "verilator": 1, "mmio": 2}
 _VALID_DRAM_MODES = ("fixed", "ddr4", "lpddr5x")
+_ERR_MAP: dict[int, type[Exception]] = {
+    _VELTA_ERR_INVALID_ARG: ValueError,
+    _VELTA_ERR_IO: OSError,
+    _VELTA_ERR_OOB: MemoryError,
+    _VELTA_ERR_TIMEOUT: TimeoutError,
+    _VELTA_ERR_UNSUPPORTED: NotImplementedError,
+}
 
 
 class _VeltaExecResult(ctypes.Structure):
@@ -51,14 +53,8 @@ class _VeltaExecResult(ctypes.Structure):
 
 
 _SIM_EXEC_CB = ctypes.CFUNCTYPE(
-    ctypes.c_int,
-    ctypes.c_void_p,
-    ctypes.POINTER(ctypes.c_uint8),
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_uint8),
-    ctypes.c_size_t,
-    ctypes.c_uint64,
-    ctypes.POINTER(_VeltaExecResult),
+    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult),
 )
 
 
@@ -79,24 +75,41 @@ class _VeltaOpenOpts(ctypes.Structure):
     ]
 
 
+_API_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
+    "velta_open": ([ctypes.POINTER(_VeltaOpenOpts), ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
+    "velta_write_dram": ([ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_read_dram": ([ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_execute": (
+        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult)],
+        ctypes.c_int,
+    ),
+    "velta_mmio_load_imem": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_dram_ptr": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)], ctypes.POINTER(ctypes.c_uint8)),
+    "velta_last_error": ([ctypes.c_void_p], ctypes.c_char_p),
+    "velta_close": ([ctypes.c_void_p], None),
+}
+
 _LIB_LOCK = threading.Lock()
 _LIB_CACHE: ctypes.CDLL | None = None
 
 
+def _check_u64(val: int, name: str, *, positive: bool = False, overflow_exc: type[Exception] = MemoryError) -> None:
+    if (val <= 0) if positive else (val < 0):
+        raise ValueError(f"{name} must be {'positive' if positive else 'non-negative'} (got {val})")
+    if val >= (1 << 64):
+        raise overflow_exc(f"{name} 0x{val:x} exceeds 64-bit range")
+
+
 def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
     csrc_dir = Path(__file__).resolve().parent / "csrc"
-    so_path = csrc_dir / "libvelta.so"
-    cpp_path = csrc_dir / "libvelta.cpp"
-    h_path = csrc_dir / "velta.h"
-
+    so_path, cpp_path, h_path = csrc_dir / "libvelta.so", csrc_dir / "libvelta.cpp", csrc_dir / "velta.h"
     if not cpp_path.is_file() or not h_path.is_file():
         raise FileNotFoundError(f"libvelta sources not found under {csrc_dir}")
 
     needs_build = rebuild or not so_path.is_file()
     if not needs_build:
         so_mtime = so_path.stat().st_mtime
-        if cpp_path.stat().st_mtime > so_mtime or h_path.stat().st_mtime > so_mtime:
-            needs_build = True
+        needs_build = cpp_path.stat().st_mtime > so_mtime or h_path.stat().st_mtime > so_mtime
 
     if needs_build:
         cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
@@ -104,17 +117,8 @@ def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
             raise RuntimeError("No C++17 compiler found (set CXX or install g++/clang++)")
         tmp_so = csrc_dir / f".libvelta.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.so"
         cmd = [
-            cxx,
-            "-std=c++17",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fPIC",
-            "-shared",
-            "-o",
-            str(tmp_so),
-            str(cpp_path),
+            cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+            "-o", str(tmp_so), str(cpp_path),
         ]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -122,8 +126,7 @@ def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
                 raise RuntimeError(f"Failed to compile libvelta.so ({proc.returncode}): {proc.stderr.strip()}")
             os.replace(tmp_so, so_path)
         finally:
-            if tmp_so.exists():
-                tmp_so.unlink(missing_ok=True)
+            tmp_so.unlink(missing_ok=True)
     return so_path
 
 
@@ -138,52 +141,20 @@ def _load_libvelta(rebuild: bool = False) -> ctypes.CDLL:
     with _LIB_LOCK:
         if _LIB_CACHE is not None and not rebuild:
             return _LIB_CACHE
-        so_path = _ensure_libvelta_locked(rebuild=rebuild)
-        lib = ctypes.CDLL(str(so_path))
-        lib.velta_open.argtypes = [ctypes.POINTER(_VeltaOpenOpts), ctypes.POINTER(ctypes.c_void_p)]
-        lib.velta_open.restype = ctypes.c_int
-        lib.velta_write_dram.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-        lib.velta_write_dram.restype = ctypes.c_int
-        lib.velta_read_dram.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-        lib.velta_read_dram.restype = ctypes.c_int
-        lib.velta_execute.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_uint64,
-            ctypes.POINTER(_VeltaExecResult),
-        ]
-        lib.velta_execute.restype = ctypes.c_int
-        lib.velta_mmio_load_imem.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-        lib.velta_mmio_load_imem.restype = ctypes.c_int
-        lib.velta_dram_ptr.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
-        lib.velta_dram_ptr.restype = ctypes.POINTER(ctypes.c_uint8)
-        lib.velta_last_error.argtypes = [ctypes.c_void_p]
-        lib.velta_last_error.restype = ctypes.c_char_p
-        lib.velta_close.argtypes = [ctypes.c_void_p]
-        lib.velta_close.restype = None
+        lib = ctypes.CDLL(str(_ensure_libvelta_locked(rebuild=rebuild)))
+        for name, (argtypes, restype) in _API_SIGNATURES.items():
+            fn = getattr(lib, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
         _LIB_CACHE = lib
         return lib
 
 
 def _raise_for_status(lib: ctypes.CDLL, ctx: ctypes.c_void_p | None, rc: int, op: str) -> None:
-    detail = ""
-    if ctx:
-        raw = lib.velta_last_error(ctx)
-        if raw:
-            detail = raw.decode("utf-8", errors="replace")
+    raw = lib.velta_last_error(ctx) if ctx else None
+    detail = raw.decode("utf-8", errors="replace") if raw else ""
     msg = f"{op} failed (rc={rc})" + (f": {detail}" if detail else "")
-    if rc == _VELTA_ERR_INVALID_ARG:
-        raise ValueError(msg)
-    if rc == _VELTA_ERR_IO:
-        raise OSError(msg)
-    if rc == _VELTA_ERR_OOB:
-        raise MemoryError(msg)
-    if rc == _VELTA_ERR_TIMEOUT:
-        raise TimeoutError(msg)
-    if rc == _VELTA_ERR_UNSUPPORTED:
-        raise NotImplementedError(msg)
-    raise RuntimeError(msg)
+    raise _ERR_MAP.get(rc, RuntimeError)(msg)
 
 
 class NativeBackend(VeltaBackend):
@@ -220,56 +191,40 @@ class NativeBackend(VeltaBackend):
             if dram_mb <= 0:
                 raise ValueError(f"dram_mb must be positive (got {dram_mb})")
             dram_size = dram_mb * 1024 * 1024
-        if dram_size <= 0:
-            raise ValueError(f"dram_size must be positive (got {dram_size})")
-        if ctrl_size < 0:
-            raise ValueError(f"ctrl_size must be non-negative (got {ctrl_size})")
-        if dram_offset < 0:
-            raise ValueError(f"dram_offset must be non-negative (got {dram_offset})")
-        if dram_size >= (1 << 64) or ctrl_size >= (1 << 64) or dram_offset >= (1 << 64):
-            raise ValueError("MMIO/DRAM size or offset exceeds 64-bit range")
+        _check_u64(dram_size, "dram_size", positive=True, overflow_exc=ValueError)
+        _check_u64(ctrl_size, "ctrl_size", overflow_exc=ValueError)
+        _check_u64(dram_offset, "dram_offset", overflow_exc=ValueError)
         if timeout_ms < 0 or timeout_ms > 0xFFFFFFFF:
             raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
 
         self.kind = kind
         self.cfg = cfg if cfg is not None else (EDGE_LPDDR5X_CFG if kind == "sim" else FPGA_DDR4_CFG)
-        if kind == "sim":
-            self.tag = "[sim]"
-        elif kind == "mmio":
-            self.tag = "[fpga]"
-        else:
+        if kind == "verilator":
             self.tag = "[verilator-axi4]" if dram_mode == "fixed" else f"[verilator-axi4-{dram_mode}]"
+        else:
+            self.tag = "[sim]" if kind == "sim" else "[fpga]"
 
         lib = _load_libvelta()
-        opts = _VeltaOpenOpts()
-        opts.kind = _KIND_MAP[kind]
-        opts.ctrl_path = os.fsencode(ctrl_path) if ctrl_path is not None else None
-        opts.dram_path = os.fsencode(dram_path) if dram_path is not None else None
-        opts.verilator_bin = os.fsencode(verilator_bin) if verilator_bin is not None else None
-        opts.dram_mode = dram_mode.encode("utf-8")
-        opts.clk_mhz = float(clk_mhz)
-        opts.ctrl_size = int(ctrl_size)
-        opts.dram_size = int(dram_size)
-        opts.dram_offset = int(dram_offset)
-        opts.timeout_ms = int(timeout_ms)
+        opts = _VeltaOpenOpts(
+            kind=_KIND_MAP[kind],
+            ctrl_path=os.fsencode(ctrl_path) if ctrl_path is not None else None,
+            dram_path=os.fsencode(dram_path) if dram_path is not None else None,
+            verilator_bin=os.fsencode(verilator_bin) if verilator_bin is not None else None,
+            dram_mode=dram_mode.encode("utf-8"),
+            clk_mhz=float(clk_mhz),
+            ctrl_size=int(ctrl_size),
+            dram_size=int(dram_size),
+            dram_offset=int(dram_offset),
+            timeout_ms=int(timeout_ms),
+        )
 
         if kind == "sim":
             self._sim = TileSim(dram_mb=0, cfg=self.cfg)
             self_ref = weakref.ref(self)
 
-            def _sim_trampoline(
-                _user_data: Any,
-                dram_ptr: Any,
-                c_dram_size: int,
-                prog_ptr: Any,
-                prog_bytes: int,
-                _dram_used: int,
-                res_ptr: Any,
-            ) -> int:
+            def _sim_trampoline(_ud: Any, d_ptr: Any, d_sz: int, p_ptr: Any, p_sz: int, _used: int, r_ptr: Any) -> int:
                 owner = self_ref()
-                if owner is None:
-                    return _VELTA_ERR_EXEC
-                return owner._run_sim_callback(dram_ptr, c_dram_size, prog_ptr, prog_bytes, res_ptr)
+                return _VELTA_ERR_EXEC if owner is None else owner._run_sim_callback(d_ptr, d_sz, p_ptr, p_sz, r_ptr)
 
             self._sim_cb = _SIM_EXEC_CB(_sim_trampoline)
             opts.sim_fn = self._sim_cb
@@ -281,23 +236,16 @@ class NativeBackend(VeltaBackend):
             self._sim_cb = None
             self._sim = None
             _raise_for_status(lib, None, rc, f"velta_open(kind={kind!r})")
-        self._lib = lib
-        self._ctx = ctx
+        self._lib, self._ctx = lib, ctx
 
     def _run_sim_callback(
-        self,
-        dram_ptr: Any,
-        dram_size: int,
-        prog_ptr: Any,
-        prog_bytes: int,
-        res_ptr: Any,
+        self, dram_ptr: Any, dram_size: int, prog_ptr: Any, prog_bytes: int, res_ptr: Any
     ) -> int:
         assert self._sim is not None
         try:
             dram_addr = ctypes.cast(dram_ptr, ctypes.c_void_p).value
             prog_addr = ctypes.cast(prog_ptr, ctypes.c_void_p).value
-            dram_arr = (ctypes.c_uint8 * dram_size).from_address(dram_addr)
-            dram_view = memoryview(dram_arr).cast("B")
+            dram_view = memoryview((ctypes.c_uint8 * dram_size).from_address(dram_addr)).cast("B")
             prog_raw = ctypes.string_at(prog_addr, prog_bytes)
             self._sim.dram = dram_view  # type: ignore[assignment]
             try:
@@ -326,8 +274,7 @@ class NativeBackend(VeltaBackend):
         return self._lib, self._ctx
 
     def close(self) -> None:
-        lib = self._lib
-        ctx = self._ctx
+        lib, ctx = self._lib, self._ctx
         self._ctx = None
         if lib is not None and ctx:
             lib.velta_close(ctx)
@@ -348,29 +295,19 @@ class NativeBackend(VeltaBackend):
             pass
 
     def write_dram(self, addr: int, data: bytes) -> None:
-        if addr < 0:
-            raise ValueError(f"DRAM address must be non-negative (got {addr})")
-        if addr >= (1 << 64):
-            raise MemoryError(f"DRAM address 0x{addr:x} exceeds 64-bit range")
+        _check_u64(addr, "DRAM address")
         lib, ctx = self._require_open()
-        raw = data if isinstance(data, bytes) else bytes(data)
+        raw = bytes(data)
         rc = lib.velta_write_dram(ctx, addr, raw if raw else None, len(raw))
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_write_dram")
 
     def read_dram(self, addr: int, size: int) -> bytes:
-        if addr < 0 or size < 0:
-            raise ValueError(f"DRAM range must be non-negative (got addr={addr}, size={size})")
-        if addr >= (1 << 64) or size >= (1 << 64):
-            raise MemoryError(f"DRAM range exceeds 64-bit range (addr=0x{addr:x}, size={size})")
+        _check_u64(addr, "DRAM address")
+        _check_u64(size, "DRAM size")
         lib, ctx = self._require_open()
-        if size == 0:
-            rc = lib.velta_read_dram(ctx, addr, None, 0)
-            if rc != _VELTA_OK:
-                _raise_for_status(lib, ctx, rc, "velta_read_dram")
-            return b""
         buf = bytearray(size)
-        c_buf = (ctypes.c_uint8 * size).from_buffer(buf)
+        c_buf = (ctypes.c_uint8 * size).from_buffer(buf) if size else None
         rc = lib.velta_read_dram(ctx, addr, c_buf, size)
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_read_dram")
@@ -378,34 +315,28 @@ class NativeBackend(VeltaBackend):
 
     def load_program(self, program: bytes) -> None:
         lib, ctx = self._require_open()
-        raw = program if isinstance(program, bytes) else bytes(program)
+        raw = bytes(program)
         rc = lib.velta_mmio_load_imem(ctx, raw, len(raw))
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_mmio_load_imem")
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
-        if dram_used < 0:
-            raise ValueError(f"dram_used must be non-negative (got {dram_used})")
-        if dram_used >= (1 << 64):
-            raise MemoryError(f"dram_used 0x{dram_used:x} exceeds 64-bit range")
+        _check_u64(dram_used, "dram_used")
         lib, ctx = self._require_open()
-        raw = program if isinstance(program, bytes) else bytes(program)
+        raw = bytes(program)
         c_res = _VeltaExecResult()
         self._cb_exc = None
         rc = lib.velta_execute(ctx, raw, len(raw), dram_used, ctypes.byref(c_res))
         if rc != _VELTA_OK:
             if self._cb_exc is not None:
-                exc = self._cb_exc
-                self._cb_exc = None
+                exc, self._cb_exc = self._cb_exc, None
                 raise exc
             _raise_for_status(lib, ctx, rc, "velta_execute")
 
-        tag = c_res.tag.decode("utf-8", errors="replace") or self.tag
-        rd_bursts = int(c_res.axi_rd_bursts)
-        wr_bursts = int(c_res.axi_wr_bursts)
+        rd_bursts, wr_bursts = int(c_res.axi_rd_bursts), int(c_res.axi_wr_bursts)
         st = self.last_sim_stats if self.kind == "sim" else None
         return ExecResult(
-            tag=tag,
+            tag=c_res.tag.decode("utf-8", errors="replace") or self.tag,
             cycles=int(c_res.cycles),
             insts=int(c_res.insts),
             dma_cycles=int(c_res.dma_cycles),

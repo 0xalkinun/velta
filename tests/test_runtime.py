@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import mmap
+import os
 from pathlib import Path
 import struct
 import tempfile
+import threading
+import time
 import numpy as np
 
 import velta
@@ -16,6 +20,7 @@ from velta.isa import Inst, Op, VecOp, encode_program, wait_comp, wait_dma
 from velta.quant import bf16_round, fp32_to_bf16_bits
 from velta.runtime import (
     FPGAMmioBackend,
+    REG_CTRL,
     REG_CYCLE_COUNT,
     REG_ICACHE_MISSES,
     REG_IMEM_W3,
@@ -29,6 +34,14 @@ from velta.runtime import (
 from velta.sim import FPGA_DDR4_CFG, RTL_EXACT_CFG
 
 
+def _expect(exc_type: type[BaseException], fn) -> None:
+    try:
+        fn()
+    except exc_type:
+        return
+    raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+
+
 def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
     """Verify FPGAMmioBackend register map via mmap file + end-to-end GGUF CompiledTransformer."""
     with tempfile.TemporaryDirectory() as td:
@@ -38,40 +51,70 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
         dram_f = tdp / "dram.bin"
         ctrl_f.write_bytes(b"\x00" * 4096)
         dram_f.write_bytes(b"\x00" * 65536)
-        fpga = FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536)
+        fpga = FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=2000.0)
+        prog = encode_program([Inst(op=Op.WAIT, flags=0), Inst(op=Op.HALT)])
+        stop_ev = threading.Event()
+        mmio_obs = {"resets": 0, "starts": 0}
+
+        def _fpga_mock() -> None:
+            cfd = os.open(str(ctrl_f), os.O_RDWR)
+            cmm = mmap.mmap(cfd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            try:
+                while not stop_ev.is_set():
+                    ctrl = struct.unpack("<I", cmm[REG_CTRL : REG_CTRL + 4])[0]
+                    if ctrl & 0x2:
+                        mmio_obs["resets"] += 1
+                        cmm[REG_CTRL : REG_CTRL + 4] = struct.pack("<I", 0)
+                        cmm[REG_STATUS : REG_STATUS + 4] = struct.pack("<I", 0)
+                    elif ctrl & 0x1:
+                        mmio_obs["starts"] += 1
+                        cmm[REG_CYCLE_COUNT : REG_CYCLE_COUNT + 4] = struct.pack("<I", 12345)
+                        cmm[REG_CTRL : REG_CTRL + 4] = struct.pack("<I", 0)
+                        cmm[REG_STATUS : REG_STATUS + 4] = struct.pack("<I", 1)
+                    time.sleep(0.0005)
+            finally:
+                cmm.close()
+                os.close(cfd)
+
+        th = threading.Thread(target=_fpga_mock, daemon=True)
         try:
-            # Pre-populate STATUS.halted=1 and CYCLE_COUNT=12345 to test execute() readback
+            # Pre-populate STATUS.halted=1 so execute() must complete soft-reset CTRL=0x2->STATUS=0->CTRL=0x1->STATUS=1
             fpga._reg_w(REG_STATUS, 1)
-            fpga._reg_w(REG_CYCLE_COUNT, 12345)
+            th.start()
             payload = b"VeltaFPGA!!"
             fpga.write_dram(64, payload)
             assert fpga.read_dram(64, len(payload)) == payload
-            prog = encode_program([Inst(op=Op.WAIT, flags=0), Inst(op=Op.HALT)])
             res = fpga.execute(prog, 100)  # aligns to 128 (0x80)
             assert res.tag == "[fpga]" and res.cycles == 12345
+            assert mmio_obs["resets"] == 1 and mmio_obs["starts"] == 1
             assert fpga.read_dram(128, len(prog)) == prog
             assert fpga._reg_r(REG_PROG_BASE_LO) == 128
             assert fpga._reg_r(REG_PROG_BASE_HI) == 0
             assert fpga._reg_r(REG_PROG_LEN) == 2
             assert fpga._reg_r(REG_ICACHE_MISSES) == 0
+            stop_ev.set()
+            th.join(timeout=2.0)
+
+            # Verify bounded timeout on both soft-reset (STATUS=1 stuck) and execution (STATUS=0 stuck)
+            fpga._reg_w(REG_STATUS, 1)
+            _expect(TimeoutError, lambda: fpga.execute(prog, 100, timeout_ms=30.0))
+            fpga._reg_w(REG_STATUS, 0)
+            _expect(TimeoutError, lambda: fpga.execute(prog, 100, timeout_ms=30.0))
+            _expect(ValueError, lambda: fpga.execute(prog, 100, timeout_ms=0.0))
+            _expect(ValueError, lambda: FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=-1.0))
 
             # Verify DRAM overflow raises MemoryError
-            try:
-                fpga.execute(prog, 65536)
-                raise AssertionError("Expected MemoryError on DRAM overflow")
-            except MemoryError:
-                pass
+            _expect(MemoryError, lambda: fpga.execute(prog, 65536))
 
             # Verify legacy direct-IMEM load_program() sets REG_PROG_LEN=0 and enforces 4096 ceiling
             fpga.load_program(prog)
             assert fpga._reg_r(REG_PROG_LEN) == 0
             assert fpga._reg_r(REG_IMEM_W3) == struct.unpack("<I", prog[28:32])[0]
-            try:
-                fpga.load_program(b"\x00" * (4097 * 16))
-                raise AssertionError("Expected ValueError on >4096 direct MMIO IMEM load")
-            except ValueError:
-                pass
+            _expect(ValueError, lambda: fpga.load_program(b"\x00" * (4097 * 16)))
         finally:
+            stop_ev.set()
+            if th.is_alive():
+                th.join(timeout=2.0)
             fpga.close()
 
         # 2. Test end-to-end GGUF v3 -> CompiledTransformer -> SimBackend decode

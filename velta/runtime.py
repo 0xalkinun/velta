@@ -9,6 +9,7 @@ Supports three drop-in backends behind one minimal interface:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import mmap
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import numpy as np
 
 from velta.quant import QuantTensor, bf16_bits_to_fp32, fp32_to_bf16_bits, pack_blocks
@@ -67,6 +69,25 @@ def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
     return n_insts
 
 
+def _align_prog_base(dram_used: int, prog_len: int, dram_limit: int | None = None) -> int:
+    prog_base = (dram_used + 63) & ~63
+    end = prog_base + prog_len
+    if dram_limit is not None and end > dram_limit:
+        raise MemoryError(
+            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({dram_limit} bytes)"
+        )
+    if end > DRAM_ADDR_LIMIT:
+        raise ValueError(f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})")
+    return prog_base
+
+
+def _check_timeout_ms(timeout_ms: float) -> float:
+    val = float(timeout_ms)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"timeout_ms must be positive and finite (got {timeout_ms})")
+    return val
+
+
 @dataclass(frozen=True)
 class ExecResult:
     """Provenance-tagged execution telemetry returned by any VeltaBackend."""
@@ -110,10 +131,8 @@ class VeltaBackend:
         return len(raw)
 
     def read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        nbytes = int(np.prod(shape)) * 2
-        raw = self.read_dram(addr, nbytes)
-        bits = np.frombuffer(raw, dtype="<u2").reshape(shape).copy()
-        return bf16_bits_to_fp32(bits)
+        raw = self.read_dram(addr, int(np.prod(shape)) * 2)
+        return bf16_bits_to_fp32(np.frombuffer(raw, dtype="<u2").reshape(shape).copy())
 
     def write_quant(self, addr: int, q: QuantTensor) -> int:
         raw = pack_blocks(q)
@@ -170,27 +189,17 @@ class VerilatorAXIBackend(VeltaBackend):
     _ICACHE_RE = re.compile(r"\bicache_misses=(\d+)")
     _WR_RE = re.compile(r"\bwr_bursts=(\d+)\s+avg_wr_beats=([\d.]+)")
 
-    def __init__(
-        self,
-        axi_bin: str | Path | None = None,
-        *,
-        dram_mb: int = 128,
-        cfg: TileConfig = FPGA_DDR4_CFG,
-    ):
+    def __init__(self, axi_bin: str | Path | None = None, *, dram_mb: int = 128, cfg: TileConfig = FPGA_DDR4_CFG):
         if dram_mb <= 0:
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         self.cfg = cfg
         self.tag = "[verilator-axi4]"
         bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
-        if not bin_path:
+        if not bin_path or not Path(bin_path).is_file():
             raise FileNotFoundError(
-                "Verilator AXI4 binary not specified: pass axi_bin=... or set VELTA_VERILATOR_BIN"
+                f"Verilator AXI4 binary not found: {bin_path!r} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
             )
         self.axi_bin = Path(bin_path)
-        if not self.axi_bin.is_file():
-            raise FileNotFoundError(
-                f"Verilator AXI4 binary not found: {self.axi_bin} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
-            )
         self.dram = bytearray(dram_mb * 1024 * 1024)
 
     def write_dram(self, addr: int, data: bytes) -> None:
@@ -204,11 +213,7 @@ class VerilatorAXIBackend(VeltaBackend):
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
         _check_program(program, max_insts=PROG_LEN_MAX)
         _check_dram_range(0, dram_used, len(self.dram))
-        prog_base = (dram_used + 63) & ~63
-        if prog_base + len(program) > DRAM_ADDR_LIMIT:
-            raise ValueError(
-                f"Program end 0x{prog_base + len(program):x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
-            )
+        _align_prog_base(dram_used, len(program))
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             (tdir / "program.vbin").write_bytes(program)
@@ -219,27 +224,19 @@ class VerilatorAXIBackend(VeltaBackend):
             m = self._TELEM_RE.search(res.stdout)
             if not m:
                 raise RuntimeError(f"Unexpected Verilator AXI4 output: {res.stdout!r}")
-            cyc, insts, dma_c, ov, bursts, avg_b, bc = (
-                int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                int(m.group(4)), int(m.group(5)), float(m.group(6)), int(m.group(7)),
-            )
-            m_ic = self._ICACHE_RE.search(res.stdout)
-            m_wr = self._WR_RE.search(res.stdout)
-            ic_misses = int(m_ic.group(1)) if m_ic else 0
-            wr_bursts = int(m_wr.group(1)) if m_wr else 0
-            wr_avg_b = float(m_wr.group(2)) if m_wr else 0.0
+            m_ic, m_wr = self._ICACHE_RE.search(res.stdout), self._WR_RE.search(res.stdout)
             return ExecResult(
                 tag=self.tag,
-                cycles=cyc,
-                insts=insts,
-                dma_cycles=dma_c,
-                overlap_cycles=ov,
-                bank_conflicts=bc,
-                axi_bursts=bursts,
-                axi_avg_beats=avg_b,
-                icache_misses=ic_misses,
-                axi_wr_bursts=wr_bursts,
-                axi_wr_avg_beats=wr_avg_b,
+                cycles=int(m.group(1)),
+                insts=int(m.group(2)),
+                dma_cycles=int(m.group(3)),
+                overlap_cycles=int(m.group(4)),
+                bank_conflicts=int(m.group(7)),
+                axi_bursts=int(m.group(5)),
+                axi_avg_beats=float(m.group(6)),
+                icache_misses=int(m_ic.group(1)) if m_ic else 0,
+                axi_wr_bursts=int(m_wr.group(1)) if m_wr else 0,
+                axi_wr_avg_beats=float(m_wr.group(2)) if m_wr else 0.0,
             )
 
 
@@ -258,6 +255,7 @@ class FPGAMmioBackend(VeltaBackend):
         ctrl_size: int = 4096,
         dram_size: int = 64 * 1024 * 1024,
         dram_offset: int = 0,
+        timeout_ms: float = 30_000.0,
         cfg: TileConfig = FPGA_DDR4_CFG,
     ):
         if ctrl_size <= 0:
@@ -270,6 +268,7 @@ class FPGAMmioBackend(VeltaBackend):
         self.tag = "[fpga]"
         self._ctrl_size = ctrl_size
         self._dram_size = dram_size
+        self._timeout_ms = _check_timeout_ms(timeout_ms)
         ctrl_fd = dram_fd = -1
         ctrl_mm = dram_mm = None
         try:
@@ -280,19 +279,15 @@ class FPGAMmioBackend(VeltaBackend):
                 dram_fd, dram_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=dram_offset
             )
         except Exception:
-            if dram_mm is not None:
-                dram_mm.close()
-            if ctrl_mm is not None:
-                ctrl_mm.close()
-            if dram_fd >= 0:
-                os.close(dram_fd)
-            if ctrl_fd >= 0:
-                os.close(ctrl_fd)
+            for mm in (dram_mm, ctrl_mm):
+                if mm is not None:
+                    mm.close()
+            for fd in (dram_fd, ctrl_fd):
+                if fd >= 0:
+                    os.close(fd)
             raise
-        self._ctrl_fd = ctrl_fd
-        self._dram_fd = dram_fd
-        self._ctrl_mm = ctrl_mm
-        self._dram_mm = dram_mm
+        self._ctrl_fd, self._dram_fd = ctrl_fd, dram_fd
+        self._ctrl_mm, self._dram_mm = ctrl_mm, dram_mm
 
     def close(self) -> None:
         self._ctrl_mm.close()
@@ -314,6 +309,15 @@ class FPGAMmioBackend(VeltaBackend):
         self._check_reg_offset(off)
         return struct.unpack("<I", self._ctrl_mm[off : off + 4])[0]
 
+    def _wait_status_bit(self, want_set: bool, deadline: float, timeout_msg: str) -> None:
+        spins = 0
+        while bool(self._reg_r(REG_STATUS) & 0x1) != want_set:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(timeout_msg)
+            spins += 1
+            if spins > 1000:
+                time.sleep(0.00005)
+
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_dram_range(addr, len(data), self._dram_size)
         self._dram_mm[addr : addr + len(data)] = data
@@ -326,57 +330,41 @@ class FPGAMmioBackend(VeltaBackend):
         _check_program(program, max_insts=IMEM_MAX_INSTS)
         self._reg_w(REG_PROG_LEN, 0)
         self._reg_w(REG_IMEM_WR_PC, 0)
+        imem_regs = (REG_IMEM_W0, REG_IMEM_W1, REG_IMEM_W2, REG_IMEM_W3)
         for i in range(0, len(program), 16):
-            w0, w1, w2, w3 = struct.unpack("<IIII", program[i : i + 16])
-            self._reg_w(REG_IMEM_W0, w0)
-            self._reg_w(REG_IMEM_W1, w1)
-            self._reg_w(REG_IMEM_W2, w2)
-            self._reg_w(REG_IMEM_W3, w3)
+            for reg, word in zip(imem_regs, struct.unpack("<IIII", program[i : i + 16])):
+                self._reg_w(reg, word)
 
-    def execute(self, program: bytes, dram_used: int) -> ExecResult:
+    def execute(self, program: bytes, dram_used: int, *, timeout_ms: float | None = None) -> ExecResult:
         n_insts = _check_program(program, max_insts=PROG_LEN_MAX)
         _check_dram_range(0, dram_used, self._dram_size)
-        prog_base = (dram_used + 63) & ~63
-        if prog_base + len(program) > self._dram_size:
-            raise MemoryError(
-                f"Program ({len(program)} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({self._dram_size} bytes)"
-            )
-        if prog_base + len(program) > DRAM_ADDR_LIMIT:
-            raise ValueError(
-                f"Program end 0x{prog_base + len(program):x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
-            )
+        prog_base = _align_prog_base(dram_used, len(program), dram_limit=self._dram_size)
+        eff_timeout = self._timeout_ms if timeout_ms is None else _check_timeout_ms(timeout_ms)
+
+        deadline = time.monotonic() + eff_timeout / 1000.0
         self.write_dram(prog_base, program)
         self._reg_w(REG_CTRL, 0x2)  # soft reset tile
+        self._wait_status_bit(False, deadline, "MMIO soft-reset timed out waiting for STATUS.halted to clear")
         self._reg_w(REG_PROG_BASE_LO, prog_base & 0xFFFFFFFF)
         self._reg_w(REG_PROG_BASE_HI, (prog_base >> 32) & 0xFF)
         self._reg_w(REG_PROG_LEN, n_insts)
         self._reg_w(REG_CTRL, 0x1)  # start pulse
-        while (self._reg_r(REG_STATUS) & 0x1) == 0:
-            pass
-        cyc = self._reg_r(REG_CYCLE_COUNT)
-        insts = self._reg_r(REG_INST_COUNT)
-        dma_c = self._reg_r(REG_DMA_BUSY_CYC)
-        mac_c = self._reg_r(REG_MAC_BUSY_CYC)
-        vec_c = self._reg_r(REG_VEC_BUSY_CYC)
-        ov = self._reg_r(REG_OVERLAP_CYC)
-        bc = self._reg_r(REG_BANK_CONFLICTS)
-        beats = self._reg_r(REG_AXI_RD_BEATS)
-        bursts = self._reg_r(REG_AXI_RD_BURSTS)
-        ic_misses = self._reg_r(REG_ICACHE_MISSES)
-        wr_beats = self._reg_r(REG_AXI_WR_BEATS)
-        wr_bursts = self._reg_r(REG_AXI_WR_BURSTS)
+        self._wait_status_bit(True, deadline, "MMIO execution timed out waiting for STATUS.halted")
+
+        beats, bursts = self._reg_r(REG_AXI_RD_BEATS), self._reg_r(REG_AXI_RD_BURSTS)
+        wr_beats, wr_bursts = self._reg_r(REG_AXI_WR_BEATS), self._reg_r(REG_AXI_WR_BURSTS)
         return ExecResult(
             tag=self.tag,
-            cycles=cyc,
-            insts=insts,
-            dma_cycles=dma_c,
-            overlap_cycles=ov,
-            bank_conflicts=bc,
+            cycles=self._reg_r(REG_CYCLE_COUNT),
+            insts=self._reg_r(REG_INST_COUNT),
+            dma_cycles=self._reg_r(REG_DMA_BUSY_CYC),
+            overlap_cycles=self._reg_r(REG_OVERLAP_CYC),
+            bank_conflicts=self._reg_r(REG_BANK_CONFLICTS),
             axi_bursts=bursts,
             axi_avg_beats=(beats / bursts) if bursts else 0.0,
-            mac_cycles=mac_c,
-            vec_cycles=vec_c,
-            icache_misses=ic_misses,
+            mac_cycles=self._reg_r(REG_MAC_BUSY_CYC),
+            vec_cycles=self._reg_r(REG_VEC_BUSY_CYC),
+            icache_misses=self._reg_r(REG_ICACHE_MISSES),
             axi_wr_bursts=wr_bursts,
             axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
         )
