@@ -38,7 +38,7 @@ from velta.isa import (
     wait_dma,
 )
 from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
-from velta.quant import bf16_round, matmul_golden, pack_blocks, quantize
+from velta.quant import bf16_bits_to_fp32, bf16_round, matmul_golden, pack_blocks, quantize
 from velta.runtime import SimBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TileSim
 
@@ -1140,12 +1140,22 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     ], EDGE_LPDDR5X_CFG)
     assert not pr_spill.verified and pr_spill.conflicts[0].kind == "comp_vs_dma" and 4 in pr_spill.conflicts[0].banks
 
-    guard_cfg = TileConfig(sram_kb=16, sram_banks=8)  # 4 activation banks = 8192B -> guard limit 8128B
-    g_guard = IRGraph("guard_tail_overflow")
-    g_guard.mark_output(g_guard.input("x", (1, 4096), "bf16"))  # exact 8192B hits 64B guard tail
+    guard_cfg = TileConfig(sram_kb=16, sram_banks=8)  # 8 banks = 16384B, 4 act banks w/ linear = 8192B
+    g_guard_8 = IRGraph("guard_tail_overflow_8bank")
+    g_guard_8.mark_output(g_guard_8.input("x", (1, 8192), "bf16"))  # exact 16384B hits 64B guard tail
     try:
-        pass_allocate_sram(g_guard, guard_cfg)
-        raise AssertionError("Expected MemoryError when activation fills 64B bank-edge guard tail")
+        pass_allocate_sram(g_guard_8, guard_cfg)
+        raise AssertionError("Expected MemoryError when 8-bank activation fills 64B guard tail")
+    except MemoryError:
+        pass
+
+    g_guard_4 = IRGraph("guard_tail_overflow_4bank")
+    gx4 = g_guard_4.input("x", (1, 4096), "bf16")  # exact 8192B hits 4-bank 64B guard tail when uses_w_pp=True
+    gw4 = g_guard_4.weight("w", np.zeros((32, 4096), dtype=np.float32), fmt="mx4")
+    g_guard_4.mark_output(g_guard_4.linear(gx4, gw4))
+    try:
+        pass_allocate_sram(g_guard_4, guard_cfg)
+        raise AssertionError("Expected MemoryError when 4-bank activation fills 64B bank-edge guard tail")
     except MemoryError:
         pass
 
@@ -1215,6 +1225,398 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
         pass
 
 
+
+def test_dynamic_sram_spilling_dram_states_and_on_demand_consts() -> None:
+    """VEL-25 Slice 1: dynamic 8-bank SRAM, Belady MIN spilling + view safety, layout="dram" states, on-demand consts, FlashAttn."""
+    rng = np.random.default_rng(2501)
+
+    def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
+        af = a.astype(np.float64).ravel()
+        bf = b.astype(np.float64).ravel()
+        return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+    # 1. Dynamic 8-bank SRAM partitioning (no streamed linear weights -> unlocks all 8 banks = 1 MB)
+    # 5 simultaneously live 128 KB BF16 tensors (640 KB > 512 KB) fit with 0 spills & 0 bank conflicts!
+    x_8b = rng.standard_normal((256, 256)).astype(np.float32) * 0.25
+    g_8b = IRGraph("dynamic_8bank_640kb")
+    t_in = g_8b.input("x", (256, 256), "bf16")
+    b0 = g_8b.relu(t_in)
+    b1 = g_8b.silu(t_in)
+    b2 = g_8b.gelu(t_in)
+    b3 = g_8b.sigmoid(t_in)
+    s01 = g_8b.add(b0, b1)
+    s23 = g_8b.add(b2, b3)
+    y_8b = g_8b.add(s01, s23)
+    g_8b.mark_output(y_8b)
+    cg_8b = compile_graph(g_8b, cfg=RTL_EXACT_CFG)
+    assert cg_8b.bank_proof.verified
+    assert cg_8b.sram_alloc.spill_count == 0
+    assert cg_8b.sram_alloc.reload_count == 0
+    assert cg_8b.sram_alloc.peak_bytes > 512 * 1024
+    be_8b = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+    cg_8b.load_into(be_8b)
+    out_8b, res_8b = cg_8b.execute(be_8b, {"x": x_8b})
+    assert res_8b.bank_conflicts == 0
+    xb = bf16_round(x_8b)
+    r_b0 = np.maximum(xb, np.float32(0.0))
+    r_b1 = bf16_round(xb / (np.float32(1.0) + np.exp(-xb)))
+    r_b2 = bf16_round(np.float32(0.5) * xb * (np.float32(1.0) + np.tanh(np.float32(np.sqrt(2.0 / np.pi)) * (xb + np.float32(0.044715) * xb * xb * xb))))
+    r_b3 = bf16_round(np.float32(1.0) / (np.float32(1.0) + np.exp(-xb)))
+    ref_8b = bf16_round(bf16_round(r_b0 + r_b1) + bf16_round(r_b2 + r_b3))
+    cos_8b = _cos_sim(out_8b[y_8b], ref_8b)
+    assert cos_8b > 0.99999, f"Dynamic 8-bank cos={cos_8b}"
+
+    # 2. Deterministic Belady MIN live-range DRAM spilling + view-aliasing safety (>512 KB live w/ linear weights)
+    # 6 simultaneously live 128 KB activations (768 KB > 512 KB act_limit in 1 MB RTL_EXACT_CFG) across residual skip + view!
+    x_sp = rng.standard_normal((1024, 64)).astype(np.float32) * 0.2
+    w_sp = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
+    g_sp = IRGraph("belady_spill_view_768kb")
+    sx = g_sp.input("x", (1024, 64), "bf16")
+    sw = g_sp.weight("w_lin", w_sp, fmt="bf16")
+    h0 = g_sp.linear(sx, sw)
+    h0_view = g_sp.view(h0, (256, 256))
+    t1 = g_sp.relu(h0)
+    t2 = g_sp.silu(h0)
+    t3 = g_sp.sigmoid(h0)
+    t4 = g_sp.add(t1, t2)
+    t5 = g_sp.add(t3, t4)
+    t5_view = g_sp.view(t5, (256, 256))
+    y_sp = g_sp.add(t5_view, h0_view)
+    y_flat = g_sp.view(y_sp, (1024, 64))
+    y_final = g_sp.add(y_flat, sx)
+    g_sp.mark_output(y_final)
+    g_sp.mark_output(h0_view)
+    cg_sp = compile_graph(g_sp, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    assert cg_sp.bank_proof.verified
+    assert cg_sp.sram_alloc.spill_count > 0, f"Expected spill_count > 0, got {cg_sp.sram_alloc.spill_count}"
+    assert cg_sp.sram_alloc.reload_count > 0, f"Expected reload_count > 0, got {cg_sp.sram_alloc.reload_count}"
+    assert len(cg_sp.sram_alloc.spill_tensors) > 0
+    be_sp = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_sp.load_into(be_sp)
+    out_sp, res_sp = cg_sp.execute(be_sp, {"x": x_sp})
+    assert res_sp.bank_conflicts == 0
+    xsb = bf16_round(x_sp)
+    wsb = bf16_round(w_sp)
+    h0_ref = bf16_round(xsb @ wsb.T)
+    t1_ref = np.maximum(h0_ref, np.float32(0.0))
+    t2_ref = bf16_round(h0_ref / (np.float32(1.0) + np.exp(-h0_ref)))
+    t3_ref = bf16_round(np.float32(1.0) / (np.float32(1.0) + np.exp(-h0_ref)))
+    t4_ref = bf16_round(t1_ref + t2_ref)
+    t5_ref = bf16_round(t3_ref + t4_ref)
+    y_sp_ref = bf16_round(t5_ref + h0_ref)
+    y_fin_ref = bf16_round(y_sp_ref + xsb)
+    assert _cos_sim(out_sp[y_final], y_fin_ref) > 0.99999
+    assert _cos_sim(out_sp[h0_view].reshape(1024, 64), h0_ref) > 0.99999
+
+    # 3. layout="dram" streaming states: 2 x 128 KB states used sequentially in 384 KB SRAM across 3 steps,
+    #    including returning AND mutating a layout="dram" state cleanly!
+    tight_cfg = TileConfig(sram_kb=448, sram_banks=8)  # 448 KB SRAM, 3*128 KB fits sequentially, 2*128 KB states + 2*128 KB acts = 512 KB if pinned!
+    s1_init = rng.standard_normal((256, 256)).astype(np.float32) * 0.1
+    s2_init = rng.standard_normal((256, 256)).astype(np.float32) * 0.1
+    g_ds = IRGraph("dram_streaming_states")
+    ds_x = g_ds.input("x", (256, 256), "bf16")
+    st1 = g_ds.state("st1", (256, 256), dtype="bf16", init=s1_init, layout="dram")
+    st2 = g_ds.state("st2", (256, 256), dtype="bf16", init=s2_init, layout="dram")
+    st1_new = g_ds.add(ds_x, st1)
+    g_ds.update_state(st1, st1_new)
+    st2_new = g_ds.add(st1_new, st2)
+    g_ds.update_state(st2, st2_new)
+    g_ds.mark_output(st1)      # Returned AND mutated: must return pre-step st1!
+    g_ds.mark_output(st2_new)  # Returned updated st2
+    cg_ds = compile_graph(g_ds, cfg=tight_cfg)
+    assert cg_ds.bank_proof.verified
+    assert "st1" not in cg_ds.sram_alloc.prologue_tensors
+    assert "st2" not in cg_ds.sram_alloc.prologue_tensors
+    assert any(op.kind == "store_state" for ops in cg_ds.sram_alloc.post_ops.values() for op in ops)
+    be_ds = SimBackend(dram_mb=16, cfg=tight_cfg)
+    cg_ds.load_into(be_ds)
+    ref_s1 = bf16_round(s1_init)
+    ref_s2 = bf16_round(s2_init)
+    for step in range(3):
+        x_step = rng.standard_normal((256, 256)).astype(np.float32) * 0.15
+        outs_step, res_step = cg_ds.execute(be_ds, {"x": x_step})
+        assert res_step.bank_conflicts == 0
+        assert np.array_equal(outs_step[st1], ref_s1), f"Step {step} returned+mutated dram state mismatch"
+        nxt_s1 = bf16_round(bf16_round(x_step) + ref_s1)
+        nxt_s2 = bf16_round(nxt_s1 + ref_s2)
+        assert np.array_equal(outs_step[st2_new], nxt_s2), f"Step {step} updated dram state2 mismatch"
+        ref_s1, ref_s2 = nxt_s1, nxt_s2
+
+    # 4. On-demand small constants: 16-layer RMSNorm chain where total norm weights (16 * 4 KB = 64 KB)
+    #    exceed tight SRAM (64 KB total, 48 KB usable w/o spilling), reusing a single tiny SRAM slot!
+    const_cfg = TileConfig(sram_kb=64, sram_banks=8)
+    x_rn = rng.standard_normal((1, 2048)).astype(np.float32) * 0.3
+    nws = [rng.uniform(0.8, 1.2, size=(2048,)).astype(np.float32) for _ in range(16)]
+    g_rn = IRGraph("ondemand_16L_rmsnorm")
+    cur = g_rn.input("x", (1, 2048), "bf16")
+    for li, nw_arr in enumerate(nws):
+        w_t = g_rn.weight(f"nw_{li}", nw_arr, dtype="bf16")
+        cur = g_rn.rmsnorm(cur, w_t, eps=1e-5)
+    g_rn.mark_output(cur)
+    cg_rn = compile_graph(g_rn, cfg=const_cfg)
+    assert cg_rn.bank_proof.verified
+    assert cg_rn.sram_alloc.spill_count == 0
+    assert cg_rn.sram_alloc.reload_count == 0
+    assert all(f"nw_{li}" not in cg_rn.sram_alloc.prologue_tensors for li in range(16))
+    assert sum(1 for ops in cg_rn.sram_alloc.pre_ops.values() for op in ops if op.kind == "load_const") == 16
+    assert cg_rn.sram_alloc.peak_bytes <= 16 * 1024
+    be_rn = SimBackend(dram_mb=16, cfg=const_cfg)
+    cg_rn.load_into(be_rn)
+    out_rn, res_rn = cg_rn.execute(be_rn, {"x": x_rn})
+    assert res_rn.bank_conflicts == 0
+    ref_rn = bf16_round(x_rn)
+    for nw_arr in nws:
+        nwb = bf16_round(nw_arr)
+        ref_rn = bf16_round(ref_rn * (np.float32(1.0) / np.sqrt(np.mean(ref_rn * ref_rn, axis=-1, keepdims=True) + np.float32(1e-5))) * nwb)
+    assert _cos_sim(out_rn[cur], ref_rn) > 0.9999
+
+    # 5. FlashAttention without global 1-bank penalty: >200 KB activations alongside flash_attn in 1 MB RTL_EXACT_CFG
+    n_h, n_kv, hd, max_ctx, pos = 4, 2, 64, 128, 31
+    q_fa = rng.standard_normal((n_h, hd)).astype(np.float32) * 0.2
+    k_fa = rng.standard_normal((n_kv, hd)).astype(np.float32) * 0.2
+    v_fa = rng.standard_normal((n_kv, hd)).astype(np.float32) * 0.2
+    kc_init = rng.standard_normal((n_kv, max_ctx, hd)).astype(np.float32) * 0.2
+    vc_init = rng.standard_normal((n_kv, max_ctx, hd)).astype(np.float32) * 0.2
+    big_x = rng.standard_normal((256, 512)).astype(np.float32) * 0.2  # 256 KB (> 128 KB single bank!)
+    g_fa = IRGraph("flash_attn_with_256kb_act")
+    big_in = g_fa.input("big", (256, 512), "bf16")
+    big_h = g_fa.relu(big_in)  # 256 KB activation live across flash_attn!
+    fq = g_fa.input("q", (n_h, hd), "bf16")
+    fk = g_fa.input("k", (n_kv, hd), "bf16")
+    fv = g_fa.input("v", (n_kv, hd), "bf16")
+    fkc = g_fa.state("k_cache", (n_kv, max_ctx, hd), dtype="bf16", init=kc_init, layout="dram")
+    fvc = g_fa.state("v_cache", (n_kv, max_ctx, hd), dtype="bf16", init=vc_init, layout="dram")
+    fa_out = g_fa.flash_attn(fq, fk, fv, fkc, fvc, n_heads=n_h, n_kv_heads=n_kv, head_dim=hd, pos=pos, max_ctx=max_ctx)
+    big_out = g_fa.add(big_h, big_in)
+    g_fa.mark_output(fa_out)
+    g_fa.mark_output(big_out)
+    cg_fa = compile_graph(g_fa, cfg=RTL_EXACT_CFG)
+    assert cg_fa.bank_proof.verified
+    be_fa = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_fa.load_into(be_fa)
+    out_fa, res_fa = cg_fa.execute(be_fa, {"big": big_x, "q": q_fa, "k": k_fa, "v": v_fa})
+    assert res_fa.bank_conflicts == 0
+    # Verify exact big_out & FlashAttention golden
+    big_b = bf16_round(big_x)
+    assert np.array_equal(out_fa[big_out], bf16_round(np.maximum(big_b, np.float32(0.0)) + big_b))
+    kc_ref = bf16_round(kc_init).copy()
+    vc_ref = bf16_round(vc_init).copy()
+    kc_ref[:, pos, :] = bf16_round(k_fa)
+    vc_ref[:, pos, :] = bf16_round(v_fa)
+    qb = bf16_round(q_fa)
+    fa_ref = np.zeros((n_h, hd), dtype=np.float32)
+    grp = n_h // n_kv
+    for h in range(n_h):
+        kvh = h // grp
+        sc = (qb[h] @ kc_ref[kvh, : pos + 1].T) / np.float32(np.sqrt(hd))
+        sc = sc - np.max(sc)
+        pr = np.exp(sc)
+        pr = pr / np.sum(pr)
+        fa_ref[h] = pr @ vc_ref[kvh, : pos + 1]
+    assert _cos_sim(out_fa[fa_out], fa_ref) > 0.9999
+
+    # 6. Regression (Fix 1): returned view alias of mutated layout="dram" state (no-spill & with-spill)
+    for use_spill, cfg_v in ((False, RTL_EXACT_CFG), (True, TileConfig(sram_kb=256, sram_banks=8))):
+        st_v_init = rng.standard_normal((128, 128)).astype(np.float32) * 0.2
+        xv_arr = rng.standard_normal((128, 128)).astype(np.float32) * 0.2
+        g_rv = IRGraph("dram_state_returned_view")
+        rv_x = g_rv.input("x", (128, 128), "bf16")
+        rv_st = g_rv.state("st", (128, 128), dtype="bf16", init=st_v_init, layout="dram")
+        rv_view = g_rv.view(rv_st, (64, 256))
+        if use_spill:
+            # Force live pressure exceeding 256 KB so st_new / branches spill before epilogue
+            p0 = g_rv.relu(rv_x)
+            p1 = g_rv.silu(rv_x)
+            p2 = g_rv.sigmoid(rv_x)
+            p3 = g_rv.add(p0, p1)
+            p4 = g_rv.add(p3, p2)
+            rv_new = g_rv.add(p4, rv_st)
+        else:
+            rv_new = g_rv.add(rv_x, rv_st)
+        g_rv.update_state(rv_st, rv_new)
+        g_rv.mark_output(rv_view)
+        g_rv.mark_output(rv_new)
+        cg_rv = compile_graph(g_rv, cfg=cfg_v)
+        assert cg_rv.bank_proof.verified
+        be_rv = SimBackend(dram_mb=16, cfg=cfg_v)
+        cg_rv.load_into(be_rv)
+        out0, res0 = cg_rv.execute(be_rv, {"x": xv_arr})
+        assert res0.bank_conflicts == 0
+        expected_old = bf16_round(st_v_init).reshape(64, 256)
+        assert np.array_equal(out0[rv_view], expected_old), f"Returned view alias clobbered (spill={use_spill})"
+        out1, res1 = cg_rv.execute(be_rv, {"x": xv_arr})
+        assert res1.bank_conflicts == 0
+        assert np.array_equal(out1[rv_view], out0[rv_new].reshape(64, 256))
+
+    # 7. Regression (Fix 2): state shift-register & 2-state swap WAR hazards (dram, tight-SRAM spill swap, & evicted sram)
+    # 7a. Shift-register: st1_new = relu(x) + update_state(st1, st1_new) + update_state(st2, st1) (non-output states!)
+    sr1_0 = rng.standard_normal((64, 64)).astype(np.float32) * 0.25
+    sr2_0 = rng.standard_normal((64, 64)).astype(np.float32) * 0.25
+    sr_x = rng.standard_normal((64, 64)).astype(np.float32) * 0.25
+    g_sr = IRGraph("dram_state_shift_register")
+    sr_in = g_sr.input("x", (64, 64), "bf16")
+    sr_s1 = g_sr.state("st1", (64, 64), dtype="bf16", init=sr1_0, layout="dram")
+    sr_s2 = g_sr.state("st2", (64, 64), dtype="bf16", init=sr2_0, layout="dram")
+    sr_s1_new = g_sr.relu(sr_in)
+    g_sr.update_state(sr_s1, sr_s1_new)
+    g_sr.update_state(sr_s2, sr_s1)
+    g_sr.mark_output(sr_s1_new)
+    cg_sr = compile_graph(g_sr, cfg=RTL_EXACT_CFG)
+    assert cg_sr.bank_proof.verified
+    be_sr = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_sr.load_into(be_sr)
+    _, res_sr = cg_sr.execute(be_sr, {"x": sr_x})
+    assert res_sr.bank_conflicts == 0
+    s1_addr, s1_shp, _ = cg_sr.io_addrs["st1"]
+    s2_addr, s2_shp, _ = cg_sr.io_addrs["st2"]
+    s1_got = bf16_bits_to_fp32(np.frombuffer(be_sr.read_dram(s1_addr, int(np.prod(s1_shp)) * 2), dtype="<u2").reshape(s1_shp).copy())
+    s2_got = bf16_bits_to_fp32(np.frombuffer(be_sr.read_dram(s2_addr, int(np.prod(s2_shp)) * 2), dtype="<u2").reshape(s2_shp).copy())
+    assert np.array_equal(s1_got, np.maximum(bf16_round(sr_x), np.float32(0.0)))
+    assert np.array_equal(s2_got, bf16_round(sr1_0)), "Shift-register st2 clobbered by st1 writeback"
+
+    # 7b. 2-state swap: update_state(st1, st2) + update_state(st2, st1) on layout="dram" (normal & 1-tensor tight SRAM)
+    #     AND on evicted layout="sram" states!
+    for lay_sw, cfg_sw, force_evict in (
+        ("dram", RTL_EXACT_CFG, False),
+        ("dram", TileConfig(sram_kb=16, sram_banks=8), False),  # 16 KB SRAM < 2 * 8 KB states -> forces spill cycle-break!
+        ("sram", TileConfig(sram_kb=32, sram_banks=8), True),   # 32 KB SRAM + 3x8 KB pressure evicts sram states before swap!
+    ):
+        sw1_0 = rng.standard_normal((64, 64)).astype(np.float32) * 0.25  # 8 KB
+        sw2_0 = rng.standard_normal((64, 64)).astype(np.float32) * 0.25  # 8 KB
+        g_sw = IRGraph(f"state_swap_{lay_sw}")
+        sw_s1 = g_sw.state("st1", (64, 64), dtype="bf16", init=sw1_0, layout=lay_sw)
+        sw_s2 = g_sw.state("st2", (64, 64), dtype="bf16", init=sw2_0, layout=lay_sw)
+        x_sw_arr = sr_x if force_evict else sr_x[:1, :]
+        sw_x = g_sw.input("x", x_sw_arr.shape, "bf16")
+        if force_evict:
+            e0 = g_sw.relu(sw_x)
+            e1 = g_sw.silu(sw_x)
+            e2 = g_sw.sigmoid(sw_x)
+            sw_out = g_sw.add(g_sw.add(e0, e1), e2)
+        else:
+            sw_out = g_sw.relu(sw_x)
+        g_sw.update_state(sw_s1, sw_s2)
+        g_sw.update_state(sw_s2, sw_s1)
+        g_sw.mark_output(sw_out)
+        cg_sw = compile_graph(g_sw, cfg=cfg_sw)
+        assert cg_sw.bank_proof.verified
+        if cfg_sw.sram_kb == 16:
+            assert cg_sw.sram_alloc.spill_count > 0
+        be_sw = SimBackend(dram_mb=8, cfg=cfg_sw)
+        cg_sw.load_into(be_sw)
+        _, res_sw = cg_sw.execute(be_sw, {"x": x_sw_arr})
+        assert res_sw.bank_conflicts == 0
+        a1, shp1, _ = cg_sw.io_addrs["st1"]
+        a2, shp2, _ = cg_sw.io_addrs["st2"]
+        g1 = bf16_bits_to_fp32(np.frombuffer(be_sw.read_dram(a1, int(np.prod(shp1)) * 2), dtype="<u2").reshape(shp1).copy())
+        g2 = bf16_bits_to_fp32(np.frombuffer(be_sw.read_dram(a2, int(np.prod(shp2)) * 2), dtype="<u2").reshape(shp2).copy())
+        assert np.array_equal(g1, bf16_round(sw2_0)), f"Swap st1 mismatch ({lay_sw}, force_evict={force_evict})"
+        assert np.array_equal(g2, bf16_round(sw1_0)), f"Swap st2 mismatch ({lay_sw}, force_evict={force_evict})"
+
+    # 8. Regression (Fix 3): conv_step in-place mutation on (a) view of dram state, (b) dram state w/ self update + spill, (c) input + spill
+    c_cs, k_cs = 64, 4  # ws shape (c, 2*k - 1) = (64, 7) -> 896 B
+    cs_x_arr = rng.standard_normal((c_cs,)).astype(np.float32) * 0.2
+    cs_ws_init = rng.standard_normal((c_cs, 2 * k_cs - 1)).astype(np.float32) * 0.2
+    # Compute golden mutated ws and y for conv_step
+    cs_xb = bf16_round(cs_x_arr).reshape(c_cs, 1)
+    cs_ws_flat = bf16_round(cs_ws_init.ravel())
+    cs_w_b = cs_ws_flat[: c_cs * k_cs].reshape(c_cs, k_cs)
+    cs_s_b = cs_ws_flat[c_cs * k_cs :].reshape(c_cs, k_cs - 1)
+    cs_win = np.concatenate([cs_s_b, cs_xb], axis=1)
+    cs_y_ref = bf16_round(np.sum(cs_win * cs_w_b, axis=1))
+    cs_ws_mut_ref = np.concatenate([cs_w_b.ravel(), bf16_round(cs_win[:, 1:]).ravel()]).reshape(c_cs, 2 * k_cs - 1)
+
+    # 8a. conv_step on view of layout="dram" state
+    g_c8a = IRGraph("conv_step_view_dram_state")
+    c8a_x = g_c8a.input("x", (c_cs,), "bf16")
+    c8a_st = g_c8a.state("ws", (c_cs * (2 * k_cs - 1),), dtype="bf16", init=cs_ws_init.ravel(), layout="dram")
+    c8a_v = g_c8a.view(c8a_st, (c_cs, 2 * k_cs - 1))
+    c8a_y = g_c8a.conv_step(c8a_x, c8a_v, k=k_cs)
+    g_c8a.mark_output(c8a_y)
+    cg_c8a = compile_graph(g_c8a, cfg=RTL_EXACT_CFG)
+    assert cg_c8a.bank_proof.verified
+    be_c8a = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_c8a.load_into(be_c8a)
+    o8a, r8a = cg_c8a.execute(be_c8a, {"x": cs_x_arr})
+    assert r8a.bank_conflicts == 0
+    assert _cos_sim(o8a[c8a_y], cs_y_ref) > 0.9999
+    ws_a8, ws_s8, _ = cg_c8a.io_addrs["ws"]
+    ws_got8a = bf16_bits_to_fp32(np.frombuffer(be_c8a.read_dram(ws_a8, int(np.prod(ws_s8)) * 2), dtype="<u2").reshape(c_cs, 2 * k_cs - 1).copy())
+    assert np.array_equal(ws_got8a, cs_ws_mut_ref), "conv_step on view of dram state did not persist mutated state"
+
+    # 8b. conv_step on layout="dram" state with update_state(st, st) + forced spill
+    spill_cs_cfg = TileConfig(sram_kb=24, sram_banks=8)  # 24 KB SRAM, pressure tensors (3 * 8 KB) force ws spill!
+    pad_arr = rng.standard_normal((64, 64)).astype(np.float32) * 0.2
+    g_c8b = IRGraph("conv_step_self_update_spill")
+    c8b_x = g_c8b.input("x", (c_cs,), "bf16")
+    c8b_p = g_c8b.input("pad", (64, 64), "bf16")
+    c8b_st = g_c8b.state("ws", (c_cs, 2 * k_cs - 1), dtype="bf16", init=cs_ws_init, layout="dram")
+    c8b_y = g_c8b.conv_step(c8b_x, c8b_st, k=k_cs)
+    q0 = g_c8b.relu(c8b_p)
+    q1 = g_c8b.silu(c8b_p)
+    q2 = g_c8b.add(q0, q1)
+    g_c8b.update_state(c8b_st, c8b_st)
+    g_c8b.mark_output(c8b_y)
+    g_c8b.mark_output(q2)
+    cg_c8b = compile_graph(g_c8b, cfg=spill_cs_cfg)
+    assert cg_c8b.bank_proof.verified and "ws" in cg_c8b.sram_alloc.spill_tensors
+    be_c8b = SimBackend(dram_mb=8, cfg=spill_cs_cfg)
+    cg_c8b.load_into(be_c8b)
+    _, r8b = cg_c8b.execute(be_c8b, {"x": cs_x_arr, "pad": pad_arr})
+    assert r8b.bank_conflicts == 0
+    ws_a8b, ws_s8b, _ = cg_c8b.io_addrs["ws"]
+    ws_got8b = bf16_bits_to_fp32(np.frombuffer(be_c8b.read_dram(ws_a8b, int(np.prod(ws_s8b)) * 2), dtype="<u2").reshape(ws_s8b).copy())
+    assert np.array_equal(ws_got8b, cs_ws_mut_ref), "conv_step self-updated dram state lost mutation across spill"
+
+    # 8c. conv_step on input tensor + forced spill + relu(ws)
+    g_c8c = IRGraph("conv_step_input_spill_relu")
+    c8c_x = g_c8c.input("x", (c_cs,), "bf16")
+    c8c_p = g_c8c.input("pad", (64, 64), "bf16")
+    c8c_ws = g_c8c.input("ws", (c_cs, 2 * k_cs - 1), "bf16")
+    c8c_y = g_c8c.conv_step(c8c_x, c8c_ws, k=k_cs)
+    p0c = g_c8c.relu(c8c_p)
+    p1c = g_c8c.silu(c8c_p)
+    p2c = g_c8c.add(p0c, p1c)
+    c8c_rel = g_c8c.relu(c8c_ws)
+    g_c8c.mark_output(c8c_y)
+    g_c8c.mark_output(p2c)
+    g_c8c.mark_output(c8c_rel)
+    cg_c8c = compile_graph(g_c8c, cfg=spill_cs_cfg)
+    assert cg_c8c.bank_proof.verified and "ws" in cg_c8c.sram_alloc.spill_tensors
+    be_c8c = SimBackend(dram_mb=8, cfg=spill_cs_cfg)
+    cg_c8c.load_into(be_c8c)
+    o8c, r8c = cg_c8c.execute(be_c8c, {"x": cs_x_arr, "pad": pad_arr, "ws": cs_ws_init})
+    assert r8c.bank_conflicts == 0
+    assert np.array_equal(o8c[c8c_rel], np.maximum(cs_ws_mut_ref, np.float32(0.0))), "conv_step input lost mutation across spill"
+
+    # 9. Regression (Fix 4): tight-SRAM 96 KB in_place_dst on returned+mutated layout="dram" state
+    cfg_96 = TileConfig(sram_kb=96, sram_banks=8)  # 96 KB SRAM -> act_limit = 96 KB - 64B (fits 2 x 32 KB, not 3 x 32 KB!)
+    x96_a = rng.standard_normal((128, 128)).astype(np.float32) * 0.2  # 32 KB
+    x96_b = rng.standard_normal((128, 128)).astype(np.float32) * 0.2  # 32 KB
+    st96_0 = rng.standard_normal((128, 128)).astype(np.float32) * 0.2  # 32 KB
+    g_96 = IRGraph("tight_96kb_inplace_ret_mut_dram_state")
+    t96_a = g_96.input("a", (128, 128), "bf16")
+    t96_b = g_96.input("b", (128, 128), "bf16")
+    st96 = g_96.state("st", (128, 128), dtype="bf16", init=st96_0, layout="dram")
+    h96 = g_96.relu(t96_a)
+    st96_new = g_96.add(h96, t96_b)  # in_place_dst=h96, t96_b dead after add
+    g_96.update_state(st96, st96_new)
+    g_96.mark_output(st96)
+    g_96.mark_output(st96_new)
+    cg_96 = compile_graph(g_96, cfg=cfg_96)
+    assert cg_96.bank_proof.verified
+    be_96 = SimBackend(dram_mb=8, cfg=cfg_96)
+    cg_96.load_into(be_96)
+    o96_0, r96_0 = cg_96.execute(be_96, {"a": x96_a, "b": x96_b})
+    assert r96_0.bank_conflicts == 0
+    exp96_new = bf16_round(np.maximum(bf16_round(x96_a), np.float32(0.0)) + bf16_round(x96_b))
+    assert np.array_equal(o96_0[st96], bf16_round(st96_0))
+    assert np.array_equal(o96_0[st96_new], exp96_new)
+    o96_1, r96_1 = cg_96.execute(be_96, {"a": x96_a, "b": x96_b})
+    assert r96_1.bank_conflicts == 0
+    assert np.array_equal(o96_1[st96], exp96_new)
+
+
 TESTS = (
     test_real_cached_safetensors_ir,
     test_sim_full_real_transformer_layer_bit_exact,
@@ -1229,4 +1631,5 @@ TESTS = (
     test_fpga_1mb_qwen35_and_scheduler_clamping,
     test_scheduler_emit_loop_bit_exact_and_guards,
     test_three_pass_compiler_and_static_bank_proof,
+    test_dynamic_sram_spilling_dram_states_and_on_demand_consts,
 )
