@@ -186,6 +186,11 @@ class SimStats:
         return self.energy_pj / 1e9
 
 
+def _check_bounds(buf_len: int, addr: int, nbytes: int, name: str) -> None:
+    if addr < 0 or nbytes < 0 or addr + nbytes > buf_len:
+        raise IndexError(f"{name} OOB: addr={addr}+{nbytes}/{buf_len}")
+
+
 class TileSim:
     """Single-tile Velta bit-exact functional + cycle-accurate simulator."""
 
@@ -193,6 +198,8 @@ class TileSim:
         self.cfg = cfg or TileConfig(sram_kb=sram_kb or 4096)
         if sram_kb is not None and cfg is not None and cfg.sram_kb != sram_kb:
             self.cfg = TileConfig(**{**cfg.__dict__, "sram_kb": sram_kb})
+        self._sram_banks = self.cfg.sram_banks
+        self._sram_bank_bytes = self.cfg.sram_bank_bytes
         self.dram = bytearray(dram_mb * 1024 * 1024)
         self.sram = bytearray(self.cfg.sram_kb * 1024)
         self.stats = SimStats(cfg=self.cfg)
@@ -205,25 +212,32 @@ class TileSim:
         self._issue_cyc = 0
         self._dma_bus_free = 0
         self._dma_slot_done = [0, 0, 0, 0]
-        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi, slot)
-        self._dma_windows: list[tuple[int, int, int, int, int]] = []
+        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi, slot, bank_mask)
+        self._dma_windows: list[tuple[int, int, int, int, int, int]] = []
         self._mac_free = 0
         self._vec_free = 0
         self._sram_bytes_moved = 0
 
-    def _bank_set(self, addr: int, nbytes: int) -> set[int]:
-        if nbytes <= 0:
-            return set()
-        bsz = self.cfg.sram_bank_bytes
-        return set(range(addr // bsz, (addr + nbytes - 1) // bsz + 1))
+    def _range_bank_mask(self, addr: int, nbytes: int) -> int:
+        if nbytes <= 0 or self._sram_banks <= 0:
+            return 0
+        bsz = self._sram_bank_bytes
+        b0 = addr // bsz
+        b1 = (addr + nbytes - 1) // bsz
+        max_bank = self._sram_banks - 1
+        if b1 < 0 or b0 > max_bank:
+            return 0
+        if b0 < 0:
+            b0 = 0
+        if b1 > max_bank:
+            b1 = max_bank
+        return ((1 << (b1 - b0 + 1)) - 1) << b0
 
     def _bank_mask(self, ranges: list[tuple[int, int]]) -> int:
         mask = 0
         for a, sz in ranges:
-            for b in self._bank_set(a, sz):
-                if 0 <= b < 64:
-                    mask |= 1 << b
-        return mask
+            mask |= self._range_bank_mask(a, sz)
+        return mask & 0xFFFFFFFFFFFFFFFF
 
     def _san_check(self, reads: list[tuple[int, int]], writes: list[tuple[int, int, str]] = ()) -> bool:
         san = self._sanitizer
@@ -247,12 +261,14 @@ class TileSim:
 
     def _check_dma_overlap_and_conflicts(self, c_start: int, c_end: int, read_ranges: list[tuple[int, int]]) -> int:
         """Account DMA-compute overlap cycles and stall DMA on SRAM bank conflicts."""
-        read_banks: set[int] = set()
+        if not self._dma_windows:
+            return 0
+        read_mask = 0
         for a, sz in read_ranges:
-            read_banks |= self._bank_set(a, sz)
+            read_mask |= self._range_bank_mask(a, sz)
         ov_total, bus_cursor, conflicts = 0, 0, 0
-        alive: list[tuple[int, int, int, int, int]] = []
-        for d_s, d_e, s_lo, s_hi, slot in self._dma_windows:
+        alive: list[tuple[int, int, int, int, int, int]] = []
+        for d_s, d_e, s_lo, s_hi, slot, dma_mask in self._dma_windows:
             if bus_cursor > d_s:
                 shift = bus_cursor - d_s
                 d_s += shift
@@ -262,7 +278,7 @@ class TileSim:
             if d_e > c_start:
                 ov = min(c_end, d_e) - max(c_start, d_s)
                 if ov > 0:
-                    if read_banks & self._bank_set(s_lo, s_hi - s_lo):
+                    if read_mask & dma_mask:
                         self.stats.bank_conflicts += 1
                         conflicts += 1
                         if self._sanitizer is not None:
@@ -275,7 +291,7 @@ class TileSim:
                         self.stats.bank_conflict_stall_cycles += stall
                     else:
                         ov_total += ov
-                alive.append((d_s, d_e, s_lo, s_hi, slot))
+                alive.append((d_s, d_e, s_lo, s_hi, slot, dma_mask))
             bus_cursor = max(bus_cursor, d_e)
         self._dma_windows = alive
         self.stats.overlap_cycles += min(ov_total, c_end - c_start)
@@ -284,6 +300,7 @@ class TileSim:
     # --- Memory helpers ---
 
     def dram_write(self, addr: int, data: bytes) -> None:
+        _check_bounds(len(self.dram), addr, len(data), "dram_write")
         self.dram[addr : addr + len(data)] = data
 
     def dram_write_quant(self, addr: int, q: QuantTensor) -> int:
@@ -303,6 +320,7 @@ class TileSim:
 
     def sram_write_bf16(self, addr: int, arr: np.ndarray) -> int:
         raw = np.ascontiguousarray(fp32_to_bf16_bits(arr), dtype="<u2").tobytes()
+        _check_bounds(len(self.sram), addr, len(raw), "sram_write_bf16")
         self.sram[addr : addr + len(raw)] = raw
         return len(raw)
 
@@ -313,6 +331,7 @@ class TileSim:
 
     def sram_write_fp32(self, addr: int, arr: np.ndarray) -> int:
         raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+        _check_bounds(len(self.sram), addr, len(raw), "sram_write_fp32")
         self.sram[addr : addr + len(raw)] = raw
         return len(raw)
 
@@ -436,44 +455,66 @@ class TileSim:
         self._dma_slot_done[s] = end
         self.stats.dma_busy_cycles += dur
         self._sram_bytes_moved += nbytes
-        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes, s))
+        dma_mask = self._range_bank_mask(sram_addr, nbytes)
+        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes, s, dma_mask))
         if self._trace is not None:
-            self._trace.append(TraceEvent(self._cur_pc, self._cur_op, f"DMA{s}", start, end, bytes_moved=nbytes, bank_mask=self._bank_mask([(sram_addr, nbytes)])))
+            self._trace.append(TraceEvent(self._cur_pc, self._cur_op, f"DMA{s}", start, end, bytes_moved=nbytes, bank_mask=dma_mask & 0xFFFFFFFFFFFFFFFF))
 
     def _exec_dma(self, inst: Inst) -> None:
         san = self._sanitizer
+        dram_len, sram_len = len(self.dram), len(self.sram)
         if inst.op == Op.DMA_LOAD:
             n = inst.size
             if san is None:
-                assert inst.dram_addr + n <= len(self.dram) and inst.sram_addr + n <= len(self.sram), f"DMA_LOAD OOB: dram={inst.dram_addr}+{n}/{len(self.dram)} sram={inst.sram_addr}+{n}/{len(self.sram)}"
+                _check_bounds(dram_len, inst.dram_addr, n, "DMA_LOAD DRAM")
+                _check_bounds(sram_len, inst.sram_addr, n, "DMA_LOAD SRAM")
                 self.sram[inst.sram_addr : inst.sram_addr + n] = self.dram[inst.dram_addr : inst.dram_addr + n]
-            elif san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, inst.dram_addr, inst.sram_addr, n, False, len(self.dram), len(self.sram), 0):
+            elif san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, inst.dram_addr, inst.sram_addr, n, False, dram_len, sram_len, 0):
                 self.sram[inst.sram_addr : inst.sram_addr + n] = self.dram[inst.dram_addr : inst.dram_addr + n]
             self.stats.dma_bytes_read += n
             self._schedule_dma(inst.slot, n, inst.sram_addr)
         elif inst.op == Op.DMA_STORE:
             n = inst.size
-            if san is None or san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, inst.dram_addr, inst.sram_addr, n, True, len(self.dram), len(self.sram), 0):
+            if san is None:
+                _check_bounds(dram_len, inst.dram_addr, n, "DMA_STORE DRAM")
+                _check_bounds(sram_len, inst.sram_addr, n, "DMA_STORE SRAM")
+                self.dram[inst.dram_addr : inst.dram_addr + n] = self.sram[inst.sram_addr : inst.sram_addr + n]
+            elif san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, inst.dram_addr, inst.sram_addr, n, True, dram_len, sram_len, 0):
                 self.dram[inst.dram_addr : inst.dram_addr + n] = self.sram[inst.sram_addr : inst.sram_addr + n]
             self.stats.dma_bytes_written += n
             self._schedule_dma(inst.slot, n, inst.sram_addr, is_write=True)
         elif inst.op == Op.DMA_LOAD_2D:
             rows, cols = (inst.size >> 12) & 0xFFF, inst.size & 0xFFF
-            for r in range(rows):
-                d_off, s_off = inst.dram_addr + r * inst.stride, inst.sram_addr + r * cols
-                if san is None or san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, d_off, s_off, cols, False, len(self.dram), len(self.sram), 0):
+            if san is None:
+                _check_bounds(sram_len, inst.sram_addr, rows * cols, "DMA_LOAD_2D SRAM")
+                for r in range(rows):
+                    d_off, s_off = inst.dram_addr + r * inst.stride, inst.sram_addr + r * cols
+                    _check_bounds(dram_len, d_off, cols, "DMA_LOAD_2D DRAM")
                     self.sram[s_off : s_off + cols] = self.dram[d_off : d_off + cols]
+            else:
+                for r in range(rows):
+                    d_off, s_off = inst.dram_addr + r * inst.stride, inst.sram_addr + r * cols
+                    if san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, d_off, s_off, cols, False, dram_len, sram_len, 0):
+                        self.sram[s_off : s_off + cols] = self.dram[d_off : d_off + cols]
             n = rows * cols
             self.stats.dma_bytes_read += n
             extra = max(rows - 1, 0) * (0 if inst.stride == cols else self.cfg.dram_gather_row_cyc // 2)
             self._schedule_dma(inst.slot, n, inst.sram_addr, extra_cyc=extra)
         elif inst.op == Op.DMA_GATHER:
             n_idx, row_bytes = (inst.size >> 12) & 0xFFF, inst.size & 0xFFF
-            if san is None or self._san_check([(inst.stride, n_idx * 4)]):
+            if san is None:
+                _check_bounds(sram_len, inst.stride, n_idx * 4, "DMA_GATHER idx SRAM")
+                _check_bounds(sram_len, inst.sram_addr, n_idx * row_bytes, "DMA_GATHER dst SRAM")
                 indices = np.frombuffer(self.sram, dtype="<u4", count=n_idx, offset=inst.stride)
                 for i, idx in enumerate(indices):
                     d_off, s_off = inst.dram_addr + int(idx) * row_bytes, inst.sram_addr + i * row_bytes
-                    if san is None or san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, d_off, s_off, row_bytes, False, len(self.dram), len(self.sram), 0):
+                    _check_bounds(dram_len, d_off, row_bytes, "DMA_GATHER DRAM")
+                    self.sram[s_off : s_off + row_bytes] = self.dram[d_off : d_off + row_bytes]
+            elif self._san_check([(inst.stride, n_idx * 4)]):
+                indices = np.frombuffer(self.sram, dtype="<u4", count=n_idx, offset=inst.stride)
+                for i, idx in enumerate(indices):
+                    d_off, s_off = inst.dram_addr + int(idx) * row_bytes, inst.sram_addr + i * row_bytes
+                    if san.on_dma(self._cur_pc, self._cur_op, inst.slot & 3, d_off, s_off, row_bytes, False, dram_len, sram_len, 0):
                         self.sram[s_off : s_off + row_bytes] = self.dram[d_off : d_off + row_bytes]
             n = n_idx * row_bytes
             self.stats.dma_bytes_read += n

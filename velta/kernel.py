@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 from typing import Any
+import weakref
 import numpy as np
 
 from velta.compiler import (
@@ -704,6 +705,32 @@ class KernelCtx:
         self._prog.append(Inst(Op.RESIZE_POOL, subop=int(sub), dst=out.addr, src0=x.addr, dim0=h, dim1=w, dim2=factor))
 
 
+_BACKEND_CONST_OWNER: weakref.WeakKeyDictionary[Any, tuple[CompiledKernel, int | None]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_const_owner(backend: Any) -> tuple[CompiledKernel | None, int | None]:
+    try:
+        return _BACKEND_CONST_OWNER.get(backend, (None, None))
+    except TypeError:
+        return (None, None)
+
+
+def _clear_const_owner(backend: Any) -> None:
+    try:
+        _BACKEND_CONST_OWNER.pop(backend, None)
+    except TypeError:
+        pass
+
+
+def _set_const_owner(backend: Any, kernel: CompiledKernel, seq: int | None) -> None:
+    try:
+        _BACKEND_CONST_OWNER[backend] = (kernel, seq)
+    except TypeError:
+        pass
+
+
 @dataclass(frozen=True)
 class CompiledKernel:
     """Verified binary Velta ISA program compiled from a `@velta.kernel` function."""
@@ -723,7 +750,13 @@ class CompiledKernel:
     def to_program(self) -> bytes:
         return self.program
 
-    def run(self, backend: VeltaBackend, **inputs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def run(
+        self,
+        backend: VeltaBackend,
+        *,
+        upload_constants: bool | None = None,
+        **inputs: Any,
+    ) -> tuple[dict[str, np.ndarray], ExecResult]:
         bcfg = getattr(backend, "cfg", None)
         if bcfg is not None and (bcfg.sram_kb, bcfg.sram_banks) != (self.cfg.sram_kb, self.cfg.sram_banks):
             raise ValueError(
@@ -735,13 +768,23 @@ class CompiledKernel:
         missing = [k for k in self._inputs if k not in inputs]
         if missing:
             raise ValueError(f"Missing required input(s): {missing}")
-        for addr, blob in self.dram_images:
-            backend.write_dram(addr, blob)
+        owner, saved_seq = _get_const_owner(backend)
+        cur_seq = getattr(backend, "_dram_write_seq", None)
+        _clear_const_owner(backend)
+        skip_upload = (
+            (upload_constants is False)
+            or (upload_constants is None and owner is self and cur_seq == saved_seq)
+        )
+        if self.dram_images and not skip_upload:
+            for addr, blob in self.dram_images:
+                backend.write_dram(addr, blob)
         for name, val in inputs.items():
             buf = self.args[name]
             _, raw = _pack_io_value(val, buf.dtype, buf.shape, f"Input {name!r}")
             backend.write_dram(buf.addr, raw)
         res = backend.execute(self.program, self.dram_used)
+        if self.dram_images and upload_constants is not False:
+            _set_const_owner(backend, self, getattr(backend, "_dram_write_seq", None))
         out: dict[str, Any] = {}
         for name in self.outputs:
             buf = self.args[name]

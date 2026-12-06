@@ -95,11 +95,7 @@ def _e8m0_from_amax(amax: np.ndarray, max_val: float) -> tuple[np.ndarray, np.nd
 
 def _e8m0_to_scale(exp: np.ndarray) -> np.ndarray:
     """Decode E8M0 exponent bytes to exact float32 power-of-2 scales."""
-    nz = exp > 0
-    out = np.zeros(exp.shape, dtype=np.float32)
-    if np.any(nz):
-        out[nz] = np.ldexp(np.ones(int(np.sum(nz)), dtype=np.float32), exp[nz].astype(np.int32) - E8M0_BIAS)
-    return out
+    return (np.asarray(exp, dtype=np.uint32) << np.uint32(23)).view(np.float32)
 
 
 def _encode_fp4_e2m1(blocks: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -243,9 +239,14 @@ def pack_blocks(q: QuantTensor) -> bytes:
     if q.fmt == "bf16":
         return np.ascontiguousarray(q.data, dtype="<u2").tobytes()
     assert q.scales is not None
-    scale_bytes = np.ascontiguousarray(q.scales).view(np.uint8).reshape(-1, q.scales.dtype.itemsize)
-    data_bytes = np.ascontiguousarray(q.data, dtype=np.uint8).reshape(scale_bytes.shape[0], -1)
-    return np.ascontiguousarray(np.concatenate([scale_bytes, data_bytes], axis=1)).tobytes()
+    scale_itemsize = q.scales.dtype.itemsize
+    scale_bytes = np.ascontiguousarray(q.scales).view(np.uint8).reshape(-1, scale_itemsize)
+    n_blocks = scale_bytes.shape[0]
+    data_bytes = np.ascontiguousarray(q.data, dtype=np.uint8).reshape(n_blocks, -1)
+    out = np.empty((n_blocks, scale_itemsize + data_bytes.shape[1]), dtype=np.uint8)
+    out[:, :scale_itemsize] = scale_bytes
+    out[:, scale_itemsize:] = data_bytes
+    return out.tobytes()
 
 
 def unpack_blocks(raw: bytes | memoryview, fmt: str, shape: tuple[int, ...], group_size: int = GROUP_SIZE) -> QuantTensor:
@@ -261,11 +262,7 @@ def unpack_blocks(raw: bytes | memoryview, fmt: str, shape: tuple[int, ...], gro
     buf = np.frombuffer(raw, dtype=np.uint8, count=n_blocks * block_bytes).reshape(n_blocks, block_bytes)
 
     scale_shape = (*shape[:-1], shape[-1] // group_size)
-    scale_raw = np.ascontiguousarray(buf[:, :scale_itemsize])
-    scales = (
-        scale_raw.reshape(scale_shape).copy()
-        if scale_itemsize == 1
-        else scale_raw.view("<f2").reshape(scale_shape).copy()
-    )
-    data = np.ascontiguousarray(buf[:, scale_itemsize:]).reshape(*scale_shape, data_per_block).copy()
+    scale_raw = buf[:, :scale_itemsize].copy()
+    scales = scale_raw.reshape(scale_shape) if scale_itemsize == 1 else scale_raw.view("<f2").reshape(scale_shape)
+    data = buf[:, scale_itemsize:].copy().reshape(*scale_shape, data_per_block)
     return QuantTensor(fmt, shape, data, scales, group_size=group_size)

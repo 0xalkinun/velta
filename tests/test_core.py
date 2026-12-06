@@ -22,7 +22,7 @@ from velta.compile import (
     emit_tiled_flash_attention,
     flash_attn_tile_size,
 )
-from velta.ir import GGUFStore, SafetensorsStore
+from velta.weights import GGUFStore, SafetensorsStore
 from velta.isa import (
     FmtCode,
     Inst,
@@ -318,6 +318,69 @@ def test_sim_dma_state_pool_and_loop() -> None:
     # Verify MAXPOOL + DMA_STORE bit-exact
     pool_ref = bf16_round(img.reshape(2, 2, 2, 2).max(axis=(1, 3)))
     assert np.array_equal(sim.dram_read_bf16(0x1000, (2, 2)), pool_ref)
+
+    # Strict DMA OOB bounds checks when sanitizer is None (must raise and never grow dram/sram)
+    def _assert_dma_oob(bad_inst: Inst, label: str, setup_fn=None) -> None:
+        s = TileSim(dram_mb=1, sram_kb=64)
+        dram_len0, sram_len0 = len(s.dram), len(s.sram)
+        if setup_fn is not None:
+            setup_fn(s)
+        try:
+            s.run([bad_inst, Inst(op=Op.HALT)])
+        except IndexError:
+            pass
+        else:
+            raise AssertionError(f"Expected IndexError for {label}")
+        assert len(s.dram) == dram_len0, f"{label} grew DRAM: {len(s.dram)} != {dram_len0}"
+        assert len(s.sram) == sram_len0, f"{label} grew SRAM: {len(s.sram)} != {sram_len0}"
+
+    d_lim = 1024 * 1024
+    s_lim = 64 * 1024
+    _assert_dma_oob(Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=d_lim - 8, size=16), "DMA_LOAD DRAM OOB")
+    _assert_dma_oob(Inst(op=Op.DMA_LOAD, slot=0, sram_addr=s_lim - 8, dram_addr=0, size=16), "DMA_LOAD SRAM OOB")
+    _assert_dma_oob(Inst(op=Op.DMA_STORE, slot=0, sram_addr=0, dram_addr=d_lim - 8, size=16), "DMA_STORE DRAM OOB")
+    _assert_dma_oob(Inst(op=Op.DMA_STORE, slot=0, sram_addr=s_lim - 8, dram_addr=0, size=16), "DMA_STORE SRAM OOB")
+    _assert_dma_oob(
+        Inst(op=Op.DMA_LOAD_2D, slot=0, sram_addr=0, dram_addr=d_lim - 16, size=(4 << 12) | 8, stride=16),
+        "DMA_LOAD_2D DRAM OOB",
+    )
+    _assert_dma_oob(
+        Inst(op=Op.DMA_LOAD_2D, slot=0, sram_addr=s_lim - 16, dram_addr=0, size=(4 << 12) | 8, stride=16),
+        "DMA_LOAD_2D SRAM OOB",
+    )
+    _assert_dma_oob(
+        Inst(op=Op.DMA_GATHER, slot=0, sram_addr=0, dram_addr=0, size=(4 << 12) | 16, stride=s_lim - 8),
+        "DMA_GATHER idx SRAM OOB",
+    )
+    _assert_dma_oob(
+        Inst(op=Op.DMA_GATHER, slot=0, sram_addr=0, dram_addr=0, size=(2 << 12) | 16, stride=0x100),
+        "DMA_GATHER DRAM row OOB",
+        setup_fn=lambda s: s.sram.__setitem__(
+            slice(0x100, 0x108), np.array([0, d_lim // 16], dtype="<u4").tobytes()
+        ),
+    )
+    _assert_dma_oob(
+        Inst(op=Op.DMA_GATHER, slot=0, sram_addr=s_lim - 16, dram_addr=0, size=(2 << 12) | 16, stride=0x100),
+        "DMA_GATHER dst SRAM OOB",
+        setup_fn=lambda s: s.sram.__setitem__(
+            slice(0x100, 0x108), np.array([0, 1], dtype="<u4").tobytes()
+        ),
+    )
+
+    # DynamicSanitizer must capture huge OOB SRAM addresses without MemoryError in bitmask math
+    from velta.sanitizer import DynamicSanitizer
+    for huge_addr in (0xFFFF_FFF0, 1 << 60):
+        s_san = TileSim(dram_mb=1, sram_kb=64)
+        dyn = DynamicSanitizer(s_san.cfg)
+        s_san.run(
+            [
+                Inst(op=Op.DMA_LOAD, slot=0, sram_addr=huge_addr, dram_addr=0, size=16),
+                Inst(op=Op.HALT),
+            ],
+            sanitizer=dyn,
+        )
+        assert dyn.oob_count >= 1
+        assert any(f.kind == "sram_oob" for f in dyn.findings), f"Missing sram_oob for addr={huge_addr:#x}"
 
 
 def test_cosim_bundle_export_and_verify() -> None:

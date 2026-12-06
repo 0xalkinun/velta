@@ -15,7 +15,8 @@ import velta
 from tests import ROOT
 from velta.compile import CompiledTransformer
 from velta.compiler import compile_graph
-from velta.ir import GGUFStore, IRGraph
+from velta.ir import IRGraph
+from velta.weights import GGUFStore
 from velta.isa import Inst, Op, VecOp, encode_program, wait_comp, wait_dma
 from velta.quant import bf16_round, fp32_to_bf16_bits
 from velta.runtime import (

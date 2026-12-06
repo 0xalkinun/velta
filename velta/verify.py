@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import CompiledGraph, _encode_typed
-from velta.ir import SafetensorsStore, resolve_model_path
+from velta.weights import SafetensorsStore, resolve_model_path
 from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import VerilatorAXIBackend

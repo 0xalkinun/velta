@@ -150,10 +150,12 @@ class SimBackend(VeltaBackend):
         self.tag = "[sim]"
         self.sim = TileSim(dram_mb=dram_mb, cfg=cfg)
         self.last_sim_stats = None
+        self._dram_write_seq = 0
 
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_dram_range(addr, len(data), len(self.sim.dram))
         self.sim.dram_write(addr, data)
+        self._dram_write_seq += 1
 
     def read_dram(self, addr: int, size: int) -> bytes:
         _check_dram_range(addr, size, len(self.sim.dram))
@@ -201,10 +203,12 @@ class VerilatorAXIBackend(VeltaBackend):
             )
         self.axi_bin = Path(bin_path)
         self.dram = bytearray(dram_mb * 1024 * 1024)
+        self._dram_write_seq = 0
 
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_dram_range(addr, len(data), len(self.dram))
         self.dram[addr : addr + len(data)] = data
+        self._dram_write_seq += 1
 
     def read_dram(self, addr: int, size: int) -> bytes:
         _check_dram_range(addr, size, len(self.dram))
@@ -288,6 +292,7 @@ class FPGAMmioBackend(VeltaBackend):
             raise
         self._ctrl_fd, self._dram_fd = ctrl_fd, dram_fd
         self._ctrl_mm, self._dram_mm = ctrl_mm, dram_mm
+        self._dram_write_seq = 0
 
     def close(self) -> None:
         self._ctrl_mm.close()
@@ -321,6 +326,7 @@ class FPGAMmioBackend(VeltaBackend):
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_dram_range(addr, len(data), self._dram_size)
         self._dram_mm[addr : addr + len(data)] = data
+        self._dram_write_seq += 1
 
     def read_dram(self, addr: int, size: int) -> bytes:
         _check_dram_range(addr, size, self._dram_size)

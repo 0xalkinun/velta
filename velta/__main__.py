@@ -11,7 +11,7 @@ import numpy as np
 
 from velta import __version__
 from velta.models import CompiledHybridModel, CompiledTransformer
-from velta.ir import GGUFStore, SafetensorsStore, resolve_model_path
+from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend

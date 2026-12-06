@@ -237,6 +237,7 @@ class NativeBackend(VeltaBackend):
             self._sim = None
             _raise_for_status(lib, None, rc, f"velta_open(kind={kind!r})")
         self._lib, self._ctx = lib, ctx
+        self._dram_write_seq = 0
 
     def _run_sim_callback(
         self, dram_ptr: Any, dram_size: int, prog_ptr: Any, prog_bytes: int, res_ptr: Any
@@ -301,6 +302,7 @@ class NativeBackend(VeltaBackend):
         rc = lib.velta_write_dram(ctx, addr, raw if raw else None, len(raw))
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_write_dram")
+        self._dram_write_seq += 1
 
     def read_dram(self, addr: int, size: int) -> bytes:
         _check_u64(addr, "DRAM address")

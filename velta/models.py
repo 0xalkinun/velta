@@ -12,7 +12,8 @@ import math
 import numpy as np
 
 from velta.compiler import verify_program_zero_bank_conflicts
-from velta.ir import GGUFStore, SafetensorsStore, default_weight_fmt
+from velta.ir import default_weight_fmt
+from velta.weights import GGUFStore, SafetensorsStore
 from velta.isa import (
     FMT_TO_CODE,
     Inst,

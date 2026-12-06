@@ -24,7 +24,8 @@ from velta.compiler import (
     pass_fuse_and_quantize,
     verify_program_zero_bank_conflicts,
 )
-from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, SafetensorsStore
+from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph
+from velta.weights import SafetensorsStore
 from velta.isa import (
     FmtCode,
     Inst,

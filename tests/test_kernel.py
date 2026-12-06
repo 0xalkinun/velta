@@ -544,6 +544,165 @@ def test_velta_kernel_dsl() -> None:
 
     _expect(ValueError, lambda: bad_arg_nonstr.compile())
 
+    # 6. CompiledKernel static dram_images upload caching (upload once per backend, upload_constants override)
+    c_bias = bf16_round(np.arange(1, 33, dtype=np.float32) * 0.25)
+
+    @velta.kernel
+    def add_const_k(k: velta.KernelCtx) -> None:
+        x_d = k.arg("x", (32,), "bf16")
+        b_d = k.const(c_bias, "bf16")
+        y_d = k.arg("y", (32,), "bf16", output=True)
+        sx = k.sram((32,), "bf16", bank=0)
+        sb = k.sram((32,), "bf16", bank=1)
+        sy = k.sram((32,), "bf16", bank=2)
+        k.load(sx, x_d, slot=0)
+        k.load(sb, b_d, slot=1)
+        k.wait_dma()
+        k.add(sx, sb, sy)
+        k.wait_comp()
+        k.store(y_d, sy, slot=0)
+        k.wait_dma()
+
+    ck_const = add_const_k.compile(cfg=EDGE_LPDDR5X_CFG)
+    assert len(ck_const.dram_images) == 1
+    const_addr = ck_const.dram_images[0][0]
+
+    class _SpyBackend:
+        def __init__(self, inner: SimBackend) -> None:
+            self._inner = inner
+            self.cfg = inner.cfg
+            self.writes: list[tuple[int, int]] = []
+
+        def write_dram(self, addr: int, data: bytes) -> None:
+            self.writes.append((addr, len(data)))
+            self._inner.write_dram(addr, data)
+
+        def read_dram(self, addr: int, size: int) -> bytes:
+            return self._inner.read_dram(addr, size)
+
+        def execute(self, program: bytes, dram_used: int):
+            return self._inner.execute(program, dram_used)
+
+    spy = _SpyBackend(SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG))
+    x1 = bf16_round(np.ones((32,), dtype=np.float32))
+    x2 = bf16_round(np.full((32,), 2.0, dtype=np.float32))
+    out1, _ = ck_const.run(spy, x=x1)
+    assert np.array_equal(out1["y"], bf16_round(x1 + c_bias))
+    assert sum(1 for a, _ in spy.writes if a == const_addr) == 1
+
+    # Second run on same backend skips static dram_images upload
+    spy.writes.clear()
+    out2, _ = ck_const.run(spy, x=x2)
+    assert np.array_equal(out2["y"], bf16_round(x2 + c_bias))
+    assert sum(1 for a, _ in spy.writes if a == const_addr) == 0
+
+    # Explicit upload_constants=True forces re-upload
+    spy.writes.clear()
+    out3, _ = ck_const.run(spy, upload_constants=True, x=x1)
+    assert np.array_equal(out3["y"], bf16_round(x1 + c_bias))
+    assert sum(1 for a, _ in spy.writes if a == const_addr) == 1
+
+    # Explicit upload_constants=False skips upload even on a fresh backend
+    spy_fresh = _SpyBackend(SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG))
+    ck_const.run(spy_fresh, upload_constants=False, x=x1)
+    assert sum(1 for a, _ in spy_fresh.writes if a == const_addr) == 0
+
+    # Non-weakrefable custom backend falls back gracefully without raising TypeError
+    class _NoWeakRefBackend:
+        __slots__ = ("_inner", "cfg", "const_writes")
+
+        def __init__(self, inner: SimBackend) -> None:
+            self._inner = inner
+            self.cfg = inner.cfg
+            self.const_writes = 0
+
+        def write_dram(self, addr: int, data: bytes) -> None:
+            if addr == const_addr:
+                self.const_writes += 1
+            self._inner.write_dram(addr, data)
+
+        def read_dram(self, addr: int, size: int) -> bytes:
+            return self._inner.read_dram(addr, size)
+
+        def execute(self, program: bytes, dram_used: int):
+            return self._inner.execute(program, dram_used)
+
+    nw_be = _NoWeakRefBackend(SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG))
+    out_nw1, _ = ck_const.run(nw_be, x=x1)
+    out_nw2, _ = ck_const.run(nw_be, x=x2)
+    assert np.array_equal(out_nw1["y"], bf16_round(x1 + c_bias))
+    assert np.array_equal(out_nw2["y"], bf16_round(x2 + c_bias))
+    assert nw_be.const_writes == 2
+
+    # Cross-kernel and external write_dram invalidation on a shared SimBackend
+    def _make_add_const(val: float):
+        c_vec = bf16_round(np.full((32,), val, dtype=np.float32))
+
+        @velta.kernel
+        def _k(k: velta.KernelCtx) -> None:
+            x_d = k.arg("x", (32,), "bf16")
+            b_d = k.const(c_vec, "bf16")
+            y_d = k.arg("y", (32,), "bf16", output=True)
+            sx = k.sram((32,), "bf16", bank=0)
+            sb = k.sram((32,), "bf16", bank=1)
+            sy = k.sram((32,), "bf16", bank=2)
+            k.load(sx, x_d, slot=0)
+            k.load(sb, b_d, slot=1)
+            k.wait_dma()
+            k.add(sx, sb, sy)
+            k.wait_comp()
+            k.store(y_d, sy, slot=0)
+            k.wait_dma()
+
+        return _k.compile(cfg=EDGE_LPDDR5X_CFG)
+
+    @velta.kernel
+    def _no_const_k(k: velta.KernelCtx) -> None:
+        a_d = k.arg("a", (32,), "bf16")
+        b_d = k.arg("b", (32,), "bf16")
+        y_d = k.arg("y", (32,), "bf16", output=True)
+        sa = k.sram((32,), "bf16", bank=0)
+        sb = k.sram((32,), "bf16", bank=1)
+        sy = k.sram((32,), "bf16", bank=2)
+        k.load(sa, a_d, slot=0)
+        k.load(sb, b_d, slot=1)
+        k.wait_dma()
+        k.add(sa, sb, sy)
+        k.wait_comp()
+        k.store(y_d, sy, slot=0)
+        k.wait_dma()
+
+    ck_a = _make_add_const(10.0)
+    ck_b = _make_add_const(99.0)
+    ck_c = _no_const_k.compile(cfg=EDGE_LPDDR5X_CFG)
+    assert len(ck_c.dram_images) == 0
+
+    shared_be = SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG)
+    ones32 = bf16_round(np.ones((32,), dtype=np.float32))
+    exp_11 = bf16_round(np.full((32,), 11.0, dtype=np.float32))
+    exp_100 = bf16_round(np.full((32,), 100.0, dtype=np.float32))
+
+    # Scenario 1: ckA(const=10.0) -> ckB(const=99.0) -> ckA on same SimBackend
+    out_a1, _ = ck_a.run(shared_be, x=ones32)
+    assert np.array_equal(out_a1["y"], exp_11)
+    out_b1, _ = ck_b.run(shared_be, x=ones32)
+    assert np.array_equal(out_b1["y"], exp_100)
+    out_a2, _ = ck_a.run(shared_be, x=ones32)
+    assert np.array_equal(out_a2["y"], exp_11)
+
+    # Scenario 2: ckA(const=10.0) -> ckC_no_const(arg=77.0) -> ckA on same SimBackend
+    v77 = bf16_round(np.full((32,), 77.0, dtype=np.float32))
+    out_c1, _ = ck_c.run(shared_be, a=v77, b=ones32)
+    assert np.array_equal(out_c1["y"], bf16_round(v77 + ones32))
+    out_a3, _ = ck_a.run(shared_be, x=ones32)
+    assert np.array_equal(out_a3["y"], exp_11)
+
+    # Scenario 3: ckA(const=10.0) -> external write_dram(const_addr, zeros) -> ckA
+    a_const_addr, a_const_blob = ck_a.dram_images[0]
+    shared_be.write_dram(a_const_addr, bytes(len(a_const_blob)))
+    out_a4, _ = ck_a.run(shared_be, x=ones32)
+    assert np.array_equal(out_a4["y"], exp_11)
+
 
 TESTS = (
     test_velta_kernel_dsl,

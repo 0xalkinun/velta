@@ -29,7 +29,7 @@ from velta.compile import (
     wait_dma,
 )
 from velta.hybrid import CompiledHybridModel
-from velta.ir import SafetensorsStore
+from velta.weights import SafetensorsStore
 from velta.isa import FMT_TO_CODE, Inst, Op, encode_program
 from velta.quant import bf16_round, pack_blocks, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
