@@ -12,6 +12,7 @@ from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
 from velta.kernel import CompiledKernel, DramBuf, KernelCtx, SramBuf, kernel
 from velta.native import NativeBackend, ensure_libvelta
 from velta.profiler import ProfileOpSummary, ProfileReport, profile_compiled, profile_program
+from velta.runtime import FPGAMmioBackend, SimBackend, VerilatorAXIBackend
 from velta.sanitizer import (
     DynamicSanitizer,
     SanitizerFinding,
@@ -19,7 +20,7 @@ from velta.sanitizer import (
     sanitize_program,
     sanitize_static,
 )
-from velta.sim import TraceEvent
+from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TraceEvent
 from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_target
 
 __version__ = "0.1.0"
@@ -41,37 +42,31 @@ def torch_backend(*args, **kwargs):
 
 __all__ = [
     "__version__",
-    "BUILTIN_TARGETS",
-    "CANONICAL_OPS",
-    "FUSED_OPS",
-    "IRGraph",
-    "IRNode",
-    "TensorSpec",
-    "BankConflictProof",
-    "CompiledGraph",
+    "compile",
+    "torch_backend",
+    "kernel",
+    "KernelCtx",
     "CompiledKernel",
     "DramBuf",
-    "DynamicSanitizer",
-    "KernelCtx",
-    "NativeBackend",
-    "ProfileOpSummary",
-    "ProfileReport",
-    "SanitizerFinding",
-    "SanitizerReport",
     "SramBuf",
-    "TraceEvent",
-    "VerifyReport",
-    "compile",
+    "SimBackend",
+    "NativeBackend",
+    "VerilatorAXIBackend",
+    "FPGAMmioBackend",
+    "TileConfig",
+    "EDGE_LPDDR5X_CFG",
+    "FPGA_DDR4_CFG",
+    "RTL_EXACT_CFG",
+    "IRGraph",
     "compile_graph",
-    "ensure_libvelta",
-    "kernel",
-    "pass_allocate_sram",
-    "pass_fuse_and_quantize",
+    "verify_program_zero_bank_conflicts",
     "profile_compiled",
     "profile_program",
+    "ProfileReport",
     "sanitize_program",
     "sanitize_static",
-    "torch_backend",
-    "verify_program_zero_bank_conflicts",
+    "SanitizerReport",
     "verify_target",
+    "VerifyReport",
+    "ensure_libvelta",
 ]

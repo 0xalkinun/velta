@@ -15,27 +15,7 @@ import struct
 from typing import Any, BinaryIO
 import numpy as np
 
-from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor, bf16_bits_to_fp32, quantize
-
-
-@dataclass(frozen=True)
-class Node:
-    """Single graph op in Velta's minimal tensor IR."""
-
-    op: str
-    inputs: tuple[str, ...]
-    outputs: tuple[str, ...]
-    attrs: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class Graph:
-    """Minimal tensor graph with named config, weights, and ordered ops."""
-
-    name: str
-    config: dict[str, Any]
-    weights: dict[str, np.ndarray | QuantTensor]
-    nodes: list[Node] = field(default_factory=list)
+from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor, bf16_bits_to_fp32
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +214,7 @@ class GGUFStore:
 
 
 # ---------------------------------------------------------------------------
-# Graph builders for real Transformer (Qwen3/SmolLM/Llama) & Hybrid SSM layers
+# Phase-1 precision policy
 # ---------------------------------------------------------------------------
 
 def default_weight_fmt(name: str, shape: tuple[int, ...], linear_fmt: str = "mx4") -> str:
@@ -244,83 +224,6 @@ def default_weight_fmt(name: str, shape: tuple[int, ...], linear_fmt: str = "mx4
     if linear_fmt in ("mx4", "int4") and (name.endswith("lm_head") or min(shape) <= 64):
         return "mx8"
     return linear_fmt
-
-
-def build_transformer_layer_graph(
-    store: SafetensorsStore,
-    layer_idx: int = 0,
-    *,
-    linear_fmt: str = "mx4",
-) -> Graph:
-    """Build a Velta Graph for a standard GQA + RoPE + SwiGLU Transformer layer."""
-    cfg = store.config
-    pfx = f"model.layers.{layer_idx}"
-    hidden = int(cfg["hidden_size"])
-    n_heads = int(cfg["num_attention_heads"])
-    n_kv_heads = int(cfg.get("num_key_value_heads", n_heads))
-    head_dim = int(cfg.get("head_dim", hidden // n_heads))
-    eps = float(cfg.get("rms_norm_eps", 1e-5))
-    rope_theta = float(cfg.get("rope_theta", 10000.0))
-
-    weights: dict[str, np.ndarray | QuantTensor] = {}
-    for norm_name in ("input_layernorm.weight", "post_attention_layernorm.weight"):
-        weights[norm_name] = store.load(f"{pfx}.{norm_name}")
-
-    proj_map = {
-        "q_proj": f"{pfx}.self_attn.q_proj.weight",
-        "k_proj": f"{pfx}.self_attn.k_proj.weight",
-        "v_proj": f"{pfx}.self_attn.v_proj.weight",
-        "o_proj": f"{pfx}.self_attn.o_proj.weight",
-        "gate_proj": f"{pfx}.mlp.gate_proj.weight",
-        "up_proj": f"{pfx}.mlp.up_proj.weight",
-        "down_proj": f"{pfx}.mlp.down_proj.weight",
-    }
-    fmts: dict[str, str] = {}
-    for short, full in proj_map.items():
-        w = store.load(full)
-        fmt = default_weight_fmt(short, w.shape, linear_fmt=linear_fmt)
-        fmts[short] = fmt
-        weights[short] = quantize(w, fmt)
-
-    # Optional Qwen3 QK-norm weights
-    has_qk_norm = f"{pfx}.self_attn.q_norm.weight" in store
-    if has_qk_norm:
-        weights["q_norm.weight"] = store.load(f"{pfx}.self_attn.q_norm.weight")
-        weights["k_norm.weight"] = store.load(f"{pfx}.self_attn.k_norm.weight")
-
-    nodes = [
-        Node("rmsnorm", ("x", "input_layernorm.weight"), ("h_norm",), {"eps": eps}),
-        Node("linear", ("h_norm", "q_proj"), ("q",), {"fmt": fmts["q_proj"]}),
-        Node("linear", ("h_norm", "k_proj"), ("k",), {"fmt": fmts["k_proj"]}),
-        Node("linear", ("h_norm", "v_proj"), ("v",), {"fmt": fmts["v_proj"]}),
-    ]
-    if has_qk_norm:
-        nodes.append(Node("rmsnorm", ("q", "q_norm.weight"), ("q",), {"eps": eps, "head_dim": head_dim}))
-        nodes.append(Node("rmsnorm", ("k", "k_norm.weight"), ("k",), {"eps": eps, "head_dim": head_dim}))
-    nodes.extend([
-        Node("rope", ("q",), ("q_rot",), {"head_dim": head_dim, "theta": rope_theta}),
-        Node("rope", ("k",), ("k_rot",), {"head_dim": head_dim, "theta": rope_theta}),
-        Node("gqa_attn", ("q_rot", "k_rot", "v"), ("attn_out",), {"n_heads": n_heads, "n_kv_heads": n_kv_heads, "head_dim": head_dim}),
-        Node("linear", ("attn_out", "o_proj"), ("o_out",), {"fmt": fmts["o_proj"]}),
-        Node("elemwise", ("x", "o_out"), ("x1",), {"subop": "add"}),
-        Node("rmsnorm", ("x1", "post_attention_layernorm.weight"), ("h2",), {"eps": eps}),
-        Node("linear", ("h2", "gate_proj"), ("gate",), {"fmt": fmts["gate_proj"]}),
-        Node("linear", ("h2", "up_proj"), ("up",), {"fmt": fmts["up_proj"]}),
-        Node("elemwise", ("gate",), ("gate_act",), {"subop": "silu"}),
-        Node("elemwise", ("gate_act", "up"), ("mlp_mid",), {"subop": "mul"}),
-        Node("linear", ("mlp_mid", "down_proj"), ("mlp_out",), {"fmt": fmts["down_proj"]}),
-        Node("elemwise", ("x1", "mlp_out"), ("y",), {"subop": "add"}),
-    ])
-
-    layer_cfg = {
-        "hidden_size": hidden,
-        "num_attention_heads": n_heads,
-        "num_key_value_heads": n_kv_heads,
-        "head_dim": head_dim,
-        "rms_norm_eps": eps,
-        "rope_theta": rope_theta,
-    }
-    return Graph(name=f"transformer_layer_{layer_idx}", config=layer_cfg, weights=weights, nodes=nodes)
 
 
 # ---------------------------------------------------------------------------

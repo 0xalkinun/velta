@@ -15,6 +15,7 @@ import numpy as np
 from .compile import (
     DoubleBufferScheduler,
     SRAMPlan,
+    _ModelCompilerMixin,
     _align,
     _row_bytes,
     alloc_flash_attn_sram,
@@ -82,7 +83,7 @@ class _FullAttnAddr:
     v_cache_dram: int            # [n_kv, max_ctx, hd] BF16
 
 
-class CompiledHybridModel:
+class CompiledHybridModel(_ModelCompilerMixin):
     """Multi-layer Qwen3.5 Hybrid SSM (Gated DeltaNet) + Full GQA Attention compiler."""
 
     def __init__(
@@ -267,23 +268,6 @@ class CompiledHybridModel:
 
         self.dram_used = self._dram_ptr
 
-    def _alloc_dram(self, nbytes: int) -> int:
-        addr = self._dram_ptr
-        self._dram_ptr = _align(addr + nbytes, 64)
-        return addr
-
-    def _write_bf16(self, arr: np.ndarray) -> int:
-        a = self._alloc_dram(arr.size * 2)
-        self.backend.write_bf16(a, arr)
-        return a
-
-    def _write_quant(self, q: QuantTensor) -> int:
-        from .quant import pack_blocks
-        raw = pack_blocks(q)
-        a = self._alloc_dram(len(raw))
-        self.backend.write_dram(a, raw)
-        return a
-
     def reset_state(self) -> None:
         """Zero all persistent conv states, recurrent DeltaNet states, and KV caches."""
         for la in self.layers:
@@ -295,61 +279,6 @@ class CompiledHybridModel:
                 kv_b = self.n_kv * self.max_ctx * self.hd * 2
                 self.backend.write_dram(la.k_cache_dram, bytes(kv_b))
                 self.backend.write_dram(la.v_cache_dram, bytes(kv_b))
-
-    def _emit_mlp(
-        self,
-        sched: DoubleBufferScheduler,
-        *,
-        s_x: int,
-        s_norm: int,
-        s_norm_w: int,
-        s_mid: int,
-        s_up: int,
-        s_tmp: int,
-        s_o: int,
-        norm2_dram: int,
-        gate_dram: int,
-        up_dram: int,
-        down_chunks_dram: list[int],
-    ) -> None:
-        d, inter = self.d, self.inter
-        sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_norm_w, dram_addr=norm2_dram, size=d * 2))
-        sched.prog.append(wait_dma(1 << 2))
-        sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow))
-        sched.prefetch_first_tile(gate_dram, inter, d, self.linear_fmt, self.n_tile)
-        sched.prog.append(wait_comp())
-
-        sched.emit_linear_decode(
-            dst_sram=s_mid, src_sram=s_norm, w_dram=gate_dram, m=1, n=inter, k=d,
-            fmt=self.linear_fmt, n_tile=self.n_tile,
-            next_prefetch=(up_dram, inter, d, self.linear_fmt, self.n_tile),
-        )
-        sched.emit_linear_decode(
-            dst_sram=s_up, src_sram=s_norm, w_dram=up_dram, m=1, n=inter, k=d,
-            fmt=self.linear_fmt, n_tile=self.n_tile,
-            next_prefetch=(down_chunks_dram[0], d, self.down_chunk, self.linear_fmt, self.n_tile),
-        )
-        sched.prog.append(wait_comp())
-        vr, vc = (inter // 2048, 2048) if inter > 4095 else (1, inter)
-        sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_mid, src0=s_mid, dim0=vr, dim1=vc))
-        sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_mid, src0=s_mid, src1=s_up, dim0=vr, dim1=vc))
-        sched.prog.append(wait_comp())
-
-        # K-chunked down_proj ([d, 6144] -> 3 x [d, 2048])
-        for kc, d_dram in enumerate(down_chunks_dram):
-            nxt = (down_chunks_dram[kc + 1], d, self.down_chunk, self.linear_fmt, self.n_tile) if kc + 1 < len(down_chunks_dram) else None
-            dst = s_o if kc == 0 else s_tmp
-            sched.emit_linear_decode(
-                dst_sram=dst, src_sram=s_mid + kc * self.down_chunk * 2, w_dram=d_dram, m=1, n=d, k=self.down_chunk,
-                fmt=self.linear_fmt, n_tile=self.n_tile, next_prefetch=nxt,
-            )
-            sched.prog.append(wait_comp())
-            if kc > 0:
-                sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_o, src0=s_o, src1=s_tmp, dim0=1, dim1=d))
-                sched.prog.append(wait_comp())
-
-        sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_o, dim0=1, dim1=d))
-        sched.prog.append(wait_comp())
 
     def build_step_program(self, pos: int, *, compute_logits: bool | None = None, verify_banks: bool = True) -> bytes:
         """Compile a deterministic decode step for token position `pos`."""
@@ -641,10 +570,13 @@ class CompiledHybridModel:
                 sched.prog.append(wait_comp())
 
             # Shared SwiGLU MLP + residual
-            self._emit_mlp(
+            self._emit_swiglu_mlp(
                 sched,
-                s_x=s_x, s_norm=s_norm, s_norm_w=s_norm_w, s_mid=s_mid, s_up=s_up, s_tmp=s_tmp, s_o=s_o,
-                norm2_dram=la.norm2_dram, gate_dram=la.gate_dram, up_dram=la.up_dram, down_chunks_dram=la.down_chunks_dram,
+                s_x=s_x, s_norm=s_norm, s_gate=s_mid, s_up=s_up, s_o=s_o, s_tmp=s_tmp,
+                norm2_dram=la.norm2_dram, s_norm_w=s_norm_w,
+                gate_dram=la.gate_dram, up_dram=la.up_dram,
+                down_chunks_dram=la.down_chunks_dram, down_chunk_k=self.down_chunk,
+                gate_fmt=self.linear_fmt, up_fmt=self.linear_fmt, down_fmt=self.linear_fmt,
             )
 
         # Final RMSNorm + store hidden state (+ optional lm_head)

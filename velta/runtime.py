@@ -21,7 +21,7 @@ import numpy as np
 from velta.quant import QuantTensor, bf16_bits_to_fp32, fp32_to_bf16_bits, pack_blocks
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim
 
-# Frozen AXI4-Lite register map (matches velta-rtl/rtl/velta_axi_top.sv)
+# Frozen AXI4-Lite register map (matches velta_axi_top hardware interface)
 REG_CTRL           = 0x00
 REG_STATUS         = 0x04
 REG_CYCLE_COUNT    = 0x08
@@ -45,7 +45,7 @@ REG_ICACHE_MISSES  = 0x50
 REG_AXI_WR_BEATS   = 0x54
 REG_AXI_WR_BURSTS  = 0x58
 
-# Hardware address & program capacity limits (match velta-rtl/rtl/velta_axi_top.sv)
+# Hardware address & program capacity limits (match velta_axi_top hardware interface)
 IMEM_MAX_INSTS = 4096
 PROG_LEN_MAX = 0xFFFFFF
 DRAM_ADDR_LIMIT = 1 << 40
@@ -161,7 +161,7 @@ class SimBackend(VeltaBackend):
 
 
 class VerilatorAXIBackend(VeltaBackend):
-    """Drives the compiled velta-rtl AXI4-Lite + 1KB AXI4-MM Verilator binary [verilator-axi4]."""
+    """Drives a compiled AXI4-Lite + 1KB AXI4-MM Vvelta_axi_top Verilator binary [verilator-axi4]."""
 
     _TELEM_RE = re.compile(
         r"cycles=(\d+)\s+insts=(\d+)\s+dma_cyc=(\d+)\s+overlap=(\d+)\s+"
@@ -181,10 +181,16 @@ class VerilatorAXIBackend(VeltaBackend):
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         self.cfg = cfg
         self.tag = "[verilator-axi4]"
-        default_bin = Path(__file__).resolve().parent.parent.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-        self.axi_bin = Path(axi_bin) if axi_bin is not None else default_bin
+        bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
+        if not bin_path:
+            raise FileNotFoundError(
+                "Verilator AXI4 binary not specified: pass axi_bin=... or set VELTA_VERILATOR_BIN"
+            )
+        self.axi_bin = Path(bin_path)
         if not self.axi_bin.is_file():
-            raise FileNotFoundError(f"Verilator AXI4 binary not found: {self.axi_bin} (run `make build` in velta-rtl)")
+            raise FileNotFoundError(
+                f"Verilator AXI4 binary not found: {self.axi_bin} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
+            )
         self.dram = bytearray(dram_mb * 1024 * 1024)
 
     def write_dram(self, addr: int, data: bytes) -> None:

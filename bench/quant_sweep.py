@@ -220,7 +220,7 @@ def eval_model(model_id: str, local_only: bool = False, trust_remote_code: bool 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Real-weight G=32 quantization sweep for Velta")
-    ap.add_argument("--models", nargs="+", default=["LiquidAI/LFM3-1.7B", "Qwen/Qwen3.5-2B"])
+    ap.add_argument("--models", nargs="+", default=["HuggingFaceTB/SmolLM-135M", "Qwen/Qwen3.5-2B"])
     ap.add_argument("--local-only", action="store_true")
     ap.add_argument("--trust-remote-code", action="store_true")
     args = ap.parse_args()

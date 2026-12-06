@@ -683,7 +683,7 @@ class TileSim:
 
 
 # ---------------------------------------------------------------------------
-# Golden Co-Sim Bundle Exporter / Verifier (contract for velta-rtl/tb/)
+# Golden Co-Sim Bundle Exporter / Verifier (contract for RTL Verilator testbenches)
 # ---------------------------------------------------------------------------
 
 ISA_VERSION = "v0.1-frozen"
@@ -700,7 +700,7 @@ def export_cosim_bundle(
 ) -> SimStats:
     """Export deterministic binary co-sim bundle (program + DRAM init/golden + manifest).
 
-    Bundle layout consumed directly by `velta-rtl/tb/` Verilator testbenches:
+    Bundle layout consumed by external RTL Verilator testbenches:
       - program.vbin     : N * 16 bytes little-endian 128-bit ISA stream
       - dram_init.bin    : initial DRAM image [0..dram_used)
       - dram_golden.bin  : golden post-HALT DRAM image [0..dram_used)

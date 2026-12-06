@@ -8,8 +8,8 @@ import tempfile
 import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
-from velta.ir import CANONICAL_OPS, FUSED_OPS, GGUFStore, IRGraph, SafetensorsStore, build_transformer_layer_graph
-from velta.compiler import compile_graph, pass_allocate_sram, verify_program_zero_bank_conflicts
+from velta.ir import CANONICAL_OPS, FUSED_OPS, GGUFStore, IRGraph, SafetensorsStore
+from velta.compiler import compile_graph, pass_allocate_sram, pass_fuse_and_quantize, verify_program_zero_bank_conflicts
 from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
 from velta.isa import (
     FmtCode,
@@ -85,6 +85,8 @@ ROOT = Path(__file__).resolve().parent
 
 def test_package_metadata() -> None:
     assert velta.__version__ == "0.1.0"
+    for sym in velta.__all__:
+        assert hasattr(velta, sym), f"Missing exported symbol velta.{sym}"
 
 
 def test_isa_spec_present() -> None:
@@ -261,6 +263,50 @@ def test_safetensors_and_gguf_loaders() -> None:
         assert cos > 0.99, f"GGUF Q4_0 cosine too low: {cos}"
 
 
+def _build_smollm_layer_ir(store: SafetensorsStore, layer_idx: int = 0, *, pos: int = 3, max_ctx: int = 8) -> IRGraph:
+    cfg = store.config
+    pfx = f"model.layers.{layer_idx}"
+    d = int(cfg["hidden_size"])
+    n_h = int(cfg["num_attention_heads"])
+    n_kv = int(cfg.get("num_key_value_heads", n_h))
+    hd = int(cfg.get("head_dim", d // n_h))
+    eps = float(cfg.get("rms_norm_eps", 1e-5))
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+
+    g = IRGraph(f"transformer_layer_{layer_idx}")
+    x = g.input("x", (1, d))
+    n1_w = g.weight("input_layernorm.weight", store.load(f"{pfx}.input_layernorm.weight"))
+    n2_w = g.weight("post_attention_layernorm.weight", store.load(f"{pfx}.post_attention_layernorm.weight"))
+    projs = {}
+    for short, sub in (
+        ("q_proj", "self_attn.q_proj"), ("k_proj", "self_attn.k_proj"),
+        ("v_proj", "self_attn.v_proj"), ("o_proj", "self_attn.o_proj"),
+        ("gate_proj", "mlp.gate_proj"), ("up_proj", "mlp.up_proj"), ("down_proj", "mlp.down_proj"),
+    ):
+        projs[short] = g.weight(short, store.load(f"{pfx}.{sub}.weight"))
+
+    inv_freq = 1.0 / (rope_theta ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
+    angles = pos * inv_freq
+    rope_cs = g.const("rope_cs", np.stack([np.cos(angles), np.sin(angles)], axis=0))
+    k_cache = g.state("k_cache", (n_kv, max_ctx, hd), dtype="bf16")
+    v_cache = g.state("v_cache", (n_kv, hd, max_ctx), dtype="bf16")
+
+    h1 = g.rmsnorm(x, n1_w, eps=eps)
+    q = g.rope(g.view(g.linear(h1, projs["q_proj"]), (n_h, hd)), rope_cs)
+    k = g.rope(g.view(g.linear(h1, projs["k_proj"]), (n_kv, hd)), rope_cs)
+    v = g.view(g.linear(h1, projs["v_proj"]), (n_kv, hd))
+    attn = g.flash_attn(q, k, v, k_cache, v_cache, n_heads=n_h, n_kv_heads=n_kv, head_dim=hd, pos=pos, max_ctx=max_ctx)
+    o = g.linear(g.view(attn, (1, d)), projs["o_proj"])
+    x1 = g.add(x, o)
+    h2 = g.rmsnorm(x1, n2_w, eps=eps)
+    gate = g.silu(g.linear(h2, projs["gate_proj"]))
+    up = g.linear(h2, projs["up_proj"])
+    mlp = g.linear(g.mul(gate, up), projs["down_proj"])
+    y = g.add(x1, mlp)
+    g.mark_output(y)
+    return g
+
+
 def test_real_cached_safetensors_ir() -> None:
     # Opportunistically verify against real cached SmolLM-135M weights if present on host.
     hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
@@ -270,10 +316,16 @@ def test_real_cached_safetensors_ir() -> None:
     if not snaps:
         return
     store = SafetensorsStore.open(snaps[0])
-    g = build_transformer_layer_graph(store, layer_idx=0, linear_fmt="mx4")
-    assert g.config["hidden_size"] == 576
+    g = _build_smollm_layer_ir(store, layer_idx=0)
+    g.validate_ssa()
+    assert int(store.config["hidden_size"]) == 576
     assert len(g.nodes) >= 16
-    assert g.weights["q_proj"].fmt == "mx4"
+    fg = pass_fuse_and_quantize(g, linear_fmt="mx4")
+    fg.validate_ssa()
+    assert fg.data["q_proj"].fmt == "mx4"
+    assert any(n.op == "fused_swiglu" for n in fg.nodes)
+    cg = compile_graph(g, cfg=EDGE_LPDDR5X_CFG, linear_fmt="mx4")
+    assert cg.bank_proof.verified and cg.dram_used > 0
 
 
 def test_sim_dma_state_pool_and_loop() -> None:
@@ -346,15 +398,19 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
     assert hub.exists(), "Expected cached SmolLM-135M snapshot for real-weight layer verification"
     snap = sorted(hub.iterdir())[0]
     store = SafetensorsStore.open(snap)
-    g = build_transformer_layer_graph(store, layer_idx=0, linear_fmt="mx4")
+    cfg = store.config
+    ir_g = _build_smollm_layer_ir(store, layer_idx=0, pos=3, max_ctx=4)
+    ir_g.validate_ssa()
+    fg = pass_fuse_and_quantize(ir_g, linear_fmt="mx4")
+    weights = fg.data
 
-    d = g.config["hidden_size"]         # 576
-    n_h = g.config["num_attention_heads"]  # 9
-    n_kv = g.config["num_key_value_heads"] # 3
-    hd = g.config["head_dim"]           # 64
-    kv_dim = n_kv * hd                  # 192
-    inter = g.weights["gate_proj"].shape[0] # 1536
-    eps_pow = 5                         # 1e-5
+    d = int(cfg["hidden_size"])               # 576
+    n_h = int(cfg["num_attention_heads"])     # 9
+    n_kv = int(cfg.get("num_key_value_heads", n_h))  # 3
+    hd = int(cfg.get("head_dim", d // n_h))   # 64
+    kv_dim = n_kv * hd                        # 192
+    inter = weights["gate_proj"].shape[0]     # 1536
+    eps_pow = 5                               # 1e-5
     eps = 10.0 ** (-eps_pow)
 
     rng = np.random.default_rng(2026)
@@ -366,7 +422,7 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
     v_cache_prev = bf16_round((rng.standard_normal((n_kv, seq_len - 1, hd)) * 0.3).astype(np.float32))
 
     # Precompute RoPE [cos, sin] for current pos
-    inv_freq = 1.0 / (g.config["rope_theta"] ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
+    inv_freq = 1.0 / (float(cfg.get("rope_theta", 10000.0)) ** (np.arange(0, hd, 2, dtype=np.float32) / hd))
     angles = pos * inv_freq
     rope_cs = bf16_round(np.stack([np.cos(angles), np.sin(angles)], axis=0))
     inv_sqrt_hd = bf16_round(np.array([1.0 / np.sqrt(hd)], dtype=np.float32))
@@ -386,14 +442,14 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
 
     w_dram: dict[str, tuple[int, int]] = {}
     for k in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
-        raw = pack_blocks(g.weights[k])
+        raw = pack_blocks(weights[k])
         addr = alloc_dram_bytes(len(raw))
         sim.dram_write(addr, raw)
         w_dram[k] = (addr, len(raw))
 
     # Small norms, RoPE table, and scale placed in DRAM and DMA-loaded into SRAM
-    norm1_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm1_dram, g.weights["input_layernorm.weight"])
-    norm2_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm2_dram, g.weights["post_attention_layernorm.weight"])
+    norm1_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm1_dram, weights["input_layernorm.weight"])
+    norm2_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm2_dram, weights["post_attention_layernorm.weight"])
     rope_dram = alloc_dram_bytes(rope_cs.size * 2); sim.dram_write_bf16(rope_dram, rope_cs)
     scale_dram = alloc_dram_bytes(2); sim.dram_write_bf16(scale_dram, inv_sqrt_hd)
 
@@ -514,10 +570,10 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
         half = hd // 2
         return bf16_round(np.concatenate([v[:, :half] * rope_cs[0] - v[:, half:] * rope_cs[1], v[:, half:] * rope_cs[0] + v[:, :half] * rope_cs[1]], axis=-1))
 
-    h1 = rmsnorm(x, g.weights["input_layernorm.weight"])
-    q = apply_rope(matmul_golden(h1, g.weights["q_proj"]).reshape(n_h, hd))
-    k = apply_rope(matmul_golden(h1, g.weights["k_proj"]).reshape(n_kv, hd))
-    v = matmul_golden(h1, g.weights["v_proj"]).reshape(n_kv, hd)
+    h1 = rmsnorm(x, weights["input_layernorm.weight"])
+    q = apply_rope(matmul_golden(h1, weights["q_proj"]).reshape(n_h, hd))
+    k = apply_rope(matmul_golden(h1, weights["k_proj"]).reshape(n_kv, hd))
+    v = matmul_golden(h1, weights["v_proj"]).reshape(n_kv, hd)
     k_all = np.concatenate([k_cache_prev, k[:, None, :]], axis=1)
     v_all = np.concatenate([v_cache_prev, v[:, None, :]], axis=1)
     attn_heads = []
@@ -527,13 +583,13 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
         sc = bf16_round(np.exp(sc - np.max(sc)) / np.sum(np.exp(sc - np.max(sc))))
         attn_heads.append(bf16_round(sc @ v_all[h_kv]))
     attn_cat = np.concatenate(attn_heads, axis=-1)
-    x1 = bf16_round(x + matmul_golden(attn_cat, g.weights["o_proj"]))
-    h2 = rmsnorm(x1, g.weights["post_attention_layernorm.weight"])
-    gate = matmul_golden(h2, g.weights["gate_proj"])
-    up = matmul_golden(h2, g.weights["up_proj"])
+    x1 = bf16_round(x + matmul_golden(attn_cat, weights["o_proj"]))
+    h2 = rmsnorm(x1, weights["post_attention_layernorm.weight"])
+    gate = matmul_golden(h2, weights["gate_proj"])
+    up = matmul_golden(h2, weights["up_proj"])
     silu = bf16_round(gate / (1.0 + np.exp(-gate)))
     mid = bf16_round(silu * up)
-    y_ref = bf16_round(x1 + matmul_golden(mid, g.weights["down_proj"]))
+    y_ref = bf16_round(x1 + matmul_golden(mid, weights["down_proj"]))
 
     assert np.array_equal(y_sim, y_ref), f"NOT BIT-EXACT! max diff = {np.max(np.abs(y_sim - y_ref))}"
     assert stats.dma_bytes_read > 1_000_000 and stats.mac_ops > 3_000_000
@@ -1138,7 +1194,7 @@ def test_fpga_1mb_qwen35_and_scheduler_clamping() -> None:
 
 def test_runtime_and_cli_bounds_checks() -> None:
     """Verify strict bounds, capacity, and CLI validation across all runtime backends."""
-    from velta.__main__ import build_parser
+    from velta.__main__ import _resolve_verilator_bin, build_parser
 
     def _expect(exc_type: type[BaseException], fn) -> None:
         try:
@@ -1167,6 +1223,13 @@ def test_runtime_and_cli_bounds_checks() -> None:
     # 2. VerilatorAXIBackend bounds & capacity checks
     _expect(ValueError, lambda: VerilatorAXIBackend(dram_mb=0))
     _expect(ValueError, lambda: VerilatorAXIBackend(dram_mb=-1))
+    import os as _os
+    _old_vbin = _os.environ.pop("VELTA_VERILATOR_BIN", None)
+    try:
+        _expect(FileNotFoundError, lambda: VerilatorAXIBackend(dram_mb=1))
+    finally:
+        if _old_vbin is not None:
+            _os.environ["VELTA_VERILATOR_BIN"] = _old_vbin
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         _expect(FileNotFoundError, lambda: VerilatorAXIBackend(tdp / "missing_bin", dram_mb=1))
@@ -1234,14 +1297,39 @@ def test_runtime_and_cli_bounds_checks() -> None:
         finally:
             fb.close()
 
-    # 4. CLI build_parser() --dram-mb checks
+    # 4. CLI build_parser() --dram-mb, --version, precedence, and no env leak in --help
     import contextlib, io
-    ap = build_parser()
-    assert ap.parse_args(["run", "--model", "foo"]).dram_mb is None
-    assert ap.parse_args(["run", "--model", "foo", "--dram-mb", "512"]).dram_mb == 512
-    with contextlib.redirect_stderr(io.StringIO()):
-        _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "0"]))
-        _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "-1"]))
+    _old_vbin2 = _os.environ.get("VELTA_VERILATOR_BIN")
+    _os.environ["VELTA_VERILATOR_BIN"] = "/tmp/secret_env_vbin"
+    try:
+        ap = build_parser()
+        assert ap.prog == "velta"
+        assert ap.parse_args(["run", "--model", "foo"]).dram_mb is None
+        assert ap.parse_args(["run", "--model", "foo", "--dram-mb", "512"]).dram_mb == 512
+        assert _resolve_verilator_bin(ap.parse_args(["run", "--model", "foo"])) == "/tmp/secret_env_vbin"
+        assert _resolve_verilator_bin(ap.parse_args(["run", "--model", "foo", "--axi-bin", "/tmp/axi"])) == "/tmp/axi"
+        assert _resolve_verilator_bin(
+            ap.parse_args(["run", "--model", "foo", "--axi-bin", "/tmp/axi", "--verilator-bin", "/tmp/cli"])
+        ) == "/tmp/cli"
+        assert _resolve_verilator_bin(ap.parse_args(["verify", "--target", "cnn"])) == "/tmp/secret_env_vbin"
+        assert _resolve_verilator_bin(ap.parse_args(["verify", "--target", "cnn", "--verilator-bin", "/tmp/cli"])) == "/tmp/cli"
+        for sub_cmd in ("run", "verify"):
+            hbuf = io.StringIO()
+            with contextlib.redirect_stdout(hbuf):
+                _expect(SystemExit, lambda c=sub_cmd: ap.parse_args([c, "--help"]))
+            assert "/tmp/secret_env_vbin" not in hbuf.getvalue(), f"{sub_cmd} --help leaked VELTA_VERILATOR_BIN"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _expect(SystemExit, lambda: ap.parse_args(["--version"]))
+        assert f"velta {velta.__version__}" in buf.getvalue()
+        with contextlib.redirect_stderr(io.StringIO()):
+            _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "0"]))
+            _expect(SystemExit, lambda: ap.parse_args(["run", "--model", "foo", "--dram-mb", "-1"]))
+    finally:
+        if _old_vbin2 is None:
+            _os.environ.pop("VELTA_VERILATOR_BIN", None)
+        else:
+            _os.environ["VELTA_VERILATOR_BIN"] = _old_vbin2
 
 
 def test_scheduler_emit_loop_bit_exact_and_guards() -> None:

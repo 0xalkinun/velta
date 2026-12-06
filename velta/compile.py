@@ -621,7 +621,103 @@ class CompiledLayerAddr:
     v_cache_dram: int
 
 
-class CompiledTransformer:
+class _ModelCompilerMixin:
+    """Shared DRAM arena and SwiGLU MLP emitters for compiled model runners."""
+
+    backend: VeltaBackend
+    _dram_ptr: int
+    d: int
+    inter: int
+    n_tile: int
+    eps_pow: int
+
+    def _alloc_dram(self, nbytes: int) -> int:
+        addr = self._dram_ptr
+        self._dram_ptr = _align(addr + nbytes, 64)
+        return addr
+
+    def _write_bf16(self, arr: np.ndarray) -> int:
+        addr = self._alloc_dram(arr.size * 2)
+        self.backend.write_bf16(addr, arr)
+        return addr
+
+    def _write_quant(self, q: QuantTensor) -> int:
+        raw = pack_blocks(q)
+        addr = self._alloc_dram(len(raw))
+        self.backend.write_dram(addr, raw)
+        return addr
+
+    def _emit_swiglu_mlp(
+        self,
+        sched: DoubleBufferScheduler,
+        *,
+        s_x: int,
+        s_norm: int,
+        s_gate: int,
+        s_up: int,
+        s_o: int,
+        gate_dram: int,
+        up_dram: int,
+        down_chunks_dram: list[int],
+        down_chunk_k: int,
+        gate_fmt: str,
+        up_fmt: str,
+        down_fmt: str,
+        s_tmp: int = 0,
+        norm2_dram: int | None = None,
+        s_norm_w: int = 0,
+        next_prefetch: tuple[int, int, int, str, int] | None = None,
+    ) -> None:
+        d, inter = self.d, self.inter
+        if norm2_dram is not None:
+            sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_norm_w, dram_addr=norm2_dram, size=d * 2))
+            sched.prog.append(wait_dma(1 << 2))
+            sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow))
+            sched.prefetch_first_tile(gate_dram, inter, d, gate_fmt, self.n_tile)
+            sched.prog.append(wait_comp())
+
+        sched.emit_linear_decode(
+            dst_sram=s_gate, src_sram=s_norm, w_dram=gate_dram, m=1, n=inter, k=d,
+            fmt=gate_fmt, n_tile=self.n_tile,
+            next_prefetch=(up_dram, inter, d, up_fmt, self.n_tile),
+        )
+        sched.emit_linear_decode(
+            dst_sram=s_up, src_sram=s_norm, w_dram=up_dram, m=1, n=inter, k=d,
+            fmt=up_fmt, n_tile=self.n_tile,
+            next_prefetch=(down_chunks_dram[0], d, down_chunk_k, down_fmt, self.n_tile),
+        )
+        sched.prog.append(wait_comp())
+        if inter <= 4095:
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_gate, src0=s_gate, dim0=1, dim1=inter))
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_gate, src0=s_gate, src1=s_up, dim0=1, dim1=inter))
+        elif inter % 2048 == 0 and inter // 2048 <= 4095:
+            vr = inter // 2048
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_gate, src0=s_gate, dim0=vr, dim1=2048))
+            sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_gate, src0=s_gate, src1=s_up, dim0=vr, dim1=2048))
+        else:
+            for off in range(0, inter, 2048):
+                n = min(2048, inter - off)
+                sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_gate + off * 2, src0=s_gate + off * 2, dim0=1, dim1=n))
+                sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_gate + off * 2, src0=s_gate + off * 2, src1=s_up + off * 2, dim0=1, dim1=n))
+        sched.prog.append(wait_comp())
+
+        for kc, d_dram in enumerate(down_chunks_dram):
+            nxt = (down_chunks_dram[kc + 1], d, down_chunk_k, down_fmt, self.n_tile) if kc + 1 < len(down_chunks_dram) else next_prefetch
+            dst = s_o if kc == 0 else s_tmp
+            sched.emit_linear_decode(
+                dst_sram=dst, src_sram=s_gate + kc * down_chunk_k * 2, w_dram=d_dram, m=1, n=d, k=down_chunk_k,
+                fmt=down_fmt, n_tile=self.n_tile, next_prefetch=nxt,
+            )
+            sched.prog.append(wait_comp())
+            if kc > 0:
+                sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_o, src0=s_o, src1=s_tmp, dim0=1, dim1=d))
+                sched.prog.append(wait_comp())
+
+        sched.prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_o, dim0=1, dim1=d))
+        sched.prog.append(wait_comp())
+
+
+class CompiledTransformer(_ModelCompilerMixin):
     """Full multi-layer Transformer compiled to Velta's 16-opcode ISA on TileSim."""
 
     def __init__(
@@ -778,22 +874,6 @@ class CompiledTransformer:
 
         self.dram_used_bytes = self._dram_ptr
 
-    def _alloc_dram(self, nbytes: int) -> int:
-        addr = self._dram_ptr
-        self._dram_ptr = _align(self._dram_ptr + nbytes, 64)
-        return addr
-
-    def _write_bf16(self, arr: np.ndarray) -> int:
-        addr = self._alloc_dram(arr.size * 2)
-        self.backend.write_bf16(addr, arr)
-        return addr
-
-    def _write_quant(self, q: QuantTensor) -> int:
-        raw = pack_blocks(q)
-        addr = self._alloc_dram(len(raw))
-        self.backend.write_dram(addr, raw)
-        return addr
-
     def compile_decode_step(self, pos: int, *, verify_banks: bool = True) -> bytes:
         """Compile a complete deterministic multi-layer decode step at sequence index `pos`."""
         if not (0 <= pos < self.max_ctx):
@@ -896,32 +976,20 @@ class CompiledTransformer:
             prog.append(wait_comp())
 
             # SwiGLU MLP: gate -> up -> SiLU*up -> down -> prefetch next layer q_proj (or lm_head!)
-            sched.emit_linear_decode(
-                dst_sram=s_gate, src_sram=s_h, w_dram=ly.gate_dram, m=1, n=inter, k=d, fmt=ly.fmts["gate_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.up_dram, inter, d, ly.fmts["up_proj"], self.n_tile),
-            )
-            sched.emit_linear_decode(
-                dst_sram=s_up, src_sram=s_h, w_dram=ly.up_dram, m=1, n=inter, k=d, fmt=ly.fmts["up_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.down_dram, d, inter, ly.fmts["down_proj"], self.n_tile),
-            )
-            prog.append(wait_comp())
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_gate, src0=s_gate, dim0=1, dim1=inter))
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_gate, src0=s_gate, src1=s_up, dim0=1, dim1=inter))
-            prog.append(wait_comp())
-
             if li + 1 < self.n_layers:
                 nxt = self.layers[li + 1]
                 nxt_pre = (nxt.q_dram, d, d, nxt.fmts["q_proj"], self.n_tile)
             else:
                 nxt_pre = (self.lm_head_dram, min(logits_chunk_n, self.vocab), d, self.head_fmt, self.n_tile)
 
-            sched.emit_linear_decode(
-                dst_sram=s_o, src_sram=s_gate, w_dram=ly.down_dram, m=1, n=d, k=inter, fmt=ly.fmts["down_proj"], n_tile=self.n_tile,
+            self._emit_swiglu_mlp(
+                sched,
+                s_x=s_x, s_norm=s_h, s_gate=s_gate, s_up=s_up, s_o=s_o,
+                gate_dram=ly.gate_dram, up_dram=ly.up_dram,
+                down_chunks_dram=[ly.down_dram], down_chunk_k=inter,
+                gate_fmt=ly.fmts["gate_proj"], up_fmt=ly.fmts["up_proj"], down_fmt=ly.fmts["down_proj"],
                 next_prefetch=nxt_pre,
             )
-            prog.append(wait_comp())
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_x, src0=s_x, src1=s_o, dim0=1, dim1=d))
-            prog.append(wait_comp())
 
         # Final RMSNorm + MX8 lm_head -> DMA_STORE logits -> HALT
         prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_n1, dram_addr=self.final_norm_dram, size=d * 2))
