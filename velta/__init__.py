@@ -9,6 +9,7 @@ from velta.compiler import (
     verify_program_zero_bank_conflicts,
 )
 from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
+from velta.kernel import CompiledKernel, DramBuf, KernelCtx, SramBuf, kernel
 
 __version__ = "0.1.0"
 
@@ -36,8 +37,13 @@ __all__ = [
     "TensorSpec",
     "BankConflictProof",
     "CompiledGraph",
+    "CompiledKernel",
+    "DramBuf",
+    "KernelCtx",
+    "SramBuf",
     "compile",
     "compile_graph",
+    "kernel",
     "pass_allocate_sram",
     "pass_fuse_and_quantize",
     "torch_backend",
