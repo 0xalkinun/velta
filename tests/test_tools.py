@@ -31,7 +31,7 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
     # 0. Pure-NumPy import isolation check (import velta MUST NEVER import torch)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     iso = subprocess.run(
-        [sys.executable, "-c", "import sys, velta; assert 'torch' not in sys.modules; assert len(velta.CANONICAL_OPS) == 25"],
+        [sys.executable, "-c", "import sys, velta; assert 'torch' not in sys.modules; assert len(velta.CANONICAL_OPS) == 26"],
         capture_output=True, text=True, check=False, env=env,
     )
     assert iso.returncode == 0, f"Pure-NumPy import check failed: {iso.stderr}"

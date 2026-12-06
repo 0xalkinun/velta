@@ -1,4 +1,4 @@
-"""Minimal canonical 25-op SSA tensor graph IR for the Velta compiler."""
+"""Minimal canonical 26-op SSA tensor graph IR for the Velta compiler."""
 
 from __future__ import annotations
 
@@ -25,12 +25,12 @@ def default_weight_fmt(name: str, shape: tuple[int, ...], linear_fmt: str = "mx4
 
 
 # ---------------------------------------------------------------------------
-# Canonical 25-Op SSA Tile IR (for 3-pass deterministic Velta compiler)
+# Canonical 26-Op SSA Tile IR (for 3-pass deterministic Velta compiler)
 # ---------------------------------------------------------------------------
 
 CANONICAL_OPS: frozenset[str] = frozenset({
-    # Dense / Projection (4)
-    "linear", "matmul", "conv2d", "gather_linear",
+    # Dense / Projection / Gather (5)
+    "linear", "matmul", "conv2d", "gather_linear", "gather",
     # Elementwise (10)
     "add", "sub", "mul", "scale", "silu", "gelu", "relu", "sigmoid", "exp", "copy",
     # Reduction / Norm (5)
@@ -230,18 +230,20 @@ class IRGraph:
         self.state_updates[state_name] = new_ssa_name
         return new_ssa_name
 
-    # --- Dense / Projection (4) ---
+    # --- Dense / Projection / Gather (5) ---
 
-    def linear(self, x: str, w: str, *, fmt: str | None = None, out_name: str | None = None) -> str:
+    def linear(self, x: str, w: str, *, fmt: str | None = None, stream_dram: bool = False, out_name: str | None = None) -> str:
         xs, ws = self._spec(x), self._spec(w)
         if len(ws.shape) != 2 or xs.shape[-1] != ws.shape[1]:
             raise ValueError(f"linear shape mismatch: x={xs.shape}, w={ws.shape}")
         out_shape = (*xs.shape[:-1], ws.shape[0])
-        attrs = {"fmt": fmt} if fmt is not None else {}
+        attrs: dict[str, Any] = {"fmt": fmt} if fmt is not None else {}
+        if stream_dram:
+            attrs["stream_dram"] = True
         return self._emit("linear", (x, w), out_shape, dtype="bf16", attrs=attrs, out_name=out_name)
 
     def matmul(self, a: str, b: str, *, transpose_b: bool = False, src1_fp32: bool = False,
-               out_fp32: bool = False, out_name: str | None = None) -> str:
+               out_fp32: bool = False, stream_dram: bool = False, out_name: str | None = None) -> str:
         as_, bs = self._spec(a), self._spec(b)
         if len(as_.shape) != 2 or len(bs.shape) != 2:
             raise ValueError(f"matmul requires 2D tensors: a={as_.shape}, b={bs.shape}")
@@ -255,12 +257,15 @@ class IRGraph:
                 raise ValueError(f"matmul K mismatch: a={as_.shape}, b={bs.shape}")
             n = bs.shape[0]
         eff_src1_fp32 = src1_fp32 or bs.dtype == "fp32"
-        attrs = {"transpose_b": transpose_b, "src1_fp32": eff_src1_fp32, "out_fp32": out_fp32}
+        attrs: dict[str, Any] = {"transpose_b": transpose_b, "src1_fp32": eff_src1_fp32, "out_fp32": out_fp32}
+        if stream_dram:
+            attrs["stream_dram"] = True
         return self._emit("matmul", (a, b), (m, n), dtype="fp32" if out_fp32 else "bf16", attrs=attrs, out_name=out_name)
 
     def conv2d(
         self, x: str, w: str, *, stride: int | tuple[int, int] = 1,
-        padding: int | tuple[int, int] = (0, 0), fmt: str | None = None, out_name: str | None = None,
+        padding: int | tuple[int, int] = (0, 0), fmt: str | None = None,
+        stream_dram: bool = False, out_name: str | None = None,
     ) -> str:
         xs, ws = self._spec(x), self._spec(w)
         if len(xs.shape) != 3 or len(ws.shape) != 4:
@@ -281,6 +286,8 @@ class IRGraph:
         }
         if fmt is not None:
             attrs["fmt"] = fmt
+        if stream_dram:
+            attrs["stream_dram"] = True
         return self._emit("conv2d", (x, w), (oh, ow, cout), dtype="bf16", attrs=attrs, out_name=out_name)
 
     def gather_linear(self, x: str, w_table: str, indices: str, *, fmt: str | None = None,
@@ -293,6 +300,19 @@ class IRGraph:
         if fmt is not None:
             attrs["fmt"] = fmt
         return self._emit("gather_linear", (x, w_table, indices), (*xs.shape[:-1], nout), dtype="bf16", attrs=attrs, out_name=out_name)
+
+    def gather(
+        self, table: str, indices: str, *, name: str | None = None,
+        out_name: str | None = None, stream_dram: bool = False,
+    ) -> str:
+        ts, idx_s = self._spec(table), self._spec(indices)
+        if len(ts.shape) != 2 or ts.shape[0] <= 0 or ts.shape[1] <= 0 or ts.dtype not in ("bf16", "fp32"):
+            raise ValueError(f"gather expects 2D bf16/fp32 table [V, D] with V, D > 0, got {ts.shape}/{ts.dtype}")
+        if len(idx_s.shape) != 1 or idx_s.shape[0] <= 0 or idx_s.dtype != "u32":
+            raise ValueError(f"gather expects 1D u32 indices [N] with N > 0, got {idx_s.shape}/{idx_s.dtype}")
+        attrs: dict[str, Any] = {"stream_dram": True} if stream_dram else {}
+        out_n = name if name is not None else out_name
+        return self._emit("gather", (table, indices), (idx_s.shape[0], ts.shape[1]), dtype=ts.dtype, attrs=attrs, out_name=out_n)
 
     # --- Elementwise (10) ---
 

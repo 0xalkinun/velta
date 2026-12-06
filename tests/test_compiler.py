@@ -827,10 +827,10 @@ def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
 
 
 def test_three_pass_compiler_and_static_bank_proof() -> None:
-    """VEL-18 Slice 1: Canonical 25-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
+    """VEL-18 Slice 1: Canonical 26-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
     from velta.hybrid import CompiledHybridModel
 
-    assert len(CANONICAL_OPS) == 25
+    assert len(CANONICAL_OPS) == 26
     assert FUSED_OPS == frozenset({"fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"})
     rng = np.random.default_rng(2026)
 
@@ -1617,6 +1617,323 @@ def test_dynamic_sram_spilling_dram_states_and_on_demand_consts() -> None:
     assert np.array_equal(o96_1[st96], exp96_new)
 
 
+
+def test_tiled_matmul_conv2d_kn_streaming_and_gather() -> None:
+    """VEL-25 Slice 2: tiled conv2d, K>4095 decode linear, N-chunked streaming, tiled matmul, and general gather."""
+    from velta.ir import TensorSpec
+    from velta.isa import MM_ACCUMULATE, Op, decode_program
+
+    rng = np.random.default_rng(2502)
+
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
+        return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+    # 1. Spatially tiled 64x64x64 3x3 conv2d (padding=1) in 1 MB RTL_EXACT_CFG SRAM
+    x_c = rng.standard_normal((64, 64, 64)).astype(np.float32) * 0.15
+    w_c = rng.standard_normal((64, 3, 3, 64)).astype(np.float32) * 0.1
+    x_pad = np.pad(bf16_round(x_c), ((1, 1), (1, 1), (0, 0)), mode="constant")
+    cols = np.lib.stride_tricks.sliding_window_view(x_pad, (3, 3), axis=(0, 1)).transpose(0, 1, 3, 4, 2).reshape(64 * 64, 3 * 3 * 64)
+    ref_c = (cols @ w_c.reshape(64, -1).T).reshape(64, 64, 64)
+
+    for fmt_c, min_cos in (("bf16", 0.9999), ("mx8", 0.99)):
+        g_c = IRGraph(f"conv2d_64x64x64_{fmt_c}")
+        tx = g_c.input("x", (64, 64, 64), "bf16")
+        tw = g_c.weight("w", w_c, dtype="bf16")
+        ty = g_c.conv2d(tx, tw, stride=1, padding=1, fmt=fmt_c)
+        g_c.mark_output(ty)
+        cg_c = compile_graph(g_c, cfg=RTL_EXACT_CFG, linear_fmt=fmt_c, verify_banks=True)
+        assert cg_c.bank_proof.verified
+        assert cg_c.sram_alloc.scratch[(0, "im2col")][1] <= 64 * 1024
+        assert ty in cg_c.sram_alloc.dram_only_outputs
+        be_c = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_c.load_into(be_c)
+        outs_c, res_c = cg_c.execute(be_c, {"x": x_c})
+        assert res_c.bank_conflicts == 0
+        assert _cos(outs_c[ty], ref_c) > min_cos
+
+    # 2. K = 6144 > 4095 decode linear (m=1 and m=3 across bf16, mx8, mx4)
+    w_k6 = rng.standard_normal((64, 6144)).astype(np.float32) * 0.05
+    for m_dec in (1, 3):
+        x_k6 = rng.standard_normal((m_dec, 6144)).astype(np.float32) * 0.2
+        ref_k6 = bf16_round(x_k6) @ w_k6.T
+        for fmt_k, min_cos in (("bf16", 0.9999), ("mx8", 0.999), ("mx4", 0.99)):
+            g_k6 = IRGraph(f"decode_k6144_m{m_dec}_{fmt_k}")
+            tkx = g_k6.input("x", (m_dec, 6144), "bf16")
+            tkw = g_k6.weight("w", w_k6, dtype="bf16")
+            tky = g_k6.linear(tkx, tkw, fmt=fmt_k)
+            g_k6.mark_output(tky)
+            cg_k6 = compile_graph(g_k6, cfg=RTL_EXACT_CFG, linear_fmt=fmt_k, verify_banks=True)
+            assert cg_k6.bank_proof.verified
+            insts_k6 = decode_program(cg_k6.program)
+            assert any(
+                inst.op in (Op.MATMUL_MX4, Op.MATMUL_MX8, Op.MATMUL_BF16) and (inst.flags & MM_ACCUMULATE)
+                for inst in insts_k6
+            )
+            be_k6 = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+            cg_k6.load_into(be_k6)
+            outs_k6, res_k6 = cg_k6.execute(be_k6, {"x": x_k6})
+            assert res_k6.bank_conflicts == 0
+            assert _cos(outs_k6[tky], ref_k6) > min_cos
+
+    # 3. Wide N-chunked output streaming: [1, 151936] lm_head in 1 MB SRAM + [1, 32768] in 128 KB SRAM
+    x_lm = rng.standard_normal((1, 64)).astype(np.float32) * 0.25
+    w_lm = rng.standard_normal((151936, 64)).astype(np.float32) * 0.1
+    ref_lm = bf16_round(x_lm) @ w_lm.T
+    g_lm = IRGraph("lm_head_151936_stream")
+    tlm_x = g_lm.input("x", (1, 64), "bf16")
+    tlm_w = g_lm.weight("lm_head", w_lm, dtype="bf16")
+    tlm_y = g_lm.linear(tlm_x, tlm_w, fmt="mx8")
+    g_lm.mark_output(tlm_y)
+    cg_lm = compile_graph(g_lm, cfg=RTL_EXACT_CFG, linear_fmt="mx8", verify_banks=True)
+    assert cg_lm.bank_proof.verified
+    assert tlm_y in cg_lm.sram_alloc.dram_only_outputs
+    assert cg_lm.sram_alloc.peak_bytes < 64 * 1024
+    be_lm = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_lm.load_into(be_lm)
+    outs_lm, res_lm = cg_lm.execute(be_lm, {"x": x_lm})
+    assert res_lm.bank_conflicts == 0
+    assert _cos(outs_lm[tlm_y], ref_lm) > 0.999
+
+    cfg_128k = TileConfig(sram_kb=128, sram_banks=8)
+    w_32k = rng.standard_normal((32768, 64)).astype(np.float32) * 0.1
+    ref_32k = bf16_round(x_lm) @ w_32k.T
+    g_32k = IRGraph("linear_32768_128kb_stream")
+    t32_x = g_32k.input("x", (1, 64), "bf16")
+    t32_w = g_32k.weight("w", w_32k, dtype="bf16")
+    t32_y = g_32k.linear(t32_x, t32_w, fmt="bf16")
+    g_32k.mark_output(t32_y)
+    cg_32k = compile_graph(g_32k, cfg=cfg_128k, linear_fmt="bf16", verify_banks=True)
+    assert cg_32k.bank_proof.verified
+    assert t32_y in cg_32k.sram_alloc.dram_only_outputs
+    be_32k = SimBackend(dram_mb=32, cfg=cfg_128k)
+    cg_32k.load_into(be_32k)
+    outs_32k, res_32k = cg_32k.execute(be_32k, {"x": x_lm})
+    assert res_32k.bank_conflicts == 0
+    assert _cos(outs_32k[t32_y], ref_32k) > 0.9999
+
+    # 4. Tiled matmul with K = 4608 > 4095 AND N = 4608 > 4095 (transpose_b=False/True + FP32 output)
+    a_mm = rng.standard_normal((4, 4608)).astype(np.float32) * 0.1
+    b_mm = rng.standard_normal((4608, 4608)).astype(np.float32) * 0.05
+    a_mm_q, b_mm_q = bf16_round(a_mm), bf16_round(b_mm)
+    for trans_b, out_fp32 in ((False, False), (True, True)):
+        g_mm = IRGraph(f"tiled_matmul_4608_tb{int(trans_b)}_fp32{int(out_fp32)}")
+        ta = g_mm.input("a", (4, 4608), "bf16")
+        tb = g_mm.input("b", (4608, 4608), "bf16")
+        ty_mm = g_mm.matmul(ta, tb, transpose_b=trans_b, out_fp32=out_fp32)
+        g_mm.mark_output(ty_mm)
+        cg_mm = compile_graph(g_mm, cfg=RTL_EXACT_CFG, verify_banks=True)
+        assert cg_mm.bank_proof.verified
+        assert tb in cg_mm.sram_alloc.dram_only
+        be_mm = SimBackend(dram_mb=64, cfg=RTL_EXACT_CFG)
+        cg_mm.load_into(be_mm)
+        outs_mm, res_mm = cg_mm.execute(be_mm, {"a": a_mm, "b": b_mm})
+        assert res_mm.bank_conflicts == 0
+        ref_mm = (a_mm_q @ b_mm_q) if trans_b else (a_mm_q @ b_mm_q.T)
+        assert _cos(outs_mm[ty_mm], ref_mm) > (0.99999 if out_fp32 else 0.9999)
+
+    # 5. General IRGraph.gather: standard (256, 64), row-chunked rows=4200>4095, and column-sharded D=2048 (4096B>4095)
+    tab_std = rng.standard_normal((256, 64)).astype(np.float32) * 0.5
+    idx_std = rng.integers(0, 256, size=(32,), dtype=np.uint32)
+    g_gs = IRGraph("gather_std")
+    gt_s = g_gs.weight("table", tab_std, dtype="bf16")
+    gi_s = g_gs.input("idx", (32,), "u32")
+    gy_s = g_gs.gather(gt_s, gi_s, name="gathered")
+    g_gs.mark_output(gy_s)
+    cg_gs = compile_graph(g_gs, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_gs.bank_proof.verified
+    assert any(inst.op == Op.DMA_GATHER for inst in decode_program(cg_gs.program))
+    be_gs = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_gs.load_into(be_gs)
+    outs_gs, res_gs = cg_gs.execute(be_gs, {"idx": idx_std})
+    assert res_gs.bank_conflicts == 0
+    assert np.array_equal(outs_gs[gy_s], bf16_round(tab_std)[idx_std])
+
+    tab_rc = rng.standard_normal((128, 32)).astype(np.float32) * 0.5
+    idx_rc = rng.integers(0, 128, size=(4200,), dtype=np.uint32)
+    g_gr = IRGraph("gather_rows_4200")
+    gt_r = g_gr.weight("table", tab_rc, dtype="bf16")
+    gi_r = g_gr.input("idx", (4200,), "u32")
+    gy_r = g_gr.gather(gt_r, gi_r, name="gathered_4200")
+    g_gr.mark_output(gy_r)
+    cg_gr = compile_graph(g_gr, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_gr.bank_proof.verified
+    assert sum(1 for inst in decode_program(cg_gr.program) if inst.op == Op.DMA_GATHER) == 2
+    be_gr = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_gr.load_into(be_gr)
+    outs_gr, res_gr = cg_gr.execute(be_gr, {"idx": idx_rc})
+    assert res_gr.bank_conflicts == 0
+    assert np.array_equal(outs_gr[gy_r], bf16_round(tab_rc)[idx_rc])
+
+    tab_cs = rng.standard_normal((64, 2048)).astype(np.float32) * 0.5
+    idx_cs = rng.integers(0, 64, size=(12,), dtype=np.uint32)
+    g_gc = IRGraph("gather_col_shard_4096b")
+    gt_c = g_gc.weight("table", tab_cs, dtype="bf16")
+    gi_c = g_gc.input("idx", (12,), "u32")
+    gy_c = g_gc.gather(gt_c, gi_c, name="gathered_2048")
+    g_gc.mark_output(gy_c)
+    cg_gc = compile_graph(g_gc, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_gc.bank_proof.verified
+    assert sum(1 for inst in decode_program(cg_gc.program) if inst.op == Op.DMA_GATHER) >= 2
+    be_gc = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_gc.load_into(be_gc)
+    outs_gc, res_gc = cg_gc.execute(be_gc, {"idx": idx_cs})
+    assert res_gc.bank_conflicts == 0
+    assert np.array_equal(outs_gc[gy_c], bf16_round(tab_cs)[idx_cs])
+
+    # Also verify dynamic SRAM activation table + column-sharded + streamed DRAM output
+    tab_act = rng.standard_normal((16, 2048)).astype(np.float32) * 0.5
+    idx_act = rng.integers(0, 16, size=(8,), dtype=np.uint32)
+    g_ga = IRGraph("gather_act_table_col_shard_stream")
+    gt_a0 = g_ga.input("tab_in", (16, 2048), "bf16")
+    gt_a1 = g_ga.relu(gt_a0)
+    gi_a = g_ga.input("idx", (8,), "u32")
+    gy_a = g_ga.gather(gt_a1, gi_a, name="gathered_act", stream_dram=True)
+    g_ga.mark_output(gy_a)
+    cg_ga = compile_graph(g_ga, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_ga.bank_proof.verified and gy_a in cg_ga.sram_alloc.dram_only_outputs
+    be_ga = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_ga.load_into(be_ga)
+    outs_ga, res_ga = cg_ga.execute(be_ga, {"tab_in": tab_act, "idx": idx_act})
+    assert res_ga.bank_conflicts == 0
+    assert np.array_equal(outs_ga[gy_a], np.maximum(bf16_round(tab_act), np.float32(0.0))[idx_act])
+
+    # 6. Extra edge cases: K=6144 fused_swiglu, K=6144 + stream_dram fused_linear_act, FP32 B/Y tiled matmul, FP32 col-sharded gather
+    x_sw = rng.standard_normal((1, 64)).astype(np.float32) * 0.2
+    wg_sw = rng.standard_normal((6144, 64)).astype(np.float32) * 0.08
+    wu_sw = rng.standard_normal((6144, 64)).astype(np.float32) * 0.08
+    wd_sw = rng.standard_normal((64, 6144)).astype(np.float32) * 0.05
+    g_sw = IRGraph("swiglu_inter_6144")
+    tx_sw = g_sw.input("x", (1, 64), "bf16")
+    t_gate = g_sw.silu(g_sw.linear(tx_sw, g_sw.weight("wg", wg_sw, dtype="bf16")))
+    t_up = g_sw.linear(tx_sw, g_sw.weight("wu", wu_sw, dtype="bf16"))
+    t_dn = g_sw.linear(g_sw.mul(t_gate, t_up), g_sw.weight("wd", wd_sw, dtype="bf16"))
+    g_sw.mark_output(t_dn)
+    cg_sw = compile_graph(g_sw, cfg=RTL_EXACT_CFG, linear_fmt="mx8", verify_banks=True)
+    assert cg_sw.bank_proof.verified
+    be_sw = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_sw.load_into(be_sw)
+    o_sw, r_sw = cg_sw.execute(be_sw, {"x": x_sw})
+    assert r_sw.bank_conflicts == 0
+    g_ref = bf16_round(x_sw) @ wg_sw.T
+    ref_sw = ((g_ref / (1.0 + np.exp(-g_ref))) * (bf16_round(x_sw) @ wu_sw.T)) @ wd_sw.T
+    assert _cos(o_sw[t_dn], ref_sw) > 0.99
+
+    x_fa = rng.standard_normal((1, 6144)).astype(np.float32) * 0.2
+    w_fa = rng.standard_normal((128, 6144)).astype(np.float32) * 0.05
+    g_fa = IRGraph("k6144_stream_dram_fused_relu")
+    t_fax = g_fa.input("x", (1, 6144), "bf16")
+    t_fay = g_fa.relu(g_fa.linear(t_fax, g_fa.weight("w", w_fa, dtype="bf16"), stream_dram=True))
+    g_fa.mark_output(t_fay)
+    cg_fa = compile_graph(g_fa, cfg=RTL_EXACT_CFG, linear_fmt="bf16", verify_banks=True)
+    assert cg_fa.bank_proof.verified and t_fay in cg_fa.sram_alloc.dram_only_outputs
+    be_fa = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_fa.load_into(be_fa)
+    o_fa, r_fa = cg_fa.execute(be_fa, {"x": x_fa})
+    assert r_fa.bank_conflicts == 0
+    assert _cos(o_fa[t_fay], np.maximum(bf16_round(x_fa) @ w_fa.T, np.float32(0.0))) > 0.9999
+
+    a_f32 = rng.standard_normal((2, 4224)).astype(np.float32) * 0.1
+    b_f32 = rng.standard_normal((4224, 32)).astype(np.float32) * 0.05
+    g_mf = IRGraph("tiled_matmul_src1_fp32_out_fp32_stream")
+    ta_f = g_mf.input("a", (2, 4224), "bf16")
+    tb_f = g_mf.input("b", (4224, 32), "fp32")
+    ty_f = g_mf.matmul(ta_f, tb_f, transpose_b=True, src1_fp32=True, out_fp32=True, stream_dram=True)
+    g_mf.mark_output(ty_f)
+    cg_mf = compile_graph(g_mf, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_mf.bank_proof.verified and ty_f in cg_mf.sram_alloc.dram_only_outputs
+    be_mf = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+    cg_mf.load_into(be_mf)
+    o_mf, r_mf = cg_mf.execute(be_mf, {"a": a_f32, "b": b_f32})
+    assert r_mf.bank_conflicts == 0
+    assert _cos(o_mf[ty_f], bf16_round(a_f32) @ b_f32) > 0.99999
+
+    tab_f32 = rng.standard_normal((32, 1024)).astype(np.float32) * 0.5
+    idx_f32 = rng.integers(0, 32, size=(6,), dtype=np.uint32)
+    g_gf = IRGraph("gather_fp32_4096b")
+    gt_f = g_gf.weight("table", tab_f32, dtype="fp32")
+    gi_f = g_gf.input("idx", (6,), "u32")
+    gy_f = g_gf.gather(gt_f, gi_f, name="gathered_fp32")
+    g_gf.mark_output(gy_f)
+    cg_gf = compile_graph(g_gf, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert cg_gf.bank_proof.verified
+    be_gf = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    cg_gf.load_into(be_gf)
+    o_gf, r_gf = cg_gf.execute(be_gf, {"idx": idx_f32})
+    assert r_gf.bank_conflicts == 0
+    assert np.array_equal(o_gf[gy_f], tab_f32[idx_f32])
+
+    # 7. Adversarial regressions: fused_swiglu stream_dram/oversized, matmul headroom demotion, gather zero-dim guard
+    # 7a. fused_swiglu with stream_dram=True (m=1 & m=8) + oversized [1, 40000] in 128 KB SRAM
+    for m_sw in (1, 8):
+        x_sd = rng.standard_normal((m_sw, 64)).astype(np.float32) * 0.2
+        wg_sd = rng.standard_normal((128, 64)).astype(np.float32) * 0.1
+        wu_sd = rng.standard_normal((128, 64)).astype(np.float32) * 0.1
+        wd_sd = rng.standard_normal((256, 128)).astype(np.float32) * 0.1
+        g_sd = IRGraph(f"swiglu_stream_dram_m{m_sw}")
+        tx_sd = g_sd.input("x", (m_sw, 64), "bf16")
+        tg_sd = g_sd.silu(g_sd.linear(tx_sd, g_sd.weight("wg", wg_sd, dtype="bf16")))
+        tu_sd = g_sd.linear(tx_sd, g_sd.weight("wu", wu_sd, dtype="bf16"))
+        ty_sd = g_sd.linear(g_sd.mul(tg_sd, tu_sd), g_sd.weight("wd", wd_sd, dtype="bf16"), stream_dram=True)
+        g_sd.mark_output(ty_sd)
+        cg_sd = compile_graph(g_sd, cfg=RTL_EXACT_CFG, linear_fmt="bf16", verify_banks=True)
+        assert cg_sd.bank_proof.verified and any(nd.op == "fused_swiglu" for nd in cg_sd.fused_graph.nodes)
+        assert ty_sd in cg_sd.sram_alloc.dram_only_outputs
+        be_sd = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+        cg_sd.load_into(be_sd)
+        o_sd, r_sd = cg_sd.execute(be_sd, {"x": x_sd})
+        assert r_sd.bank_conflicts == 0
+        gr_sd = bf16_round(x_sd) @ wg_sd.T
+        ref_sd = ((gr_sd / (1.0 + np.exp(-gr_sd))) * (bf16_round(x_sd) @ wu_sd.T)) @ wd_sd.T
+        assert _cos(o_sd[ty_sd], ref_sd) > 0.9999
+
+    x_s40 = rng.standard_normal((1, 64)).astype(np.float32) * 0.2
+    wg_s40 = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
+    wu_s40 = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
+    wd_s40 = rng.standard_normal((40000, 64)).astype(np.float32) * 0.1
+    g_s40 = IRGraph("swiglu_40000_128kb")
+    tx_s40 = g_s40.input("x", (1, 64), "bf16")
+    tg_s40 = g_s40.silu(g_s40.linear(tx_s40, g_s40.weight("wg", wg_s40, dtype="bf16")))
+    tu_s40 = g_s40.linear(tx_s40, g_s40.weight("wu", wu_s40, dtype="bf16"))
+    ty_s40 = g_s40.linear(g_s40.mul(tg_s40, tu_s40), g_s40.weight("wd", wd_s40, dtype="bf16"))
+    g_s40.mark_output(ty_s40)
+    cg_s40 = compile_graph(g_s40, cfg=cfg_128k, linear_fmt="mx8", verify_banks=True)
+    assert cg_s40.bank_proof.verified and any(nd.op == "fused_swiglu" for nd in cg_s40.fused_graph.nodes)
+    assert ty_s40 in cg_s40.sram_alloc.dram_only_outputs
+    be_s40 = SimBackend(dram_mb=16, cfg=cfg_128k)
+    cg_s40.load_into(be_s40)
+    o_s40, r_s40 = cg_s40.execute(be_s40, {"x": x_s40})
+    assert r_s40.bank_conflicts == 0
+    gr_s40 = bf16_round(x_s40) @ wg_s40.T
+    ref_s40 = ((gr_s40 / (1.0 + np.exp(-gr_s40))) * (bf16_round(x_s40) @ wu_s40.T)) @ wd_s40.T
+    assert _cos(o_s40[ty_s40], ref_s40) > 0.999
+
+    # 7b. matmul input demotion headroom on 1 MB RTL_EXACT_CFG: (60, 4200)x(60, 4200) & (115, 4200)x(120, 4200)
+    for m_hm, n_hm in ((60, 60), (115, 120)):
+        a_hm = rng.standard_normal((m_hm, 4200)).astype(np.float32) * 0.1
+        b_hm = rng.standard_normal((n_hm, 4200)).astype(np.float32) * 0.05
+        g_hm = IRGraph(f"matmul_headroom_{m_hm}x{n_hm}")
+        ty_hm = g_hm.matmul(g_hm.input("a", (m_hm, 4200), "bf16"), g_hm.input("b", (n_hm, 4200), "bf16"))
+        g_hm.mark_output(ty_hm)
+        cg_hm = compile_graph(g_hm, cfg=RTL_EXACT_CFG, verify_banks=True)
+        assert cg_hm.bank_proof.verified
+        be_hm = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+        cg_hm.load_into(be_hm)
+        o_hm, r_hm = cg_hm.execute(be_hm, {"a": a_hm, "b": b_hm})
+        assert r_hm.bank_conflicts == 0
+        assert _cos(o_hm[ty_hm], bf16_round(a_hm) @ bf16_round(b_hm).T) > 0.9999
+
+    # 7c. IRGraph.gather fail-fast on zero-dim table or indices
+    for bad_t, bad_i in (((0, 64), (4,)), ((16, 0), (4,)), ((16, 64), (0,))):
+        g_bad = IRGraph("gather_zero_dim")
+        g_bad.tensors["t"] = TensorSpec("t", bad_t, "bf16", "input")
+        g_bad.tensors["i"] = TensorSpec("i", bad_i, "u32", "input")
+        try:
+            g_bad.gather("t", "i")
+            raise AssertionError(f"Expected ValueError for table={bad_t}, idx={bad_i}")
+        except ValueError:
+            pass
+
 TESTS = (
     test_real_cached_safetensors_ir,
     test_sim_full_real_transformer_layer_bit_exact,
@@ -1632,4 +1949,5 @@ TESTS = (
     test_scheduler_emit_loop_bit_exact_and_guards,
     test_three_pass_compiler_and_static_bank_proof,
     test_dynamic_sram_spilling_dram_states_and_on_demand_consts,
+    test_tiled_matmul_conv2d_kn_streaming_and_gather,
 )

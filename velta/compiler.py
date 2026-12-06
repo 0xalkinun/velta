@@ -38,7 +38,7 @@ from velta.runtime import ExecResult, VeltaBackend
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim
 
 _LIN_LIKE_OPS = ("linear", "fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear")
-_PREFETCH_BARRIERS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "flash_attn", "paged_attn"))
+_PREFETCH_BARRIERS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "gather", "flash_attn", "paged_attn"))
 _W_IDX: dict[str, tuple[int, ...]] = {
     "linear": (1,), "fused_linear_act": (1,), "conv2d": (1,),
     "gather_linear": (1,), "fused_swiglu": (1, 2, 3), "fused_rmsnorm_linear": (2,),
@@ -359,12 +359,26 @@ def pass_fuse_and_quantize(
             i_gate = def_by[gate]
             gate_n = nodes_q[i_gate]
             idxs = {i_gate, i_up, i_silu, i_mul, i_dn}
-            if gate_n.op == "linear" and gate_n.inputs[0] == up_n.inputs[0] and len(idxs) == 5 and not (idxs & consumed) and all(new_tensors[t].dtype == "bf16" for t in (gate, ga, up, mid)):
+            has_explicit_dram = lambda a_: bool(a_.get("stream_dram") or a_.get("dram_output") or a_.get("layout") == "dram")
+            if (
+                gate_n.op == "linear"
+                and gate_n.inputs[0] == up_n.inputs[0]
+                and len(idxs) == 5
+                and not (idxs & consumed)
+                and not has_explicit_dram(gate_n.attrs)
+                and not has_explicit_dram(up_n.attrs)
+                and all(new_tensors[t].dtype == "bf16" for t in (gate, ga, up, mid))
+            ):
                 consumed.update(idxs)
                 dead_tensors.update((gate, ga, up, mid))
+                sw_attrs: dict[str, Any] = {
+                    "fmt_gate": gate_n.attrs["fmt"], "fmt_up": up_n.attrs["fmt"], "fmt_down": dn.attrs["fmt"],
+                }
+                for dk in ("stream_dram", "dram_output", "layout"):
+                    if dk in dn.attrs:
+                        sw_attrs[dk] = dn.attrs[dk]
                 repl[i_dn] = IRNode(
-                    "fused_swiglu", (gate_n.inputs[0], gate_n.inputs[1], up_n.inputs[1], dn.inputs[1]), dn.outputs,
-                    {"fmt_gate": gate_n.attrs["fmt"], "fmt_up": up_n.attrs["fmt"], "fmt_down": dn.attrs["fmt"]},
+                    "fused_swiglu", (gate_n.inputs[0], gate_n.inputs[1], up_n.inputs[1], dn.inputs[1]), dn.outputs, sw_attrs,
                 )
                 break
 
@@ -457,6 +471,8 @@ class SRAMAllocation:
     gather_idx_base: int = 0
     prologue_tensors: frozenset[str] = field(default_factory=frozenset)
     root_of: dict[str, str] = field(default_factory=dict)
+    dram_only: frozenset[str] = field(default_factory=frozenset)
+    dram_only_outputs: frozenset[str] = field(default_factory=frozenset)
 
     def addr_at(self, node_idx: int, tensor: str) -> int:
         return self.node_offsets.get((node_idx, tensor), self.offsets[tensor])
@@ -467,12 +483,18 @@ def _tensor_m_k(spec: TensorSpec) -> tuple[int, int]:
 
 
 def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
-    non_dram, dram_cand, gather_idx, conv_in = set(), set(), set(), set()
+    non_dram, dram_cand, gather_idx, conv_in, gather_tab = set(), set(), set(), set(), set()
     for node in graph.nodes:
         op, ins = node.op, node.inputs
         if op == "conv2d":
             conv_in.add(ins[0])
             dram_cand.add(ins[1])
+        elif op == "gather":
+            gather_tab.add(ins[0])
+            if graph.tensors[ins[1]].role in ("input", "weight", "const"):
+                gather_idx.add(ins[1])
+            else:
+                non_dram.add(ins[1])
         elif op == "flash_attn":
             non_dram.update(ins[0:3])
             dram_cand.update(ins[3:5])
@@ -491,41 +513,205 @@ def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
     state_upd_vals = set(graph.state_updates.values())
     for x in conv_in:
         (dram_cand if (x in graph.inputs and x not in non_dram and x not in graph.outputs and x not in state_upd_vals) else non_dram).add(x)
+    for t in gather_tab:
+        sp_t = graph.tensors[t]
+        if sp_t.role in ("weight", "const", "input") and t not in non_dram and t not in state_upd_vals and t not in graph.states:
+            dram_cand.add(t)
+        else:
+            non_dram.add(t)
     return dram_cand - non_dram, gather_idx
 
 
-def _tiled_scratch_reqs(m: int, n: int, k: int, fmt: str, sram_plan: SRAMPlan, mt0: int, nt0: int, kt0: int) -> list[tuple[str, int]]:
-    if m <= 4:
-        return []
+def _decode_k_tile(k: int, fmt: str, sram_plan: SRAMPlan) -> int:
+    if fmt in ("mx4", "int4", "mx8", "int8"):
+        max_slot_k = max(GROUP_SIZE, (sram_plan.w_slot_bytes // BLOCK_NBYTES[fmt]) * GROUP_SIZE)
+        return min(k, 4064, max_slot_k)
+    max_slot_k = max(1, sram_plan.w_slot_bytes // 2)
+    return min(k, 4095, max_slot_k)
+
+
+def _clamp_decode_nt(
+    m: int, n: int, kt: int, fmt: str, sram_plan: SRAMPlan, n_tile: int, bank: int, act_limit: int,
+    *, k_chunked: bool, out_is_dram: bool,
+) -> int:
+    nt = min(n, n_tile, 4095, max(1, sram_plan.w_slot_bytes // _row_bytes(kt, fmt)))
+    if k_chunked or out_is_dram:
+        eb = 4 if k_chunked else 2
+        cap = max(256, min(bank, act_limit // 2))
+        nt = min(nt, max(1, cap // (m * eb)))
+    return nt
+
+
+def _conv2d_spatial_tile(oh: int, ow: int, k_pad: int, bank: int, act_limit: int) -> tuple[int, int, int]:
+    budget = max(k_pad * 2, min(bank // 2, 64 * 1024, max(4096, act_limit // 3)))
+    row_b = ow * k_pad * 2
+    if row_b <= budget:
+        oh_t = max(1, min(oh, budget // row_b))
+        ow_t = ow
+    else:
+        oh_t = 1
+        ow_t = max(1, min(ow, budget // (k_pad * 2)))
+    return oh_t, ow_t, oh_t * ow_t
+
+
+def _matmul_needs_tiling(node: IRNode, graph: IRGraph, dram_only: set[str] | frozenset[str]) -> bool:
+    a, b = node.inputs
+    y = node.outputs[0]
+    m, k = graph.tensors[a].shape
+    n = graph.tensors[y].shape[1]
+    return (m > 65535) or (n > 4095) or (k > 4095) or (a in dram_only) or (b in dram_only) or (y in dram_only)
+
+
+def _matmul_tile_dims(
+    m: int, n: int, k: int, b_eb: int, out_fp32: bool, mt0: int, nt0: int, kt0: int, act_limit: int,
+) -> tuple[int, int, int]:
+    mt = min(m, mt0, 4095)
+    nt = min(n, nt0, 4095 // b_eb)
+    kt = min(k, kt0, 4095 // b_eb)
+    budget = max(4096, min(192 * 1024, act_limit // 3))
+    while True:
+        acc_eb = 4 if (k > kt or out_fp32) else 2
+        tot = _align(mt * kt * 2, 64) + _align(nt * kt * b_eb, 64) + _align(mt * nt * acc_eb, 64)
+        if tot <= budget:
+            return mt, nt, kt
+        if kt >= nt and kt > 16:
+            kt = max(16, kt // 2)
+        elif nt > 16:
+            nt = max(16, nt // 2)
+        elif mt > 1:
+            mt = max(1, mt // 2)
+        elif kt > 1:
+            kt = max(1, kt // 2)
+        elif nt > 1:
+            nt = max(1, nt // 2)
+        else:
+            return mt, nt, kt
+
+
+def _gather_plan(
+    n_rows: int, full_row_bytes: int, elem_b: int, bank: int, act_limit: int, out_is_dram: bool,
+) -> tuple[int, int, int]:
+    if full_row_bytes <= 4095 and not out_is_dram:
+        return full_row_bytes, 0, 0
+    if full_row_bytes <= 4095:
+        budget = max(full_row_bytes, min(bank // 2, 64 * 1024, max(4096, act_limit // 2)))
+        r_tile = max(1, min(n_rows, 4095, budget // full_row_bytes))
+        return full_row_bytes, r_tile, r_tile * full_row_bytes
+    ck_max = (4032 // elem_b) * elem_b
+    budget = max(ck_max, min(bank // 2, 64 * 1024, max(ck_max, act_limit // 2)))
+    r_tile = max(1, min(n_rows, 4095, budget // ck_max))
+    return ck_max, r_tile, r_tile * ck_max
+
+
+def _tiled_scratch_reqs(
+    m: int, n: int, k: int, fmt: str, sram_plan: SRAMPlan, mt0: int, nt0: int, kt0: int,
+    bank: int, act_limit: int, *, out_is_dram: bool = False, force_tiled2d: bool = False,
+) -> list[tuple[str, int]]:
+    if m <= 4 and not force_tiled2d:
+        kt = _decode_k_tile(k, fmt, sram_plan)
+        k_chunked = k > kt
+        nt = _clamp_decode_nt(
+            m, n, kt, fmt, sram_plan, nt0, bank, act_limit, k_chunked=k_chunked, out_is_dram=out_is_dram,
+        )
+        if k_chunked:
+            reqs: list[tuple[str, int]] = [("acc", m * nt * 4)]
+            if m > 1:
+                reqs.append(("a_tile", m * kt * 2))
+            return reqs
+        return [("out_tile", m * nt * 2)] if out_is_dram else []
     if fmt in ("mx4", "int4", "mx8", "int8") and k > kt0 and kt0 % GROUP_SIZE != 0:
         raise ValueError(f"k_tile={kt0} must be a multiple of GROUP_SIZE={GROUP_SIZE} for quantized fmt={fmt!r}")
     mt, kt = min(m, mt0), min(k, kt0)
     nt = min(n, nt0, max(1, min(4095, sram_plan.w_slot_bytes // _row_bytes(kt, fmt))))
     if k > kt:
         return [("a_tile", mt * kt * 2), ("acc", mt * nt * 4)]
-    return [("acc", mt * nt * 2)] if (m > mt or n > nt) else []
+    return [("acc", mt * nt * 2)] if (m > mt or n > nt or out_is_dram) else []
 
 
-def _node_scratch_reqs(node: IRNode, graph: IRGraph, sp: SRAMPlan, m_t: int, n_t: int, k_t: int) -> list[tuple[str, int]]:
+def _node_scratch_reqs(
+    node: IRNode, graph: IRGraph, sp: SRAMPlan, m_t: int, n_t: int, k_t: int,
+    bank: int, act_limit: int, dram_only: set[str] | frozenset[str],
+) -> list[tuple[str, int]]:
     op = node.op
     if op == "fused_swiglu":
         m, d = _tensor_m_k(graph.tensors[node.inputs[0]])
         inter = graph.tensors[node.inputs[1]].shape[0]
+        out_dim = graph.tensors[node.inputs[3]].shape[0]
+        y_is_dram = node.outputs[0] in dram_only
         reqs = [("gate", m * inter * 2), ("up", m * inter * 2)]
         if m > 4:
-            mt, kt, nt = min(m, m_t), min(max(d, inter), k_t), min(max(d, inter), n_t)
+            mt, kt, nt = min(m, m_t), min(max(d, inter), k_t), min(max(d, inter, out_dim), n_t)
             reqs.extend([("a_tile", mt * kt * 2), ("acc", mt * nt * 4)])
+        else:
+            max_acc, max_a, out_tile_sz = 0, 0, 0
+            for w_name, fmt_k in (
+                (node.inputs[1], "fmt_gate"), (node.inputs[2], "fmt_up"), (node.inputs[3], "fmt_down"),
+            ):
+                ws = graph.tensors[w_name]
+                fmt = node.attrs.get(fmt_k) or ws.fmt or ws.dtype
+                kt = _decode_k_tile(ws.shape[1], fmt, sp)
+                wd_dram = y_is_dram and (fmt_k == "fmt_down")
+                if ws.shape[1] > kt:
+                    nt = _clamp_decode_nt(
+                        m, ws.shape[0], kt, fmt, sp, n_t, bank, act_limit, k_chunked=True, out_is_dram=wd_dram,
+                    )
+                    max_acc = max(max_acc, m * nt * 4)
+                    if m > 1:
+                        max_a = max(max_a, m * kt * 2)
+                elif wd_dram:
+                    nt = _clamp_decode_nt(
+                        m, ws.shape[0], kt, fmt, sp, n_t, bank, act_limit, k_chunked=False, out_is_dram=True,
+                    )
+                    out_tile_sz = m * nt * 2
+            if max_a > 0:
+                reqs.append(("a_tile", max_a))
+            if max_acc > 0:
+                reqs.append(("acc", max_acc))
+            if out_tile_sz > 0:
+                reqs.append(("out_tile", out_tile_sz))
         return reqs
     if op in ("linear", "fused_linear_act", "fused_rmsnorm_linear"):
         m, k = _tensor_m_k(graph.tensors[node.inputs[0]])
         ws = graph.tensors[node.inputs[2 if op == "fused_rmsnorm_linear" else 1]]
         reqs = [("norm", m * k * 2)] if op == "fused_rmsnorm_linear" else []
-        return reqs + _tiled_scratch_reqs(m, ws.shape[0], k, node.attrs.get("fmt") or ws.fmt or ws.dtype, sp, m_t, n_t, k_t)
+        return reqs + _tiled_scratch_reqs(
+            m, ws.shape[0], k, node.attrs.get("fmt") or ws.fmt or ws.dtype, sp, m_t, n_t, k_t,
+            bank, act_limit, out_is_dram=(node.outputs[0] in dram_only),
+        )
+    if op == "matmul":
+        if not _matmul_needs_tiling(node, graph, dram_only):
+            return []
+        a, b = node.inputs
+        y = node.outputs[0]
+        m, k = graph.tensors[a].shape
+        n = graph.tensors[y].shape[1]
+        b_eb = 4 if (node.attrs.get("src1_fp32") or graph.tensors[b].dtype == "fp32") else 2
+        out_fp32 = bool(node.attrs.get("out_fp32") or graph.tensors[y].dtype == "fp32")
+        mt, nt, kt = _matmul_tile_dims(m, n, k, b_eb, out_fp32, m_t, n_t, k_t, act_limit)
+        acc_eb = 4 if (k > kt or out_fp32) else 2
+        return [("a_tile", mt * kt * 2), ("b_tile", nt * kt * b_eb), ("acc", mt * nt * acc_eb)]
     if op == "conv2d":
         oh, ow, cout = graph.tensors[node.outputs[0]].shape
         ws = graph.tensors[node.inputs[1]]
         k_pad = int(node.attrs.get("k_pad", ws.shape[1]))
-        return [("im2col", oh * ow * k_pad * 2)] + _tiled_scratch_reqs(oh * ow, cout, k_pad, node.attrs.get("fmt") or ws.fmt or ws.dtype, sp, m_t, n_t, k_t)
+        _, _, m_chunk = _conv2d_spatial_tile(oh, ow, k_pad, bank, act_limit)
+        y_is_dram = node.outputs[0] in dram_only
+        use_out_tile = y_is_dram and (m_chunk * cout * 2 <= min(bank // 2, 64 * 1024))
+        reqs = [("im2col", m_chunk * k_pad * 2)]
+        if use_out_tile:
+            reqs.append(("conv_out", m_chunk * cout * 2))
+        reqs.extend(
+            _tiled_scratch_reqs(
+                m_chunk, cout, k_pad, node.attrs.get("fmt") or ws.fmt or ws.dtype, sp, m_t, n_t, k_t,
+                bank, act_limit, out_is_dram=(y_is_dram and not use_out_tile), force_tiled2d=(m_chunk > 4),
+            )
+        )
+        return reqs
+    if op == "gather":
+        t_sp, idx_sp = graph.tensors[node.inputs[0]], graph.tensors[node.inputs[1]]
+        elem_b = _elem_bytes(t_sp.dtype)
+        _, _, buf_b = _gather_plan(idx_sp.shape[0], t_sp.shape[1] * elem_b, elem_b, bank, act_limit, node.outputs[0] in dram_only)
+        return [("gather_buf", buf_b)] if buf_b > 0 else []
     if op == "paged_attn":
         hd, sl = int(node.attrs["hd"]), int(node.attrs["seq_len"])
         return [("k", sl * hd * 2), ("v", sl * hd * 2), ("scores", sl * 2), ("scale", 64)]
@@ -593,6 +779,86 @@ def pass_allocate_sram(
         flash_attn, fa_bank0_end, fa_forbid = None, 0, ()
 
     dram_only, gather_idx = _classify_sram_roles(graph)
+    dram_only_outputs: set[str] = set()
+    state_upd_vals = set(graph.state_updates.values())
+    consumer_roles: dict[str, set[str]] = {}
+    for nd in graph.nodes:
+        op_n, ins_n = nd.op, nd.inputs
+        if op_n == "conv2d":
+            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
+            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
+        elif op_n == "gather":
+            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
+            consumer_roles.setdefault(ins_n[1], set()).add("sram_only")
+        elif op_n == "matmul":
+            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
+            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
+        elif op_n == "flash_attn":
+            for t in ins_n[0:3]:
+                consumer_roles.setdefault(t, set()).add("sram_only")
+            for t in ins_n[3:5]:
+                consumer_roles.setdefault(t, set()).add("dram_ok")
+        elif op_n == "paged_attn":
+            consumer_roles.setdefault(ins_n[0], set()).add("sram_only")
+            for t in ins_n[1:3]:
+                consumer_roles.setdefault(t, set()).add("dram_ok")
+            consumer_roles.setdefault(ins_n[3], set()).add("sram_only")
+        elif op_n == "gather_linear":
+            consumer_roles.setdefault(ins_n[0], set()).add("sram_only")
+            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
+            consumer_roles.setdefault(ins_n[2], set()).add("sram_only")
+        else:
+            w_idxs = _W_IDX.get(op_n, ())
+            for idx_i, t in enumerate(ins_n):
+                consumer_roles.setdefault(t, set()).add("dram_ok" if idx_i in w_idxs else "sram_only")
+
+    def _can_be_dram_tensor(t: str) -> bool:
+        return (
+            t not in gather_idx
+            and t not in state_upd_vals
+            and t not in graph.states
+            and all(r == "dram_ok" for r in consumer_roles.get(t, ()))
+        )
+
+    for nd in graph.nodes:
+        if nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather"):
+            y_n = nd.outputs[0]
+            ys_n = graph.tensors[y_n]
+            explicit_dram = bool(nd.attrs.get("stream_dram") or nd.attrs.get("dram_output") or nd.attrs.get("layout") == "dram")
+            ys_al = _align(max(ys_n.nbytes, 1), 64)
+            has_any_c = bool(consumer_roles.get(y_n))
+            if _can_be_dram_tensor(y_n) and (
+                explicit_dram
+                or ys_al > act_limit
+                or (y_n in graph.outputs and not has_any_c and ys_al > act_limit // 2)
+            ):
+                dram_only.add(y_n)
+                dram_only_outputs.add(y_n)
+        if nd.op == "matmul":
+            a_n, b_n = nd.inputs
+            y_n = nd.outputs[0]
+            for t in (a_n, b_n):
+                sp_t = graph.tensors[t]
+                if t not in dram_only and sp_t.role in ("input", "weight", "const") and _can_be_dram_tensor(t):
+                    if _align(max(sp_t.nbytes, 1), 64) > act_limit:
+                        dram_only.add(t)
+            a_sz = _align(max(graph.tensors[a_n].nbytes, 1), 64)
+            b_sz = _align(max(graph.tensors[b_n].nbytes, 1), 64)
+            y_al = 0 if y_n in dram_only else _align(max(graph.tensors[y_n].nbytes, 1), 64)
+            m_mm, k_mm = graph.tensors[a_n].shape
+            n_mm = graph.tensors[y_n].shape[1]
+            b_eb = 4 if (nd.attrs.get("src1_fp32") or graph.tensors[b_n].dtype == "fp32") else 2
+            out_fp32 = bool(nd.attrs.get("out_fp32") or graph.tensors[y_n].dtype == "fp32")
+            mt_m, nt_m, kt_m = _matmul_tile_dims(m_mm, n_mm, k_mm, b_eb, out_fp32, m_tile, n_tile, k_tile, act_limit)
+            acc_eb = 4 if (k_mm > kt_m or out_fp32) else 2
+            mm_sc = _align(mt_m * kt_m * 2, 64) + _align(nt_m * kt_m * b_eb, 64) + _align(mt_m * nt_m * acc_eb, 64)
+            for t in sorted((b_n, a_n), key=lambda x: -graph.tensors[x].nbytes):
+                rem_sz = (0 if a_n in dram_only else a_sz) + (0 if b_n in dram_only else b_sz)
+                sc_need = mm_sc if _matmul_needs_tiling(nd, graph, dram_only) else 0
+                if rem_sz + sc_need + y_al <= act_limit:
+                    break
+                if t not in dram_only and graph.tensors[t].role in ("input", "weight", "const") and _can_be_dram_tensor(t):
+                    dram_only.add(t)
     n_nodes = len(graph.nodes)
 
     # Track canonical root for copy(mode="view") alias groups so eviction/reload never leaves stale views
@@ -924,15 +1190,17 @@ def pass_allocate_sram(
 
         # Allocate node scratch (not evictable while node i runs)
         sc_blks: list[tuple[int, int]] = []
-        for tag, sb in _node_scratch_reqs(node, graph, sram_plan, m_tile, n_tile, k_tile):
+        for tag, sb in _node_scratch_reqs(node, graph, sram_plan, m_tile, n_tile, k_tile, bank, act_limit, dram_only):
             sa, ssz = ensure_space(sb, pinned, i, forbid=forbid)
             total_unreused += ssz
             scratch[(i, tag)] = (sa, sb)
             sc_blks.append((sa, ssz))
 
-        # Allocate node outputs (honoring dead-operand in_place_dst when safe)
+        # Allocate node outputs (honoring dead-operand in_place_dst when safe; skip dram_only_outputs)
         ip_src = node.attrs.get("in_place_dst")
         for out in node.outputs:
+            if out in dram_only:
+                continue
             nb = graph.tensors[out].nbytes
             aligned = _align(max(nb, 1), 64)
             can_ip = (
@@ -1112,6 +1380,8 @@ def pass_allocate_sram(
         gather_idx_base=gather_idx_base,
         prologue_tensors=frozenset(prologue_tensors),
         root_of=root_of,
+        dram_only=frozenset(dram_only),
+        dram_only_outputs=frozenset(dram_only_outputs),
     )
 
 
@@ -1224,6 +1494,7 @@ class _Pass3Lowerer:
         self.spill_dram: dict[str, int] = {}
         self.w_row_dram: dict[str, tuple[int, str, int, int]] = {}
         self.w_tiled_dram: dict[tuple[str, int, int], dict[tuple[int, int], tuple[int, int]]] = {}
+        self.gather_shards_dram: dict[str, list[tuple[int, int, int]]] = {}
         self.sched = DoubleBufferScheduler(sram_alloc.sram_plan)
         self.prog, self.bf16_fmt = self.sched.prog, int(FMT_TO_CODE["bf16"])
         self.prefetch_kind: str | None = None
@@ -1300,9 +1571,37 @@ class _Pass3Lowerer:
                     self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
                 self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
 
+        for name in sorted(self.sram_alloc.dram_only_outputs):
+            if name not in self.out_dram:
+                sp = fused.tensors[name]
+                addr = self._dalloc(sp.nbytes)
+                self.out_dram[name] = addr
+                self.tensor_dram[name] = addr
+
+        # Static gather tables with row_bytes > 4095 used exclusively by gather are pre-sharded in DRAM
+        gather_only_sharded: set[str] = set()
+        for node in fused.nodes:
+            if node.op == "gather":
+                t_name = node.inputs[0]
+                ts = fused.tensors[t_name]
+                if (
+                    ts.shape[1] * _elem_bytes(ts.dtype) > 4095
+                    and t_name in self.sram_alloc.dram_only
+                    and t_name in fused.data
+                    and ts.role in ("weight", "const")
+                    and t_name not in fused.outputs
+                    and all(nd.op == "gather" and nd.inputs[0] == t_name for nd in fused.nodes if t_name in nd.inputs)
+                ):
+                    gather_only_sharded.add(t_name)
+
         streamed_weights = {w for nd in fused.nodes for w in _weight_inputs(nd)}
         for name, sp in fused.tensors.items():
-            if name in self.tensor_dram or (name in streamed_weights and name not in self.offsets) or sp.role not in ("const", "state", "weight", "input"):
+            if (
+                name in self.tensor_dram
+                or (name in streamed_weights and name not in self.offsets)
+                or name in gather_only_sharded
+                or sp.role not in ("const", "state", "weight", "input")
+            ):
                 continue
             val = fused.data.get(name)
             raw = pack_blocks(val) if isinstance(val, QuantTensor) else (_encode_typed(np.asarray(val), sp.dtype) if val is not None else bytes(sp.nbytes))
@@ -1312,7 +1611,13 @@ class _Pass3Lowerer:
 
         max_ones_n = 0
         for node in fused.nodes:
-            if (node.op in _LIN_LIKE_OPS and _tensor_m_k(fused.tensors[node.inputs[0]])[0] <= 4) or node.op == "gather_linear":
+            if node.op in _LIN_LIKE_OPS and _tensor_m_k(fused.tensors[node.inputs[0]])[0] <= 4:
+                for wn in _weight_inputs(node):
+                    ws = fused.tensors[wn]
+                    wfmt = ws.fmt or ws.dtype
+                    if ws.shape[1] <= _decode_k_tile(ws.shape[1], wfmt, self.sram_alloc.sram_plan):
+                        self._get_w_row(wn)
+            elif node.op == "gather_linear":
                 for wn in _weight_inputs(node):
                     self._get_w_row(wn)
             elif node.op in ("add", "sub") and "bcast" in node.attrs:
@@ -1348,6 +1653,12 @@ class _Pass3Lowerer:
                 return None
             m, w0 = _tensor_m_k(self.fused.tensors[nj.inputs[0]])[0], _weight_inputs(nj)[0]
             if mode == "decode" and m <= 4:
+                ws0 = self.fused.tensors[w0]
+                wf0 = ws0.fmt or ws0.dtype
+                if ws0.shape[1] > _decode_k_tile(ws0.shape[1], wf0, self.sram_alloc.sram_plan):
+                    return None
+                if nj.outputs[0] in self.sram_alloc.dram_only:
+                    return None
                 wd, wf, wn_n, wn_k = self._get_w_row(w0)
                 return (wd, wn_n, wn_k, wf, self.n_tile)
             if mode == "tiled2d" and m > 4:
@@ -1424,16 +1735,175 @@ class _Pass3Lowerer:
         if pending_slot2 and not is_epilogue:
             self.prog.append(wait_dma(1 << 2))
 
+    def _act_limit(self) -> int:
+        sp = self.sram_alloc.sram_plan
+        g_base = self.sram_alloc.gather_bank_base
+        return (g_base if g_base is not None else sp.act_limit) - 64
+
+    def _dram_addr_of(self, name: str) -> int:
+        if name in self.out_dram:
+            return self.out_dram[name]
+        return self.tensor_dram[name]
+
+    def _emit_dram_load_2d(
+        self, sram_addr: int, dram_addr: int, rows: int, col_bytes: int, dram_stride: int, fmt_c: int,
+    ) -> None:
+        if dram_stride == col_bytes:
+            self.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=fmt_c, sram_addr=sram_addr, dram_addr=dram_addr, size=rows * col_bytes))
+        elif rows <= 4095 and col_bytes <= 4095 and dram_stride <= 0xFFFFFF:
+            self.prog.append(
+                Inst(
+                    op=Op.DMA_LOAD_2D, slot=2, fmt=fmt_c, sram_addr=sram_addr, dram_addr=dram_addr,
+                    size=_pack_dma_2d_size(rows, col_bytes, "tiled DMA_LOAD_2D"), stride=dram_stride,
+                )
+            )
+        else:
+            for r in range(rows):
+                self.prog.append(
+                    Inst(
+                        op=Op.DMA_LOAD, slot=2, fmt=fmt_c,
+                        sram_addr=sram_addr + r * col_bytes, dram_addr=dram_addr + r * dram_stride, size=col_bytes,
+                    )
+                )
+
+    def _get_gather_shards(self, t_name: str, full_rb: int, ck_max: int) -> list[tuple[int, int, int]]:
+        if t_name not in self.gather_shards_dram:
+            ts = self.fused.tensors[t_name]
+            v_rows = ts.shape[0]
+            raw = _encode_typed(np.asarray(self.fused.data[t_name]), ts.dtype)
+            shards: list[tuple[int, int, int]] = []
+            for c0_b in range(0, full_rb, ck_max):
+                ck_b = min(ck_max, full_rb - c0_b)
+                blob = b"".join(raw[v * full_rb + c0_b : v * full_rb + c0_b + ck_b] for v in range(v_rows))
+                shards.append((c0_b, ck_b, self._dalloc(len(blob), blob)))
+            self.gather_shards_dram[t_name] = shards
+        return self.gather_shards_dram[t_name]
+
+    def _emit_linear_decode_stream_or_kchunk(
+        self, *, dst_sram: int | None, dst_dram: int | None, src_sram: int, w_name: str,
+        m: int, n: int, k: int, fmt: str, kt: int, nt_e: int,
+        s_a_tile: int | None, s_acc: int | None, s_out: int | None, act: str | None,
+        next_prefetch: tuple[int, int, int, str, int] | None = None,
+    ) -> None:
+        op, base_flags = _matmul_op_and_flags(fmt)
+        prog, sched = self.prog, self.sched
+        act_op = _EW_MAP[act] if act is not None else None
+        n_tiles = [(n0, min(nt_e, n - n0)) for n0 in range(0, n, nt_e)]
+
+        if k <= kt:
+            # Decode N-chunked output streaming to dst_dram (no K-chunking)
+            assert dst_dram is not None and s_out is not None
+            wd, _, _, _ = self._get_w_row(w_name)
+            rbytes = _row_bytes(k, fmt)
+            if sched._prefetched is not None:
+                cur_slot, cur_buf = sched._prefetched
+                sched._prefetched = None
+            else:
+                cur_slot, cur_buf = sched._issue_load(wd + n_tiles[0][0] * rbytes, n_tiles[0][1] * rbytes, fmt)
+            for ti, (n0, tn) in enumerate(n_tiles):
+                prog.extend([wait_dma(1 << cur_slot), wait_comp()])
+                if ti + 1 < len(n_tiles):
+                    n1, tn1 = n_tiles[ti + 1]
+                    nxt_slot, nxt_buf = sched._issue_load(wd + n1 * rbytes, tn1 * rbytes, fmt)
+                elif next_prefetch is not None:
+                    nd, nn, nk, nf, nnt = next_prefetch
+                    t0 = sched._clamp_n_tile(nn, nk, nf, nnt)
+                    sched._prefetched = sched._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
+                    nxt_slot, nxt_buf = -1, -1
+                else:
+                    nxt_slot, nxt_buf = -1, -1
+                for r in range(m):
+                    prog.append(
+                        Inst(
+                            op=op, flags=base_flags, dst=s_out + r * tn * 2,
+                            src0=src_sram + r * k * 2, src1=cur_buf, dim0=1, dim1=tn, dim2=k,
+                        )
+                    )
+                prog.append(wait_comp())
+                if act_op is not None:
+                    _emit_ew(prog, act_op, dst=s_out, src0=s_out, n_elem=m * tn)
+                    prog.append(wait_comp())
+                if m == 1:
+                    prog.append(
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=s_out, dram_addr=dst_dram + n0 * 2, size=tn * 2)
+                    )
+                else:
+                    for r in range(m):
+                        prog.append(
+                            Inst(
+                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
+                                sram_addr=s_out + r * tn * 2, dram_addr=dst_dram + (r * n + n0) * 2, size=tn * 2,
+                            )
+                        )
+                prog.append(wait_dma(1 << 2))
+                cur_slot, cur_buf = nxt_slot, nxt_buf
+            return
+
+        # K-chunked decode linear (K > kt, e.g. K = 6144 > 4064) with ping/pong weight prefetch
+        assert s_acc is not None
+        tile_w = self._get_w_tiled(w_name, nt_e, kt)
+        k_steps = list(range(0, k, kt))
+        cur_slot, cur_buf = sched._issue_load(*tile_w[(n_tiles[0][0], k_steps[0])], fmt)
+        for ti, (n0, tn) in enumerate(n_tiles):
+            for ki, k0 in enumerate(k_steps):
+                tk = min(kt, k - k0)
+                if m == 1:
+                    a_buf = src_sram + k0 * 2
+                else:
+                    assert s_a_tile is not None
+                    if ki > 0:
+                        prog.append(wait_comp())
+                    for r in range(m):
+                        _emit_ew(prog, VecOp.COPY, dst=s_a_tile + r * tk * 2, src0=src_sram + (r * k + k0) * 2, n_elem=tk)
+                    a_buf = s_a_tile
+                prog.extend([wait_comp(), wait_dma(1 << cur_slot)])
+                if ki + 1 < len(k_steps):
+                    nxt_slot, nxt_buf = sched._issue_load(*tile_w[(n0, k_steps[ki + 1])], fmt)
+                elif ti + 1 < len(n_tiles):
+                    nxt_slot, nxt_buf = sched._issue_load(*tile_w[(n_tiles[ti + 1][0], k_steps[0])], fmt)
+                else:
+                    nxt_slot, nxt_buf = -1, -1
+                flags = base_flags | (MM_ACCUMULATE if ki > 0 else 0) | (MM_OUT_FP32 if ki < len(k_steps) - 1 else 0)
+                prog.append(Inst(op=op, flags=flags, dst=s_acc, src0=a_buf, src1=cur_buf, dim0=m, dim1=tn, dim2=tk))
+                cur_slot, cur_buf = nxt_slot, nxt_buf
+            prog.append(wait_comp())
+            if act_op is not None:
+                _emit_ew(prog, act_op, dst=s_acc, src0=s_acc, n_elem=m * tn)
+                prog.append(wait_comp())
+            if dst_dram is not None:
+                if m == 1:
+                    prog.append(
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=s_acc, dram_addr=dst_dram + n0 * 2, size=tn * 2)
+                    )
+                else:
+                    for r in range(m):
+                        prog.append(
+                            Inst(
+                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
+                                sram_addr=s_acc + r * tn * 2, dram_addr=dst_dram + (r * n + n0) * 2, size=tn * 2,
+                            )
+                        )
+                prog.append(wait_dma(1 << 2))
+            else:
+                assert dst_sram is not None
+                if m == 1:
+                    _emit_ew(prog, VecOp.COPY, dst=dst_sram + n0 * 2, src0=s_acc, n_elem=tn)
+                else:
+                    for r in range(m):
+                        _emit_ew(prog, VecOp.COPY, dst=dst_sram + (r * n + n0) * 2, src0=s_acc + r * tn * 2, n_elem=tn)
+                prog.append(wait_comp())
+
     def _emit_tiled_2d(
-        self, *, dst_sram: int, src_sram: int, tile_w_dram: dict[tuple[int, int], tuple[int, int]],
+        self, *, dst_sram: int | None, src_sram: int, tile_w_dram: dict[tuple[int, int], tuple[int, int]],
         m: int, n: int, k: int, fmt: str, nt: int, kt: int,
         s_a_tile: int | None, s_acc: int | None, act: str | None, next_prefetch: tuple[int, int, str] | None,
+        dst_dram: int | None = None,
     ) -> None:
         op, base_flags = _matmul_op_and_flags(fmt)
         prog, sched = self.prog, self.sched
         mt, k_steps = min(m, self.m_tile), list(range(0, k, kt))
         act_op = _EW_MAP[act] if act is not None else None
-        direct_dst = (len(k_steps) == 1) and (n == nt) and (m == mt)
+        direct_dst = (dst_dram is None) and (len(k_steps) == 1) and (n == nt) and (m == mt)
         mn_tiles = [(m0, min(mt, m - m0), n0, min(nt, n - n0)) for m0 in range(0, m, mt) for n0 in range(0, n, nt)]
         if sched._prefetched is not None:
             cur_slot, cur_buf = sched._prefetched
@@ -1473,7 +1943,22 @@ class _Pass3Lowerer:
             if act_op is not None:
                 _emit_ew(prog, act_op, dst=out_buf, src0=out_buf, n_elem=tm * tn)
                 prog.append(wait_comp())
-            if not direct_dst:
+            if dst_dram is not None:
+                if n == tn:
+                    prog.append(
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=out_buf, dram_addr=dst_dram + m0 * n * 2, size=tm * tn * 2)
+                    )
+                else:
+                    for r in range(tm):
+                        prog.append(
+                            Inst(
+                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
+                                sram_addr=out_buf + r * tn * 2, dram_addr=dst_dram + ((m0 + r) * n + n0) * 2, size=tn * 2,
+                            )
+                        )
+                prog.append(wait_dma(1 << 2))
+            elif not direct_dst:
+                assert dst_sram is not None
                 if n == tn:
                     _emit_ew(prog, VecOp.COPY, dst=dst_sram + m0 * n * 2, src0=out_buf, n_elem=tm * tn)
                 else:
@@ -1482,13 +1967,35 @@ class _Pass3Lowerer:
                 prog.append(wait_comp())
 
     def _lower_lin(
-        self, src_s: int, dst_s: int, w_name: str, m: int, *, act: str | None = None,
+        self, src_s: int, dst_s: int | None, w_name: str, m: int, *, act: str | None = None,
         lookahead: tuple[int, int, int, str, int] | None = None, lookahead_2d: tuple[int, int, str] | None = None,
-        sc_a: int | None = None, sc_acc: int | None = None,
+        sc_a: int | None = None, sc_acc: int | None = None, sc_out: int | None = None,
+        dst_dram: int | None = None, force_tiled2d: bool = False,
     ) -> None:
-        if m <= 4:
+        ws = self.fused.tensors[w_name]
+        n, k, fmt = ws.shape[0], ws.shape[1], (ws.fmt or ws.dtype)
+        if m <= 4 and not force_tiled2d:
+            kt = _decode_k_tile(k, fmt, self.sram_alloc.sram_plan)
+            k_chunked = k > kt
+            if k_chunked or dst_dram is not None:
+                if k_chunked or self.prefetch_kind != "decode":
+                    self._flush_prefetch()
+                nt_e = _clamp_decode_nt(
+                    m, n, kt, fmt, self.sram_alloc.sram_plan, self.n_tile,
+                    self.cfg.sram_bank_bytes, self._act_limit(),
+                    k_chunked=k_chunked, out_is_dram=(dst_dram is not None),
+                )
+                self._emit_linear_decode_stream_or_kchunk(
+                    dst_sram=dst_s, dst_dram=dst_dram, src_sram=src_s, w_name=w_name,
+                    m=m, n=n, k=k, fmt=fmt, kt=kt, nt_e=nt_e,
+                    s_a_tile=sc_a, s_acc=sc_acc, s_out=sc_out, act=act,
+                    next_prefetch=None if k_chunked else lookahead,
+                )
+                self.prefetch_kind = "decode" if self.sched._prefetched is not None else None
+                return
             if self.prefetch_kind != "decode":
                 self._flush_prefetch()
+            assert dst_s is not None
             wd, fmt, n, k = self._get_w_row(w_name)
             self.sched.emit_linear_decode(dst_sram=dst_s, src_sram=src_s, w_dram=wd, m=m, n=n, k=k, fmt=fmt, n_tile=self.n_tile, next_prefetch=lookahead)
             self.prefetch_kind = "decode" if self.sched._prefetched is not None else None
@@ -1499,15 +2006,14 @@ class _Pass3Lowerer:
         else:
             if self.prefetch_kind != "tiled2d":
                 self._flush_prefetch()
-            ws = self.fused.tensors[w_name]
-            n, k, fmt = ws.shape[0], ws.shape[1], (ws.fmt or ws.dtype)
             if fmt in ("mx4", "int4", "mx8", "int8") and k > self.k_tile and self.k_tile % GROUP_SIZE != 0:
                 raise ValueError(f"k_tile={self.k_tile} must be a multiple of GROUP_SIZE={GROUP_SIZE} for quantized fmt={fmt!r}")
             kt_e = min(k, self.k_tile)
             nt_e = self.sched._clamp_n_tile(n, kt_e, fmt, self.n_tile)
             self._emit_tiled_2d(
                 dst_sram=dst_s, src_sram=src_s, tile_w_dram=self._get_w_tiled(w_name, nt_e, kt_e),
-                m=m, n=n, k=k, fmt=fmt, nt=nt_e, kt=kt_e, s_a_tile=sc_a, s_acc=sc_acc, act=act, next_prefetch=lookahead_2d,
+                m=m, n=n, k=k, fmt=fmt, nt=nt_e, kt=kt_e, s_a_tile=sc_a, s_acc=sc_acc, act=act,
+                next_prefetch=lookahead_2d, dst_dram=dst_dram,
             )
             self.prefetch_kind = "tiled2d" if self.sched._prefetched is not None else None
 
@@ -1519,54 +2025,303 @@ class _Pass3Lowerer:
 
     def _emit_linear_family(self, i: int, node: IRNode) -> None:
         op, addr = node.op, lambda t: self._addr(i, t)
-        sc_a, sc_acc = self._sc(i, "a_tile"), self._sc(i, "acc")
+        sc_a, sc_acc, sc_out = self._sc(i, "a_tile"), self._sc(i, "acc"), self._sc(i, "out_tile")
+        y = node.outputs[0]
+        y_dram = self._dram_addr_of(y) if y in self.sram_alloc.dram_only else None
+        y_sram = None if y_dram is not None else addr(y)
         if op in ("linear", "fused_linear_act"):
             x, w = node.inputs
             m = _tensor_m_k(self.fused.tensors[x])[0]
-            self._lower_lin(addr(x), addr(node.outputs[0]), w, m, act=node.attrs.get("act"),
-                            lookahead=self._next_prefetch(i, "decode") if m <= 4 else None,
-                            lookahead_2d=self._next_prefetch(i, "tiled2d") if m > 4 else None, sc_a=sc_a, sc_acc=sc_acc)
+            self._lower_lin(
+                addr(x), y_sram, w, m, act=node.attrs.get("act"),
+                lookahead=self._next_prefetch(i, "decode") if m <= 4 else None,
+                lookahead_2d=self._next_prefetch(i, "tiled2d") if m > 4 else None,
+                sc_a=sc_a, sc_acc=sc_acc, sc_out=sc_out, dst_dram=y_dram,
+            )
         elif op == "fused_swiglu":
             h, wg, wu, wd = node.inputs
             m, inter = _tensor_m_k(self.fused.tensors[h])[0], self.fused.tensors[wg].shape[0]
             s_g, s_u = self._sc(i, "gate"), self._sc(i, "up")
             assert s_g is not None and s_u is not None
             if m <= 4:
-                wd_u, fmt_u, nu, ku = self._get_w_row(wu)
-                wd_d, fmt_d, nd, kd = self._get_w_row(wd)
-                self._lower_lin(addr(h), s_g, wg, m, lookahead=(wd_u, nu, ku, fmt_u, self.n_tile))
-                self._lower_lin(addr(h), s_u, wu, m, lookahead=(wd_d, nd, kd, fmt_d, self.n_tile))
+                sp_u, sp_d = self.fused.tensors[wu], self.fused.tensors[wd]
+                u_row_ok = sp_u.shape[1] <= _decode_k_tile(sp_u.shape[1], sp_u.fmt or sp_u.dtype, self.sram_alloc.sram_plan)
+                d_row_ok = (y_dram is None) and (sp_d.shape[1] <= _decode_k_tile(sp_d.shape[1], sp_d.fmt or sp_d.dtype, self.sram_alloc.sram_plan))
+                la_u = (*self._get_w_row(wu), self.n_tile) if u_row_ok else None
+                la_d = (*self._get_w_row(wd), self.n_tile) if d_row_ok else None
+                la_u_fmt = (la_u[0], la_u[2], la_u[3], la_u[1], la_u[4]) if la_u is not None else None
+                la_d_fmt = (la_d[0], la_d[2], la_d[3], la_d[1], la_d[4]) if la_d is not None else None
+                self._lower_lin(addr(h), s_g, wg, m, lookahead=la_u_fmt, sc_a=sc_a, sc_acc=sc_acc)
+                self._lower_lin(addr(h), s_u, wu, m, lookahead=la_d_fmt, sc_a=sc_a, sc_acc=sc_acc)
                 _emit_ew(self.prog, VecOp.SILU, dst=s_g, src0=s_g, n_elem=m * inter)
                 _emit_ew(self.prog, VecOp.MUL, dst=s_g, src0=s_g, src1=s_u, n_elem=m * inter)
                 self.prog.append(wait_comp())
-                self._lower_lin(s_g, addr(node.outputs[0]), wd, m, lookahead=self._next_prefetch(i, "decode"))
+                self._lower_lin(
+                    s_g, y_sram, wd, m, lookahead=self._next_prefetch(i, "decode"),
+                    sc_a=sc_a, sc_acc=sc_acc, sc_out=sc_out, dst_dram=y_dram,
+                )
             else:
                 self._lower_lin(addr(h), s_g, wg, m, act="silu", lookahead_2d=self._tiled_first_chunk(wu), sc_a=sc_a, sc_acc=sc_acc)
                 self._lower_lin(addr(h), s_u, wu, m, lookahead_2d=self._tiled_first_chunk(wd), sc_a=sc_a, sc_acc=sc_acc)
                 _emit_ew(self.prog, VecOp.MUL, dst=s_g, src0=s_g, src1=s_u, n_elem=m * inter)
                 self.prog.append(wait_comp())
-                self._lower_lin(s_g, addr(node.outputs[0]), wd, m, lookahead_2d=self._next_prefetch(i, "tiled2d"), sc_a=sc_a, sc_acc=sc_acc)
+                self._lower_lin(
+                    s_g, y_sram, wd, m, lookahead_2d=self._next_prefetch(i, "tiled2d"),
+                    sc_a=sc_a, sc_acc=sc_acc, dst_dram=y_dram,
+                )
         else:  # fused_rmsnorm_linear
             x, nw, w = node.inputs
             m, k = _tensor_m_k(self.fused.tensors[x])
             s_norm = self._sc(i, "norm")
             assert s_norm is not None
+            ws_r = self.fused.tensors[w]
+            wfmt_r = ws_r.fmt or ws_r.dtype
             if self.sched._prefetched is None:
                 if m <= 4:
-                    wd_r, fmt_r, nr, kr = self._get_w_row(w)
-                    self.sched.prefetch_first_tile(wd_r, nr, kr, fmt_r, self.n_tile)
-                    self.prefetch_kind = "decode"
+                    if ws_r.shape[1] <= _decode_k_tile(ws_r.shape[1], wfmt_r, self.sram_alloc.sram_plan) and y_dram is None:
+                        wd_r, fmt_r, nr, kr = self._get_w_row(w)
+                        self.sched.prefetch_first_tile(wd_r, nr, kr, fmt_r, self.n_tile)
+                        self.prefetch_kind = "decode"
                 else:
                     self.sched._prefetched = self.sched._issue_load(*self._tiled_first_chunk(w))
                     self.prefetch_kind = "tiled2d"
             self._emit_rmsnorm_inst(s_norm, addr(x), addr(nw), m, k, float(node.attrs.get("eps", 1e-5)))
-            self._lower_lin(s_norm, addr(node.outputs[0]), w, m,
-                            lookahead=self._next_prefetch(i, "decode") if m <= 4 else None,
-                            lookahead_2d=self._next_prefetch(i, "tiled2d") if m > 4 else None, sc_a=sc_a, sc_acc=sc_acc)
+            self._lower_lin(
+                s_norm, y_sram, w, m,
+                lookahead=self._next_prefetch(i, "decode") if m <= 4 else None,
+                lookahead_2d=self._next_prefetch(i, "tiled2d") if m > 4 else None,
+                sc_a=sc_a, sc_acc=sc_acc, sc_out=sc_out, dst_dram=y_dram,
+            )
+
+    def _emit_tiled_matmul(self, i: int, node: IRNode) -> None:
+        self._flush_prefetch()
+        prog = self.prog
+        a, b = node.inputs
+        y = node.outputs[0]
+        a_sp, b_sp, y_sp = self.fused.tensors[a], self.fused.tensors[b], self.fused.tensors[y]
+        m, k = a_sp.shape
+        n = y_sp.shape[1]
+        trans_b = bool(node.attrs.get("transpose_b"))
+        src1_fp32 = bool(node.attrs.get("src1_fp32") or b_sp.dtype == "fp32")
+        out_fp32 = bool(node.attrs.get("out_fp32") or y_sp.dtype == "fp32")
+        b_dt, y_dt = ("fp32" if src1_fp32 else "bf16"), ("fp32" if out_fp32 else "bf16")
+        b_eb, y_eb = (4 if src1_fp32 else 2), (4 if out_fp32 else 2)
+        b_fmt_c, y_fmt_c = _dma_fmt_code(b_dt), _dma_fmt_code(y_dt)
+        b_vfl, y_vfl = _vec_fp32_flags(b_dt, dst_dt=b_dt), _vec_fp32_flags(y_dt, dst_dt=y_dt)
+        base_fl = (MM_TRANSPOSE_B if trans_b else 0) | (MM_SRC1_FP32 if src1_fp32 else 0)
+
+        mt, nt, kt = _matmul_tile_dims(m, n, k, b_eb, out_fp32, self.m_tile, self.n_tile, self.k_tile, self._act_limit())
+        s_a, s_b, s_acc = self._sc(i, "a_tile"), self._sc(i, "b_tile"), self._sc(i, "acc")
+        assert s_a is not None and s_b is not None and s_acc is not None
+        a_in_dram = a in self.sram_alloc.dram_only
+        b_in_dram = b in self.sram_alloc.dram_only
+        y_in_dram = y in self.sram_alloc.dram_only
+        a_dram = self._dram_addr_of(a) if a_in_dram else 0
+        b_dram = self._dram_addr_of(b) if b_in_dram else 0
+        y_dram = self._dram_addr_of(y) if y_in_dram else 0
+        s_a_full = 0 if a_in_dram else self._addr(i, a)
+        s_b_full = 0 if b_in_dram else self._addr(i, b)
+        s_y_full = 0 if y_in_dram else self._addr(i, y)
+        k_steps = list(range(0, k, kt))
+
+        for m0 in range(0, m, mt):
+            tm = min(mt, m - m0)
+            for n0 in range(0, n, nt):
+                tn = min(nt, n - n0)
+                for ki, k0 in enumerate(k_steps):
+                    tk = min(kt, k - k0)
+                    did_dma = False
+                    if a_in_dram:
+                        self._emit_dram_load_2d(s_a, a_dram + (m0 * k + k0) * 2, tm, tk * 2, k * 2, self.bf16_fmt)
+                        did_dma = True
+                    if b_in_dram:
+                        if not trans_b:
+                            self._emit_dram_load_2d(s_b, b_dram + (n0 * k + k0) * b_eb, tn, tk * b_eb, k * b_eb, b_fmt_c)
+                        else:
+                            self._emit_dram_load_2d(s_b, b_dram + (k0 * n + n0) * b_eb, tk, tn * b_eb, n * b_eb, b_fmt_c)
+                        did_dma = True
+                    if did_dma:
+                        prog.append(wait_dma(1 << 2))
+
+                    did_copy = False
+                    if a_in_dram:
+                        a_buf = s_a
+                    elif k == tk:
+                        a_buf = s_a_full + m0 * k * 2
+                    else:
+                        for r in range(tm):
+                            _emit_ew(prog, VecOp.COPY, dst=s_a + r * tk * 2, src0=s_a_full + ((m0 + r) * k + k0) * 2, n_elem=tk)
+                        a_buf = s_a
+                        did_copy = True
+
+                    if b_in_dram:
+                        b_buf = s_b
+                    elif not trans_b:
+                        if k == tk:
+                            b_buf = s_b_full + n0 * k * b_eb
+                        else:
+                            for r in range(tn):
+                                _emit_ew(prog, VecOp.COPY, dst=s_b + r * tk * b_eb, src0=s_b_full + ((n0 + r) * k + k0) * b_eb, n_elem=tk, flags=b_vfl)
+                            b_buf = s_b
+                            did_copy = True
+                    else:
+                        if n == tn:
+                            b_buf = s_b_full + k0 * n * b_eb
+                        else:
+                            for r in range(tk):
+                                _emit_ew(prog, VecOp.COPY, dst=s_b + r * tn * b_eb, src0=s_b_full + ((k0 + r) * n + n0) * b_eb, n_elem=tn, flags=b_vfl)
+                            b_buf = s_b
+                            did_copy = True
+                    if did_copy:
+                        prog.append(wait_comp())
+
+                    is_last_k = ki == len(k_steps) - 1
+                    fl_k = base_fl | (MM_ACCUMULATE if ki > 0 else 0) | (MM_OUT_FP32 if (out_fp32 or not is_last_k) else 0)
+                    prog.extend([Inst(op=Op.MATMUL_BF16, flags=fl_k, dst=s_acc, src0=a_buf, src1=b_buf, dim0=tm, dim1=tn, dim2=tk), wait_comp()])
+
+                if y_in_dram:
+                    if n == tn:
+                        prog.append(
+                            Inst(op=Op.DMA_STORE, slot=2, fmt=y_fmt_c, sram_addr=s_acc, dram_addr=y_dram + m0 * n * y_eb, size=tm * tn * y_eb)
+                        )
+                    else:
+                        for r in range(tm):
+                            prog.append(
+                                Inst(
+                                    op=Op.DMA_STORE, slot=2, fmt=y_fmt_c,
+                                    sram_addr=s_acc + r * tn * y_eb, dram_addr=y_dram + ((m0 + r) * n + n0) * y_eb, size=tn * y_eb,
+                                )
+                            )
+                    prog.append(wait_dma(1 << 2))
+                else:
+                    if n == tn:
+                        _emit_ew(prog, VecOp.COPY, dst=s_y_full + m0 * n * y_eb, src0=s_acc, n_elem=tm * tn, flags=y_vfl)
+                    else:
+                        for r in range(tm):
+                            _emit_ew(prog, VecOp.COPY, dst=s_y_full + ((m0 + r) * n + n0) * y_eb, src0=s_acc + r * tn * y_eb, n_elem=tn, flags=y_vfl)
+                    prog.append(wait_comp())
+
+    def _emit_gather(self, i: int, node: IRNode) -> None:
+        self._flush_prefetch()
+        prog = self.prog
+        t_name, idx_name = node.inputs
+        y = node.outputs[0]
+        ts, idx_sp = self.fused.tensors[t_name], self.fused.tensors[idx_name]
+        v_rows, d_cols = ts.shape
+        n_rows = idx_sp.shape[0]
+        elem_b = _elem_bytes(ts.dtype)
+        full_rb = d_cols * elem_b
+        fmt_c = _dma_fmt_code(ts.dtype)
+        s_idx = self._addr(i, idx_name)
+        y_in_dram = y in self.sram_alloc.dram_only
+        y_dram = self._dram_addr_of(y) if y_in_dram else 0
+        s_y = 0 if y_in_dram else self._addr(i, y)
+        ck_max, r_tile, gbuf_bytes = _gather_plan(
+            n_rows, full_rb, elem_b, self.cfg.sram_bank_bytes, self._act_limit(), y_in_dram,
+        )
+
+        if full_rb <= 4095:
+            if t_name in self.sram_alloc.dram_only:
+                t_dram = self._dram_addr_of(t_name)
+            else:
+                t_dram = self._dalloc(ts.nbytes)
+                prog.extend([
+                    Inst(op=Op.DMA_STORE, slot=2, fmt=fmt_c, sram_addr=self._addr(i, t_name), dram_addr=t_dram, size=ts.nbytes),
+                    wait_dma(1 << 2),
+                ])
+            if not y_in_dram:
+                for r0 in range(0, n_rows, 4095):
+                    rc = min(4095, n_rows - r0)
+                    prog.append(
+                        Inst(
+                            op=Op.DMA_GATHER, slot=2, fmt=fmt_c, sram_addr=s_y + r0 * full_rb, dram_addr=t_dram,
+                            size=_pack_dma_2d_size(rc, full_rb, "gather DMA_GATHER"), stride=s_idx + r0 * 4,
+                        )
+                    )
+                prog.append(wait_dma(1 << 2))
+            else:
+                s_gbuf = self._sc(i, "gather_buf")
+                assert s_gbuf is not None
+                for r0 in range(0, n_rows, r_tile):
+                    rc = min(r_tile, n_rows - r0)
+                    prog.extend([
+                        Inst(
+                            op=Op.DMA_GATHER, slot=2, fmt=fmt_c, sram_addr=s_gbuf, dram_addr=t_dram,
+                            size=_pack_dma_2d_size(rc, full_rb, "gather DMA_GATHER"), stride=s_idx + r0 * 4,
+                        ),
+                        wait_dma(1 << 2),
+                        Inst(
+                            op=Op.DMA_STORE, slot=2, fmt=fmt_c, sram_addr=s_gbuf,
+                            dram_addr=y_dram + r0 * full_rb, size=rc * full_rb,
+                        ),
+                        wait_dma(1 << 2),
+                    ])
+            return
+
+        # Column-sharded DMA_GATHER when full_rb > 4095 (hardware row_cols is 12-bit <= 4095)
+        s_gbuf = self._sc(i, "gather_buf")
+        assert s_gbuf is not None
+        if t_name in self.fused.data and ts.role in ("weight", "const") and t_name in self.sram_alloc.dram_only:
+            shards = self._get_gather_shards(t_name, full_rb, ck_max)
+        else:
+            if t_name in self.sram_alloc.dram_only:
+                t_dram = self._dram_addr_of(t_name)
+            else:
+                t_dram = self._dalloc(ts.nbytes)
+                prog.extend([
+                    Inst(op=Op.DMA_STORE, slot=2, fmt=fmt_c, sram_addr=self._addr(i, t_name), dram_addr=t_dram, size=ts.nbytes),
+                    wait_dma(1 << 2),
+                ])
+            shards = []
+            for c0_b in range(0, full_rb, ck_max):
+                ck_b = min(ck_max, full_rb - c0_b)
+                shard_d = self._dalloc(v_rows * ck_b)
+                v_chunk = max(1, min(v_rows, 4095, gbuf_bytes // ck_b))
+                for v0 in range(0, v_rows, v_chunk):
+                    vc = min(v_chunk, v_rows - v0)
+                    self._emit_dram_load_2d(s_gbuf, t_dram + v0 * full_rb + c0_b, vc, ck_b, full_rb, fmt_c)
+                    prog.extend([
+                        wait_dma(1 << 2),
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=fmt_c, sram_addr=s_gbuf, dram_addr=shard_d + v0 * ck_b, size=vc * ck_b),
+                        wait_dma(1 << 2),
+                    ])
+                shards.append((c0_b, ck_b, shard_d))
+
+        vfl = _vec_fp32_flags(ts.dtype, dst_dt=ts.dtype)
+        for r0 in range(0, n_rows, r_tile):
+            rc = min(r_tile, n_rows - r0)
+            for c0_b, ck_b, shard_d in shards:
+                prog.extend([
+                    Inst(
+                        op=Op.DMA_GATHER, slot=2, fmt=fmt_c, sram_addr=s_gbuf, dram_addr=shard_d,
+                        size=_pack_dma_2d_size(rc, ck_b, "gather DMA_GATHER"), stride=s_idx + r0 * 4,
+                    ),
+                    wait_dma(1 << 2),
+                ])
+                if not y_in_dram:
+                    ck_elems = ck_b // elem_b
+                    for r in range(rc):
+                        _emit_ew(
+                            prog, VecOp.COPY, dst=s_y + (r0 + r) * full_rb + c0_b,
+                            src0=s_gbuf + r * ck_b, n_elem=ck_elems, flags=vfl,
+                        )
+                    prog.append(wait_comp())
+                else:
+                    for r in range(rc):
+                        prog.append(
+                            Inst(
+                                op=Op.DMA_STORE, slot=2, fmt=fmt_c, sram_addr=s_gbuf + r * ck_b,
+                                dram_addr=y_dram + (r0 + r) * full_rb + c0_b, size=ck_b,
+                            )
+                        )
+                    prog.append(wait_dma(1 << 2))
 
     def _emit_matmul_conv(self, i: int, node: IRNode) -> None:
         op, prog = node.op, self.prog
         if op == "matmul":
+            if _matmul_needs_tiling(node, self.fused, self.sram_alloc.dram_only):
+                self._emit_tiled_matmul(i, node)
+                return
             a, b = node.inputs
             y = node.outputs[0]
             m, k = self.fused.tensors[a].shape
@@ -1578,6 +2333,9 @@ class _Pass3Lowerer:
             )
             prog.extend([Inst(op=Op.MATMUL_BF16, flags=fl, dst=self._addr(i, y), src0=self._addr(i, a), src1=self._addr(i, b), dim0=m, dim1=n, dim2=k), wait_comp()])
             return
+        if op == "gather":
+            self._emit_gather(i, node)
+            return
         if op == "conv2d":
             self._flush_prefetch()
             x, w = node.inputs
@@ -1586,35 +2344,88 @@ class _Pass3Lowerer:
             kh, kw = int(node.attrs["kh"]), int(node.attrs["kw"])
             sh, sw = int(node.attrs.get("stride_h", node.attrs["stride"])), int(node.attrs.get("stride_w", node.attrs["stride"]))
             ph, pw = int(node.attrs.get("pad_h", 0)), int(node.attrs.get("pad_w", 0))
-            oh, ow, _ = self.fused.tensors[y].shape
+            oh, ow, cout = self.fused.tensors[y].shape
             k_raw, k_pad = int(node.attrs.get("k_raw", kh * kw * cin)), int(node.attrs.get("k_pad", self.fused.tensors[w].shape[1]))
-            m, s_im2col = oh * ow, self._sc(i, "im2col")
+            oh_t, ow_t, m_chunk = _conv2d_spatial_tile(oh, ow, k_pad, self.cfg.sram_bank_bytes, self._act_limit())
+            s_im2col = self._sc(i, "im2col")
+            s_out_tile = self._sc(i, "conv_out")
             assert s_im2col is not None
-            if x in self.tensor_dram and x not in self.offsets:
-                x_dram = self.tensor_dram[x]
+            if x in self.sram_alloc.dram_only:
+                x_dram = self._dram_addr_of(x)
             else:
                 x_dram = self._dalloc(self.fused.tensors[x].nbytes)
                 prog.extend([Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=self._addr(i, x), dram_addr=x_dram, size=self.fused.tensors[x].nbytes), wait_dma(1 << 2)])
-            if k_pad > k_raw or ph > 0 or pw > 0:
-                z_dram = self._dalloc(m * k_pad * 2, bytes(m * k_pad * 2))
-                prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_im2col, dram_addr=z_dram, size=m * k_pad * 2), wait_dma(1 << 2)])
-            for oy in range(oh):
-                for ox in range(ow):
-                    row_s, iy0, ix0 = s_im2col + (oy * ow + ox) * k_pad * 2, oy * sh - ph, ox * sw - pw
-                    ky0, ky1, kx0, kx1 = max(0, -iy0), min(kh, h_in - iy0), max(0, -ix0), min(kw, w_in - ix0)
-                    if ky0 >= ky1 or kx0 >= kx1:
-                        continue
-                    if kx0 == 0 and kx1 == kw:
-                        prog.append(Inst(op=Op.DMA_LOAD_2D, slot=2, fmt=self.bf16_fmt, sram_addr=row_s + (ky0 * kw) * cin * 2,
-                                         dram_addr=x_dram + ((iy0 + ky0) * w_in + ix0) * cin * 2,
-                                         size=_pack_dma_2d_size(ky1 - ky0, kw * cin * 2, "conv2d DMA_LOAD_2D"), stride=w_in * cin * 2))
+            need_zero = k_pad > k_raw or ph > 0 or pw > 0
+            z_dram = self._dalloc(m_chunk * k_pad * 2, bytes(m_chunk * k_pad * 2)) if need_zero else 0
+            y_in_dram = y in self.sram_alloc.dram_only
+            y_dram = self._dram_addr_of(y) if y_in_dram else 0
+            s_y_full = 0 if y_in_dram else self._addr(i, y)
+            force_2d = m_chunk > 4
+            sc_a, sc_acc = self._sc(i, "a_tile"), self._sc(i, "acc")
+
+            for oy0 in range(0, oh, oh_t):
+                oy1 = min(oh, oy0 + oh_t)
+                for ox0 in range(0, ow, ow_t):
+                    ox1 = min(ow, ox0 + ow_t)
+                    m_cur = (oy1 - oy0) * (ox1 - ox0)
+                    pix0 = oy0 * ow + ox0
+                    if need_zero:
+                        prog.extend([
+                            Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_im2col, dram_addr=z_dram, size=m_cur * k_pad * 2),
+                            wait_dma(1 << 2),
+                        ])
+                    local_idx = 0
+                    for oy in range(oy0, oy1):
+                        for ox in range(ox0, ox1):
+                            row_s, iy0, ix0 = s_im2col + local_idx * k_pad * 2, oy * sh - ph, ox * sw - pw
+                            local_idx += 1
+                            ky0, ky1, kx0, kx1 = max(0, -iy0), min(kh, h_in - iy0), max(0, -ix0), min(kw, w_in - ix0)
+                            if ky0 >= ky1 or kx0 >= kx1:
+                                continue
+                            if kx0 == 0 and kx1 == kw and kw * cin * 2 <= 4095 and w_in * cin * 2 <= 0xFFFFFF:
+                                prog.append(
+                                    Inst(
+                                        op=Op.DMA_LOAD_2D, slot=2, fmt=self.bf16_fmt,
+                                        sram_addr=row_s + (ky0 * kw) * cin * 2,
+                                        dram_addr=x_dram + ((iy0 + ky0) * w_in + ix0) * cin * 2,
+                                        size=_pack_dma_2d_size(ky1 - ky0, kw * cin * 2, "conv2d DMA_LOAD_2D"),
+                                        stride=w_in * cin * 2,
+                                    )
+                                )
+                            else:
+                                row_bytes = (kx1 - kx0) * cin * 2
+                                for ky in range(ky0, ky1):
+                                    prog.append(
+                                        Inst(
+                                            op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt,
+                                            sram_addr=row_s + (ky * kw + kx0) * cin * 2,
+                                            dram_addr=x_dram + ((iy0 + ky) * w_in + (ix0 + kx0)) * cin * 2,
+                                            size=row_bytes,
+                                        )
+                                    )
+                    prog.append(wait_dma(1 << 2))
+                    if not y_in_dram:
+                        self._lower_lin(
+                            s_im2col, s_y_full + pix0 * cout * 2, w, m_cur,
+                            sc_a=sc_a, sc_acc=sc_acc, force_tiled2d=force_2d,
+                        )
+                    elif s_out_tile is not None:
+                        self._lower_lin(
+                            s_im2col, s_out_tile, w, m_cur,
+                            sc_a=sc_a, sc_acc=sc_acc, force_tiled2d=force_2d,
+                        )
+                        prog.extend([
+                            Inst(
+                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=s_out_tile,
+                                dram_addr=y_dram + pix0 * cout * 2, size=m_cur * cout * 2,
+                            ),
+                            wait_dma(1 << 2),
+                        ])
                     else:
-                        row_bytes = (kx1 - kx0) * cin * 2
-                        for ky in range(ky0, ky1):
-                            prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=row_s + (ky * kw + kx0) * cin * 2,
-                                             dram_addr=x_dram + ((iy0 + ky) * w_in + (ix0 + kx0)) * cin * 2, size=row_bytes))
-            prog.append(wait_dma(1 << 2))
-            self._lower_lin(s_im2col, self._addr(i, y), w, m, sc_a=self._sc(i, "a_tile"), sc_acc=self._sc(i, "acc"))
+                        self._lower_lin(
+                            s_im2col, None, w, m_cur, sc_a=sc_a, sc_acc=sc_acc, sc_out=self._sc(i, "out_tile"),
+                            dst_dram=y_dram + pix0 * cout * 2, force_tiled2d=force_2d,
+                        )
             return
         # gather_linear
         if self.prefetch_kind != "gather":
@@ -1849,7 +2660,7 @@ class _Pass3Lowerer:
 
     _OP_EMITTERS: dict[str, str] = {
         **{op: "_emit_linear_family" for op in _LIN_LIKE_OPS},
-        **{op: "_emit_matmul_conv" for op in ("matmul", "conv2d", "gather_linear")},
+        **{op: "_emit_matmul_conv" for op in ("matmul", "conv2d", "gather_linear", "gather")},
         **{op: "_emit_ew_node" for op in _EW_MAP},
         **{op: "_emit_reduce" for op in _RED_MAP},
         **{op: "_emit_attn" for op in ("flash_attn", "paged_attn")},
