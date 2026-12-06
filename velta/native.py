@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 import shutil
@@ -196,8 +197,12 @@ class NativeBackend(VeltaBackend):
         _check_u64(dram_offset, "dram_offset", overflow_exc=ValueError)
         if timeout_ms < 0 or timeout_ms > 0xFFFFFFFF:
             raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
+        clk_val = float(clk_mhz)
+        if not math.isfinite(clk_val) or clk_val < 0.0:
+            raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
 
         self.kind = kind
+        self.dram_size = int(dram_size)
         self.cfg = cfg if cfg is not None else (EDGE_LPDDR5X_CFG if kind == "sim" else FPGA_DDR4_CFG)
         if kind == "verilator":
             self.tag = "[verilator-axi4]" if dram_mode == "fixed" else f"[verilator-axi4-{dram_mode}]"
@@ -211,7 +216,7 @@ class NativeBackend(VeltaBackend):
             dram_path=os.fsencode(dram_path) if dram_path is not None else None,
             verilator_bin=os.fsencode(verilator_bin) if verilator_bin is not None else None,
             dram_mode=dram_mode.encode("utf-8"),
-            clk_mhz=float(clk_mhz),
+            clk_mhz=clk_val,
             ctrl_size=int(ctrl_size),
             dram_size=int(dram_size),
             dram_offset=int(dram_offset),
@@ -328,7 +333,11 @@ class NativeBackend(VeltaBackend):
         raw = bytes(program)
         c_res = _VeltaExecResult()
         self._cb_exc = None
-        rc = lib.velta_execute(ctx, raw, len(raw), dram_used, ctypes.byref(c_res))
+        try:
+            rc = lib.velta_execute(ctx, raw, len(raw), dram_used, ctypes.byref(c_res))
+        finally:
+            if self.kind == "mmio":
+                self._dram_write_seq += 1
         if rc != _VELTA_OK:
             if self._cb_exc is not None:
                 exc, self._cb_exc = self._cb_exc, None

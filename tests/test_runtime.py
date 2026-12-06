@@ -77,29 +77,51 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
                 cmm.close()
                 os.close(cfd)
 
+        t_cfd = os.open(str(ctrl_f), os.O_RDWR)
+        t_cmm = mmap.mmap(t_cfd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+
+        def _r32(off: int) -> int:
+            return struct.unpack("<I", t_cmm[off : off + 4])[0]
+
+        def _w32(off: int, val: int) -> None:
+            t_cmm[off : off + 4] = struct.pack("<I", val & 0xFFFFFFFF)
+
         th = threading.Thread(target=_fpga_mock, daemon=True)
         try:
             # Pre-populate STATUS.halted=1 so execute() must complete soft-reset CTRL=0x2->STATUS=0->CTRL=0x1->STATUS=1
-            fpga._reg_w(REG_STATUS, 1)
+            _w32(REG_STATUS, 1)
             th.start()
             payload = b"VeltaFPGA!!"
+            assert fpga.dram_size == 65536 and fpga._dram_write_seq == 0
             fpga.write_dram(64, payload)
+            assert fpga._dram_write_seq == 1
             assert fpga.read_dram(64, len(payload)) == payload
+            seq_before_exec = fpga._dram_write_seq
             res = fpga.execute(prog, 100)  # aligns to 128 (0x80)
             assert res.tag == "[fpga]" and res.cycles == 12345
+            assert fpga._dram_write_seq > seq_before_exec
             assert mmio_obs["resets"] == 1 and mmio_obs["starts"] == 1
             assert fpga.read_dram(128, len(prog)) == prog
-            assert fpga._reg_r(REG_PROG_BASE_LO) == 128
-            assert fpga._reg_r(REG_PROG_BASE_HI) == 0
-            assert fpga._reg_r(REG_PROG_LEN) == 2
-            assert fpga._reg_r(REG_ICACHE_MISSES) == 0
+            assert _r32(REG_PROG_BASE_LO) == 128
+            assert _r32(REG_PROG_BASE_HI) == 0
+            assert _r32(REG_PROG_LEN) == 2
+            assert _r32(REG_ICACHE_MISSES) == 0
+
+            # Per-call timeout_ms override path must also invalidate DRAM constant cache (_dram_write_seq)
+            seq_before_to_exec = fpga._dram_write_seq
+            res_to = fpga.execute(prog, 0, timeout_ms=1500.0)
+            assert res_to.tag == "[fpga]" and res_to.cycles == 12345
+            assert fpga._dram_write_seq > seq_before_to_exec
+            assert mmio_obs["resets"] == 2 and mmio_obs["starts"] == 2
             stop_ev.set()
             th.join(timeout=2.0)
 
             # Verify bounded timeout on both soft-reset (STATUS=1 stuck) and execution (STATUS=0 stuck)
-            fpga._reg_w(REG_STATUS, 1)
+            _w32(REG_STATUS, 1)
+            seq_before_fail = fpga._dram_write_seq
             _expect(TimeoutError, lambda: fpga.execute(prog, 100, timeout_ms=30.0))
-            fpga._reg_w(REG_STATUS, 0)
+            assert fpga._dram_write_seq > seq_before_fail
+            _w32(REG_STATUS, 0)
             _expect(TimeoutError, lambda: fpga.execute(prog, 100, timeout_ms=30.0))
             _expect(ValueError, lambda: fpga.execute(prog, 100, timeout_ms=0.0))
             _expect(ValueError, lambda: FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=-1.0))
@@ -109,14 +131,17 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
 
             # Verify legacy direct-IMEM load_program() sets REG_PROG_LEN=0 and enforces 4096 ceiling
             fpga.load_program(prog)
-            assert fpga._reg_r(REG_PROG_LEN) == 0
-            assert fpga._reg_r(REG_IMEM_W3) == struct.unpack("<I", prog[28:32])[0]
+            assert _r32(REG_PROG_LEN) == 0
+            assert _r32(REG_IMEM_W3) == struct.unpack("<I", prog[28:32])[0]
             _expect(ValueError, lambda: fpga.load_program(b"\x00" * (4097 * 16)))
         finally:
             stop_ev.set()
             if th.is_alive():
                 th.join(timeout=2.0)
             fpga.close()
+            t_cmm.close()
+            os.close(t_cfd)
+        _expect(RuntimeError, lambda: fpga.read_dram(0, 4))
 
         # 2. Test end-to-end GGUF v3 -> CompiledTransformer -> SimBackend decode
         rng = np.random.default_rng(88)
@@ -228,6 +253,21 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
             assert np.array_equal(got_sim_5k, got_rtl_5k), (
                 f"VEL-8 5k-inst Sim vs Verilator-AXI4 mismatch: max={np.max(np.abs(got_sim_5k - got_rtl_5k))}"
             )
+            vb.close()
+            _expect(RuntimeError, lambda: vb.read_dram(0, 4))
+
+            # 5. VEL-24 Slice 2: VerilatorAXIBackend natively supports dram_mode="ddr4"/"lpddr5x" & clk_mhz via libvelta
+            for dm, expected_tag in (("ddr4", "[verilator-axi4-ddr4]"), ("lpddr5x", "[verilator-axi4-lpddr5x]")):
+                with VerilatorAXIBackend(axi_bin, dram_mb=2, cfg=FPGA_DDR4_CFG, dram_mode=dm, clk_mhz=250.0) as vdm:
+                    assert vdm.tag == expected_tag and vdm.dram_size == 2 * 1024 * 1024
+                    vdm.write_bf16(0x000, x_vec)
+                    vdm.write_bf16(0x100, y_inc)
+                    res_dm = vdm.execute(long_prog, 0x400)
+                    got_dm = vdm.read_bf16(0x200, (2, 8))
+                    assert res_dm.tag == expected_tag and res_dm.bank_conflicts == 0
+                    assert np.array_equal(got_sim_5k, got_dm), f"VerilatorAXIBackend({dm}) mismatch vs SimBackend"
+                _expect(RuntimeError, lambda: vdm.read_dram(0, 4))
+            _expect(ValueError, lambda: VerilatorAXIBackend(axi_bin, dram_mb=1, dram_mode="hbm4"))
 
 
 def test_native_libvelta_runtime() -> None:
@@ -485,8 +525,10 @@ def test_native_libvelta_runtime() -> None:
                 mmio.write_dram(64, payload)
                 assert mmio.read_dram(64, len(payload)) == payload
 
-                # Run 1 (dram_used=100 -> aligns to 128)
+                # Run 1 (dram_used=100 -> aligns to 128; MMIO execute must bump _dram_write_seq)
+                seq_mmio0 = mmio._dram_write_seq
                 res1 = mmio.execute(prog1, 100)
+                assert mmio._dram_write_seq > seq_mmio0
                 assert res1.tag == "[fpga]"
                 assert res1.cycles == 12345
                 assert res1.insts == 2
@@ -591,6 +633,36 @@ def test_native_libvelta_runtime() -> None:
                 os.environ["VELTA_VERILATOR_BIN"] = old_env
         _expect(OSError, lambda: NativeBackend(kind="verilator", verilator_bin=tdp / "nonexistent_bin", dram_mb=1))
         _expect(ValueError, lambda: NativeBackend(kind="unknown"))
+
+        # Unified VerilatorAXIBackend supports dram_mode/clk_mhz/context-manager and CLI parser accepts both aliases
+        fake_vbin = tdp / "fake_vbin"
+        fake_vbin.write_bytes(b"")
+        fake_vbin.chmod(0o755)
+        with VerilatorAXIBackend(fake_vbin, dram_mb=1, dram_mode="ddr4", clk_mhz=300.0) as vb_ddr:
+            assert vb_ddr.tag == "[verilator-axi4-ddr4]" and vb_ddr.dram_size == 1024 * 1024
+            assert vb_ddr.axi_bin == fake_vbin and vb_ddr._dram_write_seq == 0
+            vb_ddr.write_dram(0, b"velta")
+            assert vb_ddr._dram_write_seq == 1 and vb_ddr.read_dram(0, 5) == b"velta"
+        _expect(RuntimeError, lambda: vb_ddr.read_dram(0, 4))
+        with VerilatorAXIBackend(fake_vbin, dram_mb=1, dram_mode="lpddr5x", clk_mhz=400.0) as vb_lp:
+            assert vb_lp.tag == "[verilator-axi4-lpddr5x]"
+        _expect(ValueError, lambda: VerilatorAXIBackend(fake_vbin, dram_mb=1, dram_mode="hbm4"))
+        _expect(ValueError, lambda: VerilatorAXIBackend(fake_vbin, dram_mb=1, clk_mhz=-50.0))
+        _expect(ValueError, lambda: VerilatorAXIBackend(fake_vbin, dram_mb=1, clk_mhz=float("nan")))
+        _expect(ValueError, lambda: NativeBackend(kind="verilator", verilator_bin=fake_vbin, dram_mb=1, clk_mhz=-50.0))
+        _expect(ValueError, lambda: NativeBackend(kind="verilator", verilator_bin=fake_vbin, dram_mb=1, clk_mhz=float("inf")))
+        _expect(TypeError, lambda: VerilatorAXIBackend(fake_vbin, dram_mb=1, dram_size=4096))
+        nonexec_vbin = tdp / "nonexec_vbin"
+        nonexec_vbin.write_bytes(b"")
+        nonexec_vbin.chmod(0o644)
+        _expect(PermissionError, lambda: VerilatorAXIBackend(nonexec_vbin, dram_mb=1))
+
+        from velta.__main__ import build_parser
+
+        ap = build_parser()
+        for be_flag, dm in (("verilator-axi4", "ddr4"), ("native-verilator", "lpddr5x")):
+            ns = ap.parse_args(["run", "--model", "dummy", "--backend", be_flag, "--dram-mode", dm])
+            assert ns.backend == be_flag and ns.dram_mode == dm
 
 
 TESTS = (

@@ -12,7 +12,6 @@ import numpy as np
 from velta import __version__
 from velta.models import CompiledHybridModel, CompiledTransformer
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
-from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sanitizer import sanitize_program, sanitize_static
@@ -75,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to Vvelta_axi_top binary (or set VELTA_VERILATOR_BIN)",
     )
     r.add_argument("--axi-bin", default=None, help=argparse.SUPPRESS)
-    r.add_argument("--dram-mode", choices=["fixed", "ddr4", "lpddr5x"], default="fixed", help="DRAM timing model for native-verilator")
+    r.add_argument("--dram-mode", choices=["fixed", "ddr4", "lpddr5x"], default="fixed", help="DRAM timing model for verilator-axi4")
     r.add_argument("--ctrl-dev", default="/dev/uio0", help="FPGA AXI4-Lite UIO/XDMA device")
     r.add_argument("--dram-dev", default="/dev/mem", help="FPGA DRAM device")
 
@@ -130,16 +129,12 @@ def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             print(
                 f"Note: --profile edge (4 MB SRAM) switched to FPGA_DDR4_CFG (1 MB RTL SRAM) for {args.backend}."
             )
-        if args.backend == "verilator-axi4":
-            backend = VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=dram_mb, cfg=rtl_cfg)
-        else:
-            backend = NativeBackend(
-                kind="verilator",
-                verilator_bin=verilator_bin,
-                dram_mode=args.dram_mode,
-                dram_mb=dram_mb,
-                cfg=rtl_cfg,
-            )
+        backend = VerilatorAXIBackend(
+            axi_bin=verilator_bin,
+            dram_mb=dram_mb,
+            cfg=rtl_cfg,
+            dram_mode=args.dram_mode,
+        )
     else:
         dram_mb = args.dram_mb if args.dram_mb is not None else 64
         backend = FPGAMmioBackend(

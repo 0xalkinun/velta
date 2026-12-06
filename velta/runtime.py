@@ -2,22 +2,17 @@
 
 Supports three drop-in backends behind one minimal interface:
   - SimBackend          : cycle-accurate Python TileSim [sim]
-  - VerilatorAXIBackend : live Vvelta_axi_top RTL over AXI4-Lite + 1KB AXI4-MM [verilator-axi4]
-  - FPGAMmioBackend     : Linux mmap AXI4-Lite + DDR4/HBM driver for Zynq/Kria/Alveo [fpga]
+  - VerilatorAXIBackend : Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*]
+  - FPGAMmioBackend     : Linux mmap AXI4-Lite + DDR4/HBM driver via C++17 libvelta [fpga]
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import mmap
 import os
 from pathlib import Path
-import re
-import struct
-import subprocess
-import tempfile
-import time
+from typing import Any
 import numpy as np
 
 from velta.quant import QuantTensor, bf16_bits_to_fp32, fp32_to_bf16_bits, pack_blocks
@@ -85,6 +80,8 @@ def _check_timeout_ms(timeout_ms: float) -> float:
     val = float(timeout_ms)
     if not math.isfinite(val) or val <= 0:
         raise ValueError(f"timeout_ms must be positive and finite (got {timeout_ms})")
+    if val > 0xFFFFFFFF:
+        raise ValueError(f"timeout_ms must be <= 2^32-1 (got {timeout_ms})")
     return val
 
 
@@ -181,71 +178,81 @@ class SimBackend(VeltaBackend):
         )
 
 
-class VerilatorAXIBackend(VeltaBackend):
-    """Drives a compiled AXI4-Lite + 1KB AXI4-MM Vvelta_axi_top Verilator binary [verilator-axi4]."""
+class _NativeWrapper(VeltaBackend):
+    """Thin VeltaBackend wrapper delegating DRAM I/O and lifecycle to C++17 libvelta."""
 
-    _TELEM_RE = re.compile(
-        r"cycles=(\d+)\s+insts=(\d+)\s+dma_cyc=(\d+)\s+overlap=(\d+)\s+"
-        r"bursts=(\d+)\s+avg_beats=([\d.]+)\s+bank_conflicts=(\d+)"
-    )
-    _ICACHE_RE = re.compile(r"\bicache_misses=(\d+)")
-    _WR_RE = re.compile(r"\bwr_bursts=(\d+)\s+avg_wr_beats=([\d.]+)")
+    _native: Any
+    dram_size: int
 
-    def __init__(self, axi_bin: str | Path | None = None, *, dram_mb: int = 128, cfg: TileConfig = FPGA_DDR4_CFG):
+    @property
+    def _dram_write_seq(self) -> int:
+        return self._native._dram_write_seq
+
+    def write_dram(self, addr: int, data: bytes) -> None:
+        self._native.write_dram(addr, data)
+
+    def read_dram(self, addr: int, size: int) -> bytes:
+        return self._native.read_dram(addr, size)
+
+    def close(self) -> None:
+        self._native.close()
+
+    def __enter__(self) -> Any:
+        self._native.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._native.__exit__(*exc)
+
+
+class VerilatorAXIBackend(_NativeWrapper):
+    """Drives Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*]."""
+
+    def __init__(
+        self,
+        axi_bin: str | Path | None = None,
+        dram_mb: int = 128,
+        cfg: TileConfig = FPGA_DDR4_CFG,
+        *,
+        dram_mode: str = "fixed",
+        clk_mhz: float = 0.0,
+    ) -> None:
         if dram_mb <= 0:
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
-        self.cfg = cfg
-        self.tag = "[verilator-axi4]"
+        clk_val = float(clk_mhz)
+        if not math.isfinite(clk_val) or clk_val < 0.0:
+            raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
         bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
         if not bin_path or not Path(bin_path).is_file():
             raise FileNotFoundError(
                 f"Verilator AXI4 binary not found: {bin_path!r} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
             )
+        if not os.access(bin_path, os.X_OK):
+            raise PermissionError(f"Verilator AXI4 binary is not executable: {bin_path!r}")
+        from velta.native import NativeBackend
+
         self.axi_bin = Path(bin_path)
-        self.dram = bytearray(dram_mb * 1024 * 1024)
-        self._dram_write_seq = 0
-
-    def write_dram(self, addr: int, data: bytes) -> None:
-        _check_dram_range(addr, len(data), len(self.dram))
-        self.dram[addr : addr + len(data)] = data
-        self._dram_write_seq += 1
-
-    def read_dram(self, addr: int, size: int) -> bytes:
-        _check_dram_range(addr, size, len(self.dram))
-        return bytes(self.dram[addr : addr + size])
+        self._native = NativeBackend(
+            kind="verilator",
+            verilator_bin=self.axi_bin,
+            dram_mb=dram_mb,
+            cfg=cfg,
+            dram_mode=dram_mode,
+            clk_mhz=clk_val,
+        )
+        self.cfg = self._native.cfg
+        self.tag = self._native.tag
+        self.dram_size = self._native.dram_size
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
         _check_program(program, max_insts=PROG_LEN_MAX)
-        _check_dram_range(0, dram_used, len(self.dram))
+        _check_dram_range(0, dram_used, self.dram_size)
         _align_prog_base(dram_used, len(program))
-        with tempfile.TemporaryDirectory() as td:
-            tdir = Path(td)
-            (tdir / "program.vbin").write_bytes(program)
-            (tdir / "dram_init.bin").write_bytes(self.dram[:dram_used])
-            res = subprocess.run([str(self.axi_bin), td], capture_output=True, text=True, check=True)
-            out_dram = (tdir / "dram_rtl.bin").read_bytes()
-            self.dram[: len(out_dram)] = out_dram
-            m = self._TELEM_RE.search(res.stdout)
-            if not m:
-                raise RuntimeError(f"Unexpected Verilator AXI4 output: {res.stdout!r}")
-            m_ic, m_wr = self._ICACHE_RE.search(res.stdout), self._WR_RE.search(res.stdout)
-            return ExecResult(
-                tag=self.tag,
-                cycles=int(m.group(1)),
-                insts=int(m.group(2)),
-                dma_cycles=int(m.group(3)),
-                overlap_cycles=int(m.group(4)),
-                bank_conflicts=int(m.group(7)),
-                axi_bursts=int(m.group(5)),
-                axi_avg_beats=float(m.group(6)),
-                icache_misses=int(m_ic.group(1)) if m_ic else 0,
-                axi_wr_bursts=int(m_wr.group(1)) if m_wr else 0,
-                axi_wr_avg_beats=float(m_wr.group(2)) if m_wr else 0.0,
-            )
+        return self._native.execute(program, dram_used)
 
 
-class FPGAMmioBackend(VeltaBackend):
-    """Production Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM FPGA bitstreams [fpga].
+class FPGAMmioBackend(_NativeWrapper):
+    """Production Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
 
     Works out-of-the-box with Zynq/Kria UIO (`/dev/uio0`) + reserved DDR4 buffer or
     PCIe XDMA BAR (`/dev/xdma0_user`), plus mmap-backed files for host unit tests.
@@ -261,116 +268,61 @@ class FPGAMmioBackend(VeltaBackend):
         dram_offset: int = 0,
         timeout_ms: float = 30_000.0,
         cfg: TileConfig = FPGA_DDR4_CFG,
-    ):
+    ) -> None:
         if ctrl_size <= 0:
             raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")
         if dram_size <= 0:
             raise ValueError(f"dram_size must be positive (got {dram_size})")
         if dram_offset < 0:
             raise ValueError(f"dram_offset must be non-negative (got {dram_offset})")
-        self.cfg = cfg
-        self.tag = "[fpga]"
+        eff_timeout = _check_timeout_ms(timeout_ms)
+        from velta.native import NativeBackend
+
+        self._ctrl_path = ctrl_path
+        self._dram_path = dram_path
         self._ctrl_size = ctrl_size
-        self._dram_size = dram_size
-        self._timeout_ms = _check_timeout_ms(timeout_ms)
-        ctrl_fd = dram_fd = -1
-        ctrl_mm = dram_mm = None
-        try:
-            ctrl_fd = os.open(str(ctrl_path), os.O_RDWR | os.O_SYNC)
-            dram_fd = os.open(str(dram_path), os.O_RDWR | os.O_SYNC)
-            ctrl_mm = mmap.mmap(ctrl_fd, ctrl_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-            dram_mm = mmap.mmap(
-                dram_fd, dram_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=dram_offset
-            )
-        except Exception:
-            for mm in (dram_mm, ctrl_mm):
-                if mm is not None:
-                    mm.close()
-            for fd in (dram_fd, ctrl_fd):
-                if fd >= 0:
-                    os.close(fd)
-            raise
-        self._ctrl_fd, self._dram_fd = ctrl_fd, dram_fd
-        self._ctrl_mm, self._dram_mm = ctrl_mm, dram_mm
-        self._dram_write_seq = 0
-
-    def close(self) -> None:
-        self._ctrl_mm.close()
-        self._dram_mm.close()
-        os.close(self._ctrl_fd)
-        os.close(self._dram_fd)
-
-    def _check_reg_offset(self, off: int) -> None:
-        if off < 0 or off % 4 != 0:
-            raise ValueError(f"Register offset must be non-negative and 4-byte aligned (got {off})")
-        if off + 4 > self._ctrl_size:
-            raise IndexError(f"Register offset 0x{off:x} out of BAR range ({self._ctrl_size} bytes)")
-
-    def _reg_w(self, off: int, val: int) -> None:
-        self._check_reg_offset(off)
-        self._ctrl_mm[off : off + 4] = struct.pack("<I", val & 0xFFFFFFFF)
-
-    def _reg_r(self, off: int) -> int:
-        self._check_reg_offset(off)
-        return struct.unpack("<I", self._ctrl_mm[off : off + 4])[0]
-
-    def _wait_status_bit(self, want_set: bool, deadline: float, timeout_msg: str) -> None:
-        spins = 0
-        while bool(self._reg_r(REG_STATUS) & 0x1) != want_set:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(timeout_msg)
-            spins += 1
-            if spins > 1000:
-                time.sleep(0.00005)
-
-    def write_dram(self, addr: int, data: bytes) -> None:
-        _check_dram_range(addr, len(data), self._dram_size)
-        self._dram_mm[addr : addr + len(data)] = data
-        self._dram_write_seq += 1
-
-    def read_dram(self, addr: int, size: int) -> bytes:
-        _check_dram_range(addr, size, self._dram_size)
-        return bytes(self._dram_mm[addr : addr + size])
+        self._dram_offset = dram_offset
+        self._timeout_ms = eff_timeout
+        self._native = NativeBackend(
+            kind="mmio",
+            ctrl_path=ctrl_path,
+            dram_path=dram_path,
+            ctrl_size=ctrl_size,
+            dram_size=dram_size,
+            dram_offset=dram_offset,
+            timeout_ms=max(1, int(math.ceil(eff_timeout))),
+            cfg=cfg,
+        )
+        self.cfg = self._native.cfg
+        self.tag = self._native.tag
+        self.dram_size = self._native.dram_size
 
     def load_program(self, program: bytes) -> None:
-        _check_program(program, max_insts=IMEM_MAX_INSTS)
-        self._reg_w(REG_PROG_LEN, 0)
-        self._reg_w(REG_IMEM_WR_PC, 0)
-        imem_regs = (REG_IMEM_W0, REG_IMEM_W1, REG_IMEM_W2, REG_IMEM_W3)
-        for i in range(0, len(program), 16):
-            for reg, word in zip(imem_regs, struct.unpack("<IIII", program[i : i + 16])):
-                self._reg_w(reg, word)
+        self._native.load_program(program)
 
-    def execute(self, program: bytes, dram_used: int, *, timeout_ms: float | None = None) -> ExecResult:
-        n_insts = _check_program(program, max_insts=PROG_LEN_MAX)
-        _check_dram_range(0, dram_used, self._dram_size)
-        prog_base = _align_prog_base(dram_used, len(program), dram_limit=self._dram_size)
-        eff_timeout = self._timeout_ms if timeout_ms is None else _check_timeout_ms(timeout_ms)
+    def execute(self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None) -> ExecResult:
+        _check_program(program, max_insts=PROG_LEN_MAX)
+        _check_dram_range(0, dram_used, self.dram_size)
+        _align_prog_base(dram_used, len(program), dram_limit=self.dram_size)
+        if timeout_ms is None:
+            return self._native.execute(program, dram_used)
+        eff_timeout = _check_timeout_ms(timeout_ms)
+        self._native._require_open()
+        if math.ceil(eff_timeout) == math.ceil(self._timeout_ms):
+            return self._native.execute(program, dram_used)
+        from velta.native import NativeBackend
 
-        deadline = time.monotonic() + eff_timeout / 1000.0
-        self.write_dram(prog_base, program)
-        self._reg_w(REG_CTRL, 0x2)  # soft reset tile
-        self._wait_status_bit(False, deadline, "MMIO soft-reset timed out waiting for STATUS.halted to clear")
-        self._reg_w(REG_PROG_BASE_LO, prog_base & 0xFFFFFFFF)
-        self._reg_w(REG_PROG_BASE_HI, (prog_base >> 32) & 0xFF)
-        self._reg_w(REG_PROG_LEN, n_insts)
-        self._reg_w(REG_CTRL, 0x1)  # start pulse
-        self._wait_status_bit(True, deadline, "MMIO execution timed out waiting for STATUS.halted")
-
-        beats, bursts = self._reg_r(REG_AXI_RD_BEATS), self._reg_r(REG_AXI_RD_BURSTS)
-        wr_beats, wr_bursts = self._reg_r(REG_AXI_WR_BEATS), self._reg_r(REG_AXI_WR_BURSTS)
-        return ExecResult(
-            tag=self.tag,
-            cycles=self._reg_r(REG_CYCLE_COUNT),
-            insts=self._reg_r(REG_INST_COUNT),
-            dma_cycles=self._reg_r(REG_DMA_BUSY_CYC),
-            overlap_cycles=self._reg_r(REG_OVERLAP_CYC),
-            bank_conflicts=self._reg_r(REG_BANK_CONFLICTS),
-            axi_bursts=bursts,
-            axi_avg_beats=(beats / bursts) if bursts else 0.0,
-            mac_cycles=self._reg_r(REG_MAC_BUSY_CYC),
-            vec_cycles=self._reg_r(REG_VEC_BUSY_CYC),
-            icache_misses=self._reg_r(REG_ICACHE_MISSES),
-            axi_wr_bursts=wr_bursts,
-            axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
-        )
+        with NativeBackend(
+            kind="mmio",
+            ctrl_path=self._ctrl_path,
+            dram_path=self._dram_path,
+            ctrl_size=self._ctrl_size,
+            dram_size=self.dram_size,
+            dram_offset=self._dram_offset,
+            timeout_ms=max(1, int(math.ceil(eff_timeout))),
+            cfg=self.cfg,
+        ) as tmp:
+            try:
+                return tmp.execute(program, dram_used)
+            finally:
+                self._native._dram_write_seq += 1

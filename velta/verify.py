@@ -16,7 +16,6 @@ import numpy as np
 
 from velta.compiler import CompiledGraph, _encode_typed
 from velta.weights import SafetensorsStore, resolve_model_path
-from velta.native import NativeBackend
 from velta.profiler import profile_compiled
 from velta.runtime import VerilatorAXIBackend
 from velta.sanitizer import sanitize_program
@@ -337,7 +336,6 @@ def verify_target(
     dram_mode: str = "fixed",
     cos_tol: float = 0.99,
     max_abs_tol: float | None = None,
-    use_native: bool = True,
 ) -> VerifyReport:
     """Compile, sanitize, profile, and verify a target against PyTorch FP32 (+ optional Verilator RTL)."""
     import torch
@@ -400,11 +398,7 @@ def verify_target(
     verilator_ok = True
     if verilator_bin is not None:
         need_mb = max(16, math.ceil((cg.dram_used + len(cg.program) + 65536) / (1024 * 1024)) + 4)
-        vbe = (
-            NativeBackend(kind="verilator", verilator_bin=verilator_bin, dram_mode=dram_mode, dram_mb=need_mb, cfg=cfg)
-            if use_native
-            else VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=need_mb, cfg=cfg)
-        )
+        vbe = VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=need_mb, cfg=cfg, dram_mode=dram_mode)
         try:
             cg.load_into(vbe)
             ulp_hi = 0
