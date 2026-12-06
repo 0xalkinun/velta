@@ -13,6 +13,7 @@ Passes:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import itertools
 import math
 import numpy as np
 
@@ -249,11 +250,34 @@ def pass_fuse_and_quantize(
     overrides = fmt_overrides or {}
     new_tensors, new_data = dict(graph.tensors), dict(graph.data)
     q_done: set[str] = set()
+    q_clones: dict[tuple[str, str, bool], str] = {}
 
-    # 1. Auto G=32 quantization (preserve pre-quantized QuantTensor bit-for-bit)
+    non_streamed: set[str] = set(graph.outputs) | set(graph.state_updates.values())
+    for nd in graph.nodes:
+        if nd.op in ("linear", "conv2d", "fused_linear_act"):
+            non_streamed.add(nd.inputs[0])
+        elif nd.op == "gather_linear":
+            non_streamed.add(nd.inputs[0]); non_streamed.add(nd.inputs[2])
+        elif nd.op == "fused_swiglu":
+            non_streamed.add(nd.inputs[0])
+        elif nd.op == "fused_rmsnorm_linear":
+            non_streamed.update(nd.inputs[0:2])
+        else:
+            non_streamed.update(nd.inputs)
+
+    def _fresh_q_name(base: str) -> str:
+        cand = f"{base}__q"
+        idx = 1
+        while cand in new_tensors:
+            cand = f"{base}__q{idx}"
+            idx += 1
+        return cand
+
+    # 1. Auto G=32 quantization (preserve pre-quantized QuantTensor bit-for-bit; clone dual-use weights)
     nodes_q: list[IRNode] = []
     for node in graph.nodes:
         attrs = dict(node.attrs)
+        n_inputs = node.inputs
         if node.op in ("linear", "conv2d", "gather_linear"):
             w_name = node.inputs[1]
             w_val = new_data.get(w_name)
@@ -263,12 +287,23 @@ def pass_fuse_and_quantize(
                     attrs.setdefault("k_raw", int(attrs["kh"]) * int(attrs["kw"]) * int(attrs["cin"]))
                     attrs.setdefault("k_pad", w_val.shape[1])
             elif isinstance(w_val, np.ndarray):
-                if node.op == "conv2d":
+                is_conv = node.op == "conv2d"
+                if is_conv:
                     cout, kh, kw, cin = w_val.shape
                     k_raw = kh * kw * cin
                     k_pad = ((k_raw + GROUP_SIZE - 1) // GROUP_SIZE) * GROUP_SIZE
                     fmt = overrides.get(w_name) or attrs.get("fmt") or new_tensors[w_name].fmt or default_weight_fmt(w_name, (cout, k_pad), linear_fmt=linear_fmt)
-                    if w_name not in q_done:
+                    if w_name in non_streamed:
+                        ckey = (w_name, fmt, True)
+                        if ckey not in q_clones:
+                            qn = _fresh_q_name(w_name)
+                            w_2d = np.zeros((cout, k_pad), dtype=np.float32)
+                            w_2d[:, :k_raw] = w_val.reshape(cout, k_raw)
+                            new_data[qn] = quantize(w_2d, fmt)
+                            new_tensors[qn] = TensorSpec(qn, (cout, k_pad), dtype=fmt, role="weight", fmt=fmt)
+                            q_clones[ckey] = qn
+                        n_inputs = (node.inputs[0], q_clones[ckey], *node.inputs[2:])
+                    elif w_name not in q_done:
                         w_2d = np.zeros((cout, k_pad), dtype=np.float32)
                         w_2d[:, :k_raw] = w_val.reshape(cout, k_raw)
                         new_data[w_name] = quantize(w_2d, fmt)
@@ -277,7 +312,15 @@ def pass_fuse_and_quantize(
                     attrs.update(k_raw=k_raw, k_pad=k_pad, fmt=fmt)
                 else:
                     fmt = overrides.get(w_name) or attrs.get("fmt") or new_tensors[w_name].fmt or default_weight_fmt(w_name, w_val.shape, linear_fmt=linear_fmt)
-                    if w_name not in q_done:
+                    if w_name in non_streamed:
+                        ckey = (w_name, fmt, False)
+                        if ckey not in q_clones:
+                            qn = _fresh_q_name(w_name)
+                            new_data[qn] = quantize(w_val, fmt)
+                            new_tensors[qn] = TensorSpec(qn, tuple(w_val.shape), dtype=fmt, role="weight", fmt=fmt)
+                            q_clones[ckey] = qn
+                        n_inputs = (node.inputs[0], q_clones[ckey], *node.inputs[2:])
+                    elif w_name not in q_done:
                         new_data[w_name] = quantize(w_val, fmt)
                         new_tensors[w_name] = TensorSpec(w_name, tuple(w_val.shape), dtype=fmt, role=new_tensors[w_name].role, fmt=fmt)
                         q_done.add(w_name)
@@ -285,9 +328,9 @@ def pass_fuse_and_quantize(
             else:
                 ws = new_tensors[w_name]
                 attrs["fmt"] = overrides.get(w_name) or attrs.get("fmt") or ws.fmt or ws.dtype
-        nodes_q.append(IRNode(node.op, node.inputs, node.outputs, attrs))
+        nodes_q.append(IRNode(node.op, n_inputs, node.outputs, attrs))
 
-    graph_outs = set(graph.outputs)
+    graph_outs = set(graph.outputs) | set(graph.state_updates.values())
     dead_tensors: set[str] = set()
 
     # 2. SwiGLU fusion (arbitrary gate/up order, single-use intermediates)
@@ -305,7 +348,7 @@ def pass_fuse_and_quantize(
             continue
         i_mul = def_by[mid]
         mul_n = nodes_q[i_mul]
-        if mul_n.op != "mul" or i_mul in consumed:
+        if mul_n.op != "mul" or "bcast" in mul_n.attrs or i_mul in consumed:
             continue
         a, b = mul_n.inputs
         for ga, up in ((a, b), (b, a)):
@@ -355,7 +398,12 @@ def pass_fuse_and_quantize(
         new_tensors.pop(dt, None)
 
     # 4. RMSNorm prefetch_next hint & dead-operand add in_place_dst hint
-    protected = set(graph.inputs) | graph_outs | set(graph.states.keys())
+    view_aliased: set[str] = set()
+    for node in nodes_s2:
+        if node.op == "copy" and node.attrs.get("mode") == "view":
+            view_aliased.update(node.inputs)
+            view_aliased.update(node.outputs)
+    protected = set(graph.inputs) | graph_outs | set(graph.states.keys()) | view_aliased
     last_use: dict[str, int] = {out: len(nodes_s2) for out in graph_outs}
     for i, node in enumerate(nodes_s2):
         for inp in node.inputs:
@@ -379,7 +427,8 @@ def pass_fuse_and_quantize(
 
     fused = IRGraph(
         name=graph.name, tensors=new_tensors, nodes=final_nodes, inputs=list(graph.inputs),
-        outputs=list(graph.outputs), states=dict(graph.states), data=new_data, config=dict(graph.config),
+        outputs=list(graph.outputs), states=dict(graph.states), state_updates=dict(graph.state_updates),
+        data=new_data, config=dict(graph.config),
     )
     fused.validate_ssa()
     return fused
@@ -426,8 +475,9 @@ def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
             non_dram.add(ins[0]); dram_cand.update(ins[1:3]); gather_idx.add(ins[3])
         else:
             non_dram.update(ins)
+    state_upd_vals = set(graph.state_updates.values())
     for x in conv_in:
-        if x in graph.inputs and x not in non_dram and x not in graph.outputs:
+        if x in graph.inputs and x not in non_dram and x not in graph.outputs and x not in state_upd_vals:
             dram_cand.add(x)
         else:
             non_dram.add(x)
@@ -473,6 +523,14 @@ def _node_scratch_reqs(node: IRNode, graph: IRGraph, sp: SRAMPlan, m_t: int, n_t
         return [("k", sl * hd * 2), ("v", sl * hd * 2), ("scores", sl * 2), ("scale", 64)]
     if op == "flash_attn":
         return [("scale", 64)]
+    if op in ("add", "sub") and "bcast" in node.attrs:
+        bc = node.attrs["bcast"]
+        kind = bc["kind"]
+        if kind in ("row_scalar", "scalar"):
+            small_sp = graph.tensors[node.inputs[0 if bc.get("swap") else 1]]
+            b_small = 4 if small_sp.dtype in ("fp32", "u32") else 2
+            n_sc = int(bc["n"]) if kind == "row_scalar" else min(graph.tensors[node.outputs[0]].numel, 4096)
+            return [("bcast_ones", n_sc * 2), ("bcast_tmp", n_sc * b_small)]
     return []
 
 
@@ -518,7 +576,7 @@ def pass_allocate_sram(
         for inp in node.inputs:
             if inp in last_use:
                 last_use[inp] = max(last_use[inp], i)
-    for name in list(graph.outputs) + list(graph.states.keys()):
+    for name in list(graph.outputs) + list(graph.states.keys()) + list(graph.state_updates.values()):
         if name in last_use:
             last_use[name] = n_nodes
 
@@ -599,8 +657,9 @@ def pass_allocate_sram(
             scratch[(i, tag)] = (sa, sb)
             sc_blks.append((sa, ssz))
         ip_src = node.attrs.get("in_place_dst")
+        is_view = node.op == "copy" and node.attrs.get("mode") == "view"
         for out in node.outputs:
-            reuse = ip_src if (ip_src is not None and last_use.get(ip_src) == i) else None
+            reuse = node.inputs[0] if is_view else (ip_src if (ip_src is not None and last_use.get(ip_src) == i) else None)
             bind(out, graph.tensors[out].nbytes, reuse_from=reuse)
         for sa, ssz in sc_blks:
             free_blk_fn(sa, ssz)
@@ -651,6 +710,7 @@ class CompiledGraph:
     bank_proof: BankConflictProof
     cfg: TileConfig
     fused_graph: IRGraph
+    output_addrs: dict[str, tuple[int, tuple[int, ...], str]] = field(default_factory=dict)
 
     def load_into(self, target: VeltaBackend | TileSim) -> None:
         write_fn = target.write_dram if isinstance(target, VeltaBackend) else target.dram_write
@@ -674,7 +734,7 @@ class CompiledGraph:
         res = backend.execute(self.program, self.dram_used)
         outputs = {}
         for name in self.fused_graph.outputs:
-            addr, shape, dtype = self.io_addrs[name]
+            addr, shape, dtype = self.output_addrs.get(name, self.io_addrs[name])
             nbytes = int(math.prod(shape)) * (2 if dtype == "bf16" else 4)
             outputs[name] = _decode_typed(backend.read_dram(addr, nbytes), shape, dtype)
         return outputs, res
@@ -808,13 +868,22 @@ def compile_graph(
         blob = _encode_typed(np.asarray(fused.data[name]), sp.dtype) if name in fused.data else None
         tensor_dram[name] = dalloc(sp.nbytes, blob)
         io_addrs[name] = (tensor_dram[name], sp.shape, sp.dtype)
+    out_dram: dict[str, int] = {}
+    output_addrs: dict[str, tuple[int, tuple[int, ...], str]] = {}
     for name in fused.outputs:
-        if name not in io_addrs:
-            sp = fused.tensors[name]
-            val = fused.data.get(name)
-            blob = _encode_typed(np.asarray(val), sp.dtype) if (val is not None and not isinstance(val, QuantTensor)) else None
-            tensor_dram[name] = dalloc(sp.nbytes, blob)
-            io_addrs[name] = (tensor_dram[name], sp.shape, sp.dtype)
+        sp = fused.tensors[name]
+        if name in fused.state_updates and fused.state_updates[name] != name:
+            addr = dalloc(sp.nbytes)
+            out_dram[name] = addr
+            output_addrs[name] = (addr, sp.shape, sp.dtype)
+        else:
+            if name not in io_addrs:
+                val = fused.data.get(name)
+                blob = _encode_typed(np.asarray(val), sp.dtype) if (val is not None and not isinstance(val, QuantTensor)) else None
+                tensor_dram[name] = dalloc(sp.nbytes, blob)
+                io_addrs[name] = (tensor_dram[name], sp.shape, sp.dtype)
+            out_dram[name] = tensor_dram[name]
+            output_addrs[name] = io_addrs[name]
     streamed_weights: set[str] = set()
     for node in fused.nodes:
         if node.op in ("linear", "fused_linear_act", "conv2d", "gather_linear"):
@@ -825,7 +894,7 @@ def compile_graph(
             streamed_weights.add(node.inputs[2])
 
     for name, sp in fused.tensors.items():
-        if name in tensor_dram or name in streamed_weights:
+        if name in tensor_dram or (name in streamed_weights and name not in offsets):
             continue
         val = fused.data.get(name)
         if sp.role in ("const", "state", "weight", "input"):
@@ -872,6 +941,16 @@ def compile_graph(
                 get_w_row(wn)
         elif node.op == "gather_linear":
             get_w_row(node.inputs[1])
+
+    max_ones_n = 0
+    for node in fused.nodes:
+        if node.op in ("add", "sub") and "bcast" in node.attrs:
+            bc = node.attrs["bcast"]
+            if bc["kind"] == "row_scalar":
+                max_ones_n = max(max_ones_n, int(bc["n"]))
+            elif bc["kind"] == "scalar":
+                max_ones_n = max(max_ones_n, min(fused.tensors[node.outputs[0]].numel, 4096))
+    bcast_ones_dram = dalloc(max_ones_n * 2, _encode_typed(np.ones(max_ones_n, dtype=np.float32), "bf16")) if max_ones_n > 0 else 0
 
     fa = sram_alloc.flash_attn
     fa_consts_dram = fa_consts_bytes = 0
@@ -1046,7 +1125,11 @@ def compile_graph(
             flush_prefetch()
             x, w = node.inputs
             y = node.outputs[0]
-            w_in, cin, kh, kw, stride = int(node.attrs["w"]), int(node.attrs["cin"]), int(node.attrs["kh"]), int(node.attrs["kw"]), int(node.attrs["stride"])
+            h_in, w_in, cin = int(node.attrs["h"]), int(node.attrs["w"]), int(node.attrs["cin"])
+            kh, kw = int(node.attrs["kh"]), int(node.attrs["kw"])
+            sh = int(node.attrs.get("stride_h", node.attrs["stride"]))
+            sw = int(node.attrs.get("stride_w", node.attrs["stride"]))
+            ph, pw = int(node.attrs.get("pad_h", 0)), int(node.attrs.get("pad_w", 0))
             oh, ow, _ = fused.tensors[y].shape
             k_raw, k_pad = int(node.attrs.get("k_raw", kh * kw * cin)), int(node.attrs.get("k_pad", fused.tensors[w].shape[1]))
             m, s_im2col = oh * ow, sc("im2col")
@@ -1056,15 +1139,34 @@ def compile_graph(
             else:
                 x_dram = dalloc(fused.tensors[x].nbytes)
                 prog.extend([Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=offsets[x], dram_addr=x_dram, size=fused.tensors[x].nbytes), wait_dma(1 << 2)])
-            if k_pad > k_raw:
+            if k_pad > k_raw or ph > 0 or pw > 0:
                 z_dram = dalloc(m * k_pad * 2, bytes(m * k_pad * 2))
-                prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_im2col, dram_addr=z_dram, size=m * k_pad * 2))
+                prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_im2col, dram_addr=z_dram, size=m * k_pad * 2), wait_dma(1 << 2)])
             for oy in range(oh):
                 for ox in range(ow):
-                    prog.append(Inst(op=Op.DMA_LOAD_2D, slot=2, fmt=bf16_fmt,
-                                     sram_addr=s_im2col + (oy * ow + ox) * k_pad * 2,
-                                     dram_addr=x_dram + ((oy * stride) * w_in + (ox * stride)) * cin * 2,
-                                     size=_pack_dma_2d_size(kh, kw * cin * 2, "conv2d DMA_LOAD_2D"), stride=w_in * cin * 2))
+                    row_s = s_im2col + (oy * ow + ox) * k_pad * 2
+                    iy0, ix0 = oy * sh - ph, ox * sw - pw
+                    if ph == 0 and pw == 0:
+                        prog.append(Inst(op=Op.DMA_LOAD_2D, slot=2, fmt=bf16_fmt, sram_addr=row_s,
+                                         dram_addr=x_dram + (iy0 * w_in + ix0) * cin * 2,
+                                         size=_pack_dma_2d_size(kh, kw * cin * 2, "conv2d DMA_LOAD_2D"), stride=w_in * cin * 2))
+                    else:
+                        ky0, ky1 = max(0, -iy0), min(kh, h_in - iy0)
+                        kx0, kx1 = max(0, -ix0), min(kw, w_in - ix0)
+                        if ky0 >= ky1 or kx0 >= kx1:
+                            continue
+                        if kx0 == 0 and kx1 == kw:
+                            prog.append(Inst(op=Op.DMA_LOAD_2D, slot=2, fmt=bf16_fmt,
+                                             sram_addr=row_s + (ky0 * kw) * cin * 2,
+                                             dram_addr=x_dram + ((iy0 + ky0) * w_in + ix0) * cin * 2,
+                                             size=_pack_dma_2d_size(ky1 - ky0, kw * cin * 2, "conv2d DMA_LOAD_2D"), stride=w_in * cin * 2))
+                        else:
+                            row_bytes = (kx1 - kx0) * cin * 2
+                            for ky in range(ky0, ky1):
+                                prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt,
+                                                 sram_addr=row_s + (ky * kw + kx0) * cin * 2,
+                                                 dram_addr=x_dram + ((iy0 + ky) * w_in + (ix0 + kx0)) * cin * 2,
+                                                 size=row_bytes))
             prog.append(wait_dma(1 << 2))
             lower_lin(s_im2col, offsets[y], w, m, sc_a=sc("a_tile"), sc_acc=sc("acc"))
         elif op == "gather_linear":
@@ -1104,6 +1206,134 @@ def compile_graph(
                     prog.append(Inst(op=mm_op, flags=mm_fl, dst=offsets[y] + (r * n_out + n0) * 2, src0=offsets[x] + r * k * 2, src1=cur_buf, dim0=1, dim1=tn, dim2=k))
                 cur_sl, cur_buf = nxt_sl, nxt_buf
             prog.append(wait_comp())
+        elif op == "copy" and "mode" in node.attrs:
+            y = node.outputs[0]
+            mode = node.attrs["mode"]
+            ys = fused.tensors[y]
+            elem_b = 4 if ys.dtype in ("fp32", "u32") else 2
+            fl = (VEC_SRC0_FP32 | VEC_DST_FP32) if elem_b == 4 else 0
+            sd = offsets[y]
+            if mode == "view":
+                s0 = offsets[node.inputs[0]]
+                if sd != s0:
+                    _emit_ew(prog, VecOp.COPY, dst=sd, src0=s0, n_elem=ys.numel, flags=fl)
+                    prog.append(wait_comp())
+            elif mode == "slice":
+                xs = fused.tensors[node.inputs[0]]
+                d, st, en = int(node.attrs["dim"]), int(node.attrs["start"]), int(node.attrs["end"])
+                outer = int(math.prod(xs.shape[:d])) if d > 0 else 1
+                inner = int(math.prod(xs.shape[d + 1 :])) if d + 1 < len(xs.shape) else 1
+                chunk_n = (en - st) * inner
+                src_base = offsets[node.inputs[0]] + st * inner * elem_b
+                src_stride, dst_stride = xs.shape[d] * inner * elem_b, chunk_n * elem_b
+                for o in range(outer):
+                    _emit_ew(prog, VecOp.COPY, dst=sd + o * dst_stride, src0=src_base + o * src_stride, n_elem=chunk_n, flags=fl)
+                prog.append(wait_comp())
+            elif mode == "cat":
+                d = int(node.attrs["dim"])
+                outer = int(math.prod(ys.shape[:d])) if d > 0 else 1
+                inner = int(math.prod(ys.shape[d + 1 :])) if d + 1 < len(ys.shape) else 1
+                dst_stride = ys.shape[d] * inner * elem_b
+                dim_off = 0
+                for inp in node.inputs:
+                    d_i = fused.tensors[inp].shape[d]
+                    chunk_n = d_i * inner
+                    src_stride = chunk_n * elem_b
+                    s_in = offsets[inp]
+                    dst_base = sd + dim_off * inner * elem_b
+                    for o in range(outer):
+                        _emit_ew(prog, VecOp.COPY, dst=dst_base + o * dst_stride, src0=s_in + o * src_stride, n_elem=chunk_n, flags=fl)
+                    dim_off += d_i
+                prog.append(wait_comp())
+            elif mode == "transpose":
+                xs = fused.tensors[node.inputs[0]]
+                in_shp, out_shp = xs.shape, ys.shape
+                perm = tuple(int(p) for p in node.attrs["perm"])
+                s0 = offsets[node.inputs[0]]
+                # Fast path: non-singleton dimensions preserve relative order -> contiguous copy
+                ns_order = [p for p in perm if in_shp[p] > 1]
+                if ns_order == sorted(ns_order):
+                    _emit_ew(prog, VecOp.COPY, dst=sd, src0=s0, n_elem=xs.numel, flags=fl)
+                else:
+                    eff_nd, block = len(in_shp), 1
+                    while eff_nd > 0 and perm[eff_nd - 1] == eff_nd - 1:
+                        block *= in_shp[eff_nd - 1]
+                        eff_nd -= 1
+                    in_strides = [1] * eff_nd
+                    for d_i in range(eff_nd - 2, -1, -1):
+                        in_strides[d_i] = in_strides[d_i + 1] * in_shp[d_i + 1]
+                    for dst_idx, idx in enumerate(itertools.product(*(range(out_shp[d_i]) for d_i in range(eff_nd)))):
+                        src_idx = sum(idx[d_i] * in_strides[perm[d_i]] for d_i in range(eff_nd))
+                        _emit_ew(prog, VecOp.COPY, dst=sd + dst_idx * block * elem_b, src0=s0 + src_idx * block * elem_b, n_elem=block, flags=fl)
+                prog.append(wait_comp())
+            else:
+                raise ValueError(f"Unsupported structural copy mode: {mode!r}")
+        elif op in _EW_MAP and "bcast" in node.attrs:
+            y, s0, s1 = node.outputs[0], node.inputs[0], node.inputs[1]
+            sp0, sp1, spy = fused.tensors[s0], fused.tensors[s1], fused.tensors[y]
+            b0 = 4 if sp0.dtype in ("fp32", "u32") else 2
+            b1 = 4 if sp1.dtype in ("fp32", "u32") else 2
+            bd = 4 if spy.dtype in ("fp32", "u32") else 2
+            fl = ((VEC_SRC0_FP32 if b0 == 4 else 0)
+                  | (VEC_SRC1_FP32 if b1 == 4 else 0)
+                  | (VEC_DST_FP32 if bd == 4 else 0))
+            bc = node.attrs["bcast"]
+            kind, swap = bc["kind"], bool(bc.get("swap", False))
+            a0, a1, ad = offsets[s0], offsets[s1], offsets[y]
+            if kind == "last_dim":
+                outer, mid, inner = int(bc.get("outer", 1)), int(bc["m"]), int(bc["n"])
+                for o in range(outer):
+                    for r in range(mid):
+                        big_off, sm_off = (o * mid + r) * inner, o * inner
+                        r_s0 = (a0 + sm_off * b0) if swap else (a0 + big_off * b0)
+                        r_s1 = (a1 + big_off * b1) if swap else (a1 + sm_off * b1)
+                        _emit_ew(prog, _EW_MAP[op], dst=ad + big_off * bd, src0=r_s0, src1=r_s1, n_elem=inner, flags=fl)
+                prog.append(wait_comp())
+            elif kind == "row_scalar":
+                m_r, n_r = int(bc["m"]), int(bc["n"])
+                a_big, b_big = (a1, b1) if swap else (a0, b0)
+                a_sm, b_sm = (a0, b0) if swap else (a1, b1)
+                if op == "mul":
+                    sc_fl = (VEC_SRC0_FP32 if b_big == 4 else 0) | (VEC_SRC1_FP32 if b_sm == 4 else 0) | (VEC_DST_FP32 if bd == 4 else 0)
+                    for r in range(m_r):
+                        _emit_ew(prog, VecOp.SCALE, dst=ad + r * n_r * bd, src0=a_big + r * n_r * b_big, src1=a_sm + r * b_sm, n_elem=n_r, flags=sc_fl)
+                    prog.append(wait_comp())
+                else:
+                    s_ones, s_tmp = sc("bcast_ones"), sc("bcast_tmp")
+                    assert s_ones is not None and s_tmp is not None
+                    prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_ones, dram_addr=bcast_ones_dram, size=n_r * 2), wait_dma(1 << 2)])
+                    exp_fl = (VEC_SRC1_FP32 | VEC_DST_FP32) if b_sm == 4 else 0
+                    for r in range(m_r):
+                        _emit_ew(prog, VecOp.SCALE, dst=s_tmp, src0=s_ones, src1=a_sm + r * b_sm, n_elem=n_r, flags=exp_fl)
+                        prog.append(wait_comp())
+                        r_s0 = s_tmp if swap else (a_big + r * n_r * b_big)
+                        r_s1 = (a_big + r * n_r * b_big) if swap else s_tmp
+                        _emit_ew(prog, _EW_MAP[op], dst=ad + r * n_r * bd, src0=r_s0, src1=r_s1, n_elem=n_r, flags=fl)
+                        prog.append(wait_comp())
+            elif kind == "scalar":
+                n_el = spy.numel
+                a_big, b_big = (a1, b1) if swap else (a0, b0)
+                a_sm, b_sm = (a0, b0) if swap else (a1, b1)
+                if op == "mul":
+                    sc_fl = (VEC_SRC0_FP32 if b_big == 4 else 0) | (VEC_SRC1_FP32 if b_sm == 4 else 0) | (VEC_DST_FP32 if bd == 4 else 0)
+                    _emit_ew(prog, VecOp.SCALE, dst=ad, src0=a_big, src1=a_sm, n_elem=n_el, flags=sc_fl)
+                    prog.append(wait_comp())
+                else:
+                    s_ones, s_tmp = sc("bcast_ones"), sc("bcast_tmp")
+                    assert s_ones is not None and s_tmp is not None
+                    chunk = min(n_el, 4096)
+                    prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_ones, dram_addr=bcast_ones_dram, size=chunk * 2), wait_dma(1 << 2)])
+                    exp_fl = (VEC_SRC1_FP32 | VEC_DST_FP32) if b_sm == 4 else 0
+                    _emit_ew(prog, VecOp.SCALE, dst=s_tmp, src0=s_ones, src1=a_sm, n_elem=chunk, flags=exp_fl)
+                    prog.append(wait_comp())
+                    for off in range(0, n_el, chunk):
+                        cnt = min(chunk, n_el - off)
+                        r_s0 = s_tmp if swap else (a_big + off * b_big)
+                        r_s1 = (a_big + off * b_big) if swap else s_tmp
+                        _emit_ew(prog, _EW_MAP[op], dst=ad + off * bd, src0=r_s0, src1=r_s1, n_elem=cnt, flags=fl)
+                    prog.append(wait_comp())
+            else:
+                raise ValueError(f"Unsupported broadcast kind: {kind!r}")
         elif op in _EW_MAP:
             y, s0, s1 = node.outputs[0], node.inputs[0], (node.inputs[1] if len(node.inputs) > 1 else None)
             fl = ((VEC_SRC0_FP32 if fused.tensors[s0].dtype in ("fp32", "u32") else 0)
@@ -1180,17 +1410,24 @@ def compile_graph(
 
     prog.append(wait_comp())
     flush_prefetch()
-    stored: set[str] = set()
-    for name in list(fused.outputs) + list(fused.states.keys()):
-        if name not in stored and name in offsets and name in tensor_dram:
+    stored_dram: set[int] = set()
+    for name in fused.outputs:
+        if name in offsets and name in out_dram and out_dram[name] not in stored_dram:
             sp = fused.tensors[name]
             fc = int(FMT_TO_CODE["fp32" if sp.dtype in ("fp32", "u32") else "bf16"])
-            prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=fc, sram_addr=offsets[name], dram_addr=tensor_dram[name], size=sp.nbytes))
-            stored.add(name)
+            prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=fc, sram_addr=offsets[name], dram_addr=out_dram[name], size=sp.nbytes))
+            stored_dram.add(out_dram[name])
+    for st in fused.states.keys():
+        src_name = fused.state_updates.get(st, st)
+        if st in tensor_dram and src_name in offsets and (st in fused.state_updates or tensor_dram[st] not in stored_dram):
+            sp = fused.tensors[st]
+            fc = int(FMT_TO_CODE["fp32" if sp.dtype in ("fp32", "u32") else "bf16"])
+            prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=fc, sram_addr=offsets[src_name], dram_addr=tensor_dram[st], size=sp.nbytes))
+            stored_dram.add(tensor_dram[st])
     prog.extend([Inst(op=Op.WAIT, flags=WAIT_ALL), Inst(op=Op.HALT)])
 
     program = encode_program(prog)
     bank_proof = verify_program_zero_bank_conflicts(program, cfg)
     if verify_banks:
         bank_proof.raise_if_failed()
-    return CompiledGraph(fused.name, program, dram_ptr, dram_images, io_addrs, sram_alloc, bank_proof, cfg, fused)
+    return CompiledGraph(fused.name, program, dram_ptr, dram_images, io_addrs, sram_alloc, bank_proof, cfg, fused, output_addrs)

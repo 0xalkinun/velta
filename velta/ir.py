@@ -381,6 +381,46 @@ class TensorSpec:
         raise ValueError(f"Unsupported dtype/fmt for {self.name!r}: dtype={self.dtype!r}, fmt={self.fmt!r}")
 
 
+
+def _resolve_broadcast(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], dict[str, Any]]:
+    """Resolve broadcast between two shapes into scalar / last_dim / row_scalar."""
+    na, nb = int(math.prod(a)), int(math.prod(b))
+    nd = max(len(a), len(b))
+    pa = (1,) * (nd - len(a)) + a
+    pb = (1,) * (nd - len(b)) + b
+    if nb == 1:
+        return pa, {"kind": "scalar", "swap": False}
+    if na == 1:
+        return pb, {"kind": "scalar", "swap": True}
+    compat = all(da == db or da == 1 or db == 1 for da, db in zip(pa, pb))
+    if compat:
+        out = tuple(max(da, db) for da, db in zip(pa, pb))
+        out_n = int(math.prod(out))
+        for big_p, small_p, swap in ((pa, pb, False), (pb, pa, True)):
+            if int(math.prod(big_p)) != out_n:
+                continue
+            bcast_dims = [i for i in range(nd) if small_p[i] == 1 and big_p[i] > 1]
+            if not bcast_dims:
+                return out, {}
+            lo, hi = bcast_dims[0], bcast_dims[-1]
+            if all(small_p[i] == 1 for i in range(lo, hi + 1)):
+                if hi == nd - 1 and lo > 0:
+                    return out, {"kind": "row_scalar", "m": int(math.prod(out[:lo])), "n": int(math.prod(out[lo:])), "swap": swap}
+                return out, {
+                    "kind": "last_dim",
+                    "outer": int(math.prod(out[:lo])),
+                    "m": int(math.prod(out[lo : hi + 1])),
+                    "n": int(math.prod(out[hi + 1 :])),
+                    "swap": swap,
+                }
+    else:
+        if len(a) == len(b) + 1 and a[:-1] == b:
+            return a, {"kind": "row_scalar", "m": nb, "n": a[-1], "swap": False}
+        if len(b) == len(a) + 1 and b[:-1] == a:
+            return b, {"kind": "row_scalar", "m": na, "n": b[-1], "swap": True}
+    raise ValueError(f"Unsupported broadcast shapes: {a} vs {b}")
+
+
 @dataclass(frozen=True)
 class IRNode:
     """Single SSA operation node in Velta's canonical Tile IR."""
@@ -401,6 +441,7 @@ class IRGraph:
     inputs: list[str] = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
     states: dict[str, str] = field(default_factory=dict)
+    state_updates: dict[str, str] = field(default_factory=dict)
     data: dict[str, np.ndarray | QuantTensor] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
     _counter: int = field(default=0, repr=False, compare=False)
@@ -476,6 +517,18 @@ class IRGraph:
             self.outputs.append(name)
         return name
 
+    def update_state(self, state_name: str, new_ssa_name: str) -> str:
+        if state_name not in self.states:
+            raise KeyError(f"Unknown graph state: {state_name!r}")
+        st_sp, new_sp = self._spec(state_name), self._spec(new_ssa_name)
+        if st_sp.numel != new_sp.numel or st_sp.dtype != new_sp.dtype:
+            raise ValueError(
+                f"update_state mismatch for {state_name!r}: state={st_sp.shape}/{st_sp.dtype} "
+                f"vs new={new_sp.shape}/{new_sp.dtype}"
+            )
+        self.state_updates[state_name] = new_ssa_name
+        return new_ssa_name
+
     # --- Dense / Projection (4) ---
 
     def linear(self, x: str, w: str, *, fmt: str | None = None, out_name: str | None = None) -> str:
@@ -504,17 +557,27 @@ class IRGraph:
         attrs = {"transpose_b": transpose_b, "src1_fp32": eff_src1_fp32, "out_fp32": out_fp32}
         return self._emit("matmul", (a, b), (m, n), dtype="fp32" if out_fp32 else "bf16", attrs=attrs, out_name=out_name)
 
-    def conv2d(self, x: str, w: str, *, stride: int = 1, fmt: str | None = None, out_name: str | None = None) -> str:
+    def conv2d(
+        self, x: str, w: str, *, stride: int | tuple[int, int] = 1,
+        padding: int | tuple[int, int] = (0, 0), fmt: str | None = None, out_name: str | None = None,
+    ) -> str:
         xs, ws = self._spec(x), self._spec(w)
         if len(xs.shape) != 3 or len(ws.shape) != 4:
             raise ValueError(f"conv2d expects x=[H,W,Cin], w=[Cout,Kh,Kw,Cin]: got x={xs.shape}, w={ws.shape}")
         h, w_in, cin = xs.shape
         cout, kh, kw, w_cin = ws.shape
-        if cin != w_cin or stride <= 0:
-            raise ValueError(f"conv2d invalid channels/stride: cin={cin}, w_cin={w_cin}, stride={stride}")
-        oh = (h - kh) // stride + 1
-        ow = (w_in - kw) // stride + 1
-        attrs: dict[str, Any] = {"stride": stride, "kh": kh, "kw": kw, "cin": cin, "cout": cout, "h": h, "w": w_in}
+        sh, sw = (stride, stride) if isinstance(stride, int) else (int(stride[0]), int(stride[1]))
+        ph, pw = (padding, padding) if isinstance(padding, int) else (int(padding[0]), int(padding[1]))
+        if cin != w_cin or sh <= 0 or sw <= 0 or ph < 0 or pw < 0:
+            raise ValueError(f"conv2d invalid channels/stride/padding: cin={cin}, w_cin={w_cin}, stride={(sh, sw)}, padding={(ph, pw)}")
+        oh = (h + 2 * ph - kh) // sh + 1
+        ow = (w_in + 2 * pw - kw) // sw + 1
+        if oh <= 0 or ow <= 0:
+            raise ValueError(f"conv2d output shape non-positive: ({oh}, {ow})")
+        attrs: dict[str, Any] = {
+            "stride": sh, "stride_h": sh, "stride_w": sw, "pad_h": ph, "pad_w": pw,
+            "kh": kh, "kw": kw, "cin": cin, "cout": cout, "h": h, "w": w_in,
+        }
         if fmt is not None:
             attrs["fmt"] = fmt
         return self._emit("conv2d", (x, w), (oh, ow, cout), dtype="bf16", attrs=attrs, out_name=out_name)
@@ -534,10 +597,15 @@ class IRGraph:
 
     def _bin_ew(self, op: str, x: str, y: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
         xs, ys = self._spec(x), self._spec(y)
-        if xs.numel != ys.numel:
-            raise ValueError(f"{op} element count mismatch: {xs.shape} vs {ys.shape}")
         dt = out_dtype or ("fp32" if (xs.dtype == "fp32" and ys.dtype == "fp32") else "bf16")
-        return self._emit(op, (x, y), xs.shape, dtype=dt, out_name=out_name)
+        nd = max(len(xs.shape), len(ys.shape))
+        pa = (1,) * (nd - len(xs.shape)) + xs.shape
+        pb = (1,) * (nd - len(ys.shape)) + ys.shape
+        if pa == pb:
+            return self._emit(op, (x, y), pa, dtype=dt, out_name=out_name)
+        out_shape, bcast = _resolve_broadcast(xs.shape, ys.shape)
+        attrs = {"bcast": bcast} if bcast else {}
+        return self._emit(op, (x, y), out_shape, dtype=dt, attrs=attrs, out_name=out_name)
 
     def _un_ew(self, op: str, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
         xs = self._spec(x)
@@ -576,6 +644,73 @@ class IRGraph:
     def copy(self, x: str, *, out_dtype: str | None = None, out_name: str | None = None) -> str:
         return self._un_ew("copy", x, out_dtype=out_dtype, out_name=out_name)
 
+    def view(self, x: str, shape: tuple[int, ...], *, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        shp = tuple(int(d) for d in shape)
+        if not shp or any(d <= 0 for d in shp) or int(math.prod(shp)) != xs.numel:
+            raise ValueError(f"view numel mismatch: {xs.shape} -> {shp}")
+        return self._emit("copy", (x,), shp, dtype=xs.dtype, attrs={"mode": "view"}, out_name=out_name, prefix="view")
+
+    def slice(self, x: str, dim: int, start: int, end: int, *, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        nd = len(xs.shape)
+        d = dim + nd if dim < 0 else dim
+        if not (0 <= d < nd):
+            raise ValueError(f"slice dim {dim} out of range for shape {xs.shape}")
+        dl = xs.shape[d]
+        st = max(0, min(dl, start + dl if start < 0 else start))
+        en = max(0, min(dl, end + dl if end < 0 else end))
+        if not (0 <= st < en <= dl):
+            raise ValueError(f"slice invalid range [{start}:{end}] for dim {d} of size {dl}")
+        out_shape = xs.shape[:d] + (en - st,) + xs.shape[d + 1 :]
+        return self._emit(
+            "copy", (x,), out_shape, dtype=xs.dtype,
+            attrs={"mode": "slice", "dim": d, "start": st, "end": en}, out_name=out_name, prefix="slice",
+        )
+
+    def cat(self, xs: list[str] | tuple[str, ...], dim: int = 0, *, out_name: str | None = None) -> str:
+        if not xs:
+            raise ValueError("cat requires at least one input tensor")
+        specs = [self._spec(t) for t in xs]
+        nd = len(specs[0].shape)
+        d = dim + nd if dim < 0 else dim
+        if not (0 <= d < nd):
+            raise ValueError(f"cat dim {dim} out of range for shape {specs[0].shape}")
+        for sp in specs[1:]:
+            if len(sp.shape) != nd or sp.dtype != specs[0].dtype:
+                raise ValueError(f"cat rank/dtype mismatch: {specs[0]} vs {sp}")
+            if sp.shape[:d] != specs[0].shape[:d] or sp.shape[d + 1 :] != specs[0].shape[d + 1 :]:
+                raise ValueError(f"cat non-concat shape mismatch on dim {d}: {specs[0].shape} vs {sp.shape}")
+        out_dim = sum(sp.shape[d] for sp in specs)
+        out_shape = specs[0].shape[:d] + (out_dim,) + specs[0].shape[d + 1 :]
+        return self._emit(
+            "copy", tuple(xs), out_shape, dtype=specs[0].dtype,
+            attrs={"mode": "cat", "dim": d}, out_name=out_name, prefix="cat",
+        )
+
+    def permute(self, x: str, perm: tuple[int, ...] | list[int], *, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        nd = len(xs.shape)
+        pm = tuple(int(p) + nd if int(p) < 0 else int(p) for p in perm)
+        if len(pm) != nd or sorted(pm) != list(range(nd)):
+            raise ValueError(f"Invalid permute dims {perm} for shape {xs.shape}")
+        out_shape = tuple(xs.shape[p] for p in pm)
+        return self._emit(
+            "copy", (x,), out_shape, dtype=xs.dtype,
+            attrs={"mode": "transpose", "perm": pm}, out_name=out_name, prefix="transpose",
+        )
+
+    def transpose(self, x: str, dim0: int, dim1: int, *, out_name: str | None = None) -> str:
+        xs = self._spec(x)
+        nd = len(xs.shape)
+        d0 = dim0 + nd if dim0 < 0 else dim0
+        d1 = dim1 + nd if dim1 < 0 else dim1
+        if not (0 <= d0 < nd and 0 <= d1 < nd):
+            raise ValueError(f"transpose dims ({dim0}, {dim1}) out of range for shape {xs.shape}")
+        pm = list(range(nd))
+        pm[d0], pm[d1] = pm[d1], pm[d0]
+        return self.permute(x, tuple(pm), out_name=out_name)
+
     # --- Reduction / Norm (5) ---
 
     def rmsnorm(self, x: str, weight: str, *, eps: float = 1e-5, out_name: str | None = None) -> str:
@@ -588,11 +723,11 @@ class IRGraph:
         xs = self._spec(x)
         return self._emit("softmax", (x,), xs.shape, dtype="bf16", out_name=out_name)
 
-    def reduce(self, op: str, x: str, *, out_name: str | None = None) -> str:
+    def reduce(self, op: str, x: str, *, keepdim: bool = False, out_name: str | None = None) -> str:
         if op not in ("sum", "max", "mean"):
             raise ValueError(f"reduce op must be 'sum', 'max', or 'mean' (got {op!r})")
         xs = self._spec(x)
-        out_shape = (1,) if len(xs.shape) == 1 else xs.shape[:-1]
+        out_shape = (*xs.shape[:-1], 1) if keepdim else ((1,) if len(xs.shape) == 1 else xs.shape[:-1])
         return self._emit(op, (x,), out_shape, dtype="bf16", out_name=out_name)
 
     # --- Sequence / Attention / State (5) ---
@@ -706,3 +841,10 @@ class IRGraph:
         for out in self.outputs:
             if out not in defined:
                 raise ValueError(f"Graph output {out!r} is not defined")
+        for st, new_t in self.state_updates.items():
+            if st not in self.states:
+                raise ValueError(f"state_updates references unknown state {st!r}")
+            if new_t not in defined:
+                raise ValueError(f"state_updates for {st!r} references undefined tensor {new_t!r}")
+            if self.tensors[st].numel != self.tensors[new_t].numel or self.tensors[st].dtype != self.tensors[new_t].dtype:
+                raise ValueError(f"state_updates mismatch for {st!r}: {self.tensors[st]} vs {self.tensors[new_t]}")

@@ -12,6 +12,21 @@ from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
 
 __version__ = "0.1.0"
 
+
+def compile(*args, **kwargs):
+    """Lazily load PyTorch frontend and compile an nn.Module to a verified VeltaModule."""
+    from velta.torch_frontend import compile as _compile
+
+    return _compile(*args, **kwargs)
+
+
+def torch_backend(*args, **kwargs):
+    """Lazily load PyTorch frontend and return a `torch.compile` backend."""
+    from velta.torch_frontend import torch_backend as _torch_backend
+
+    return _torch_backend(*args, **kwargs)
+
+
 __all__ = [
     "__version__",
     "CANONICAL_OPS",
@@ -21,8 +36,10 @@ __all__ = [
     "TensorSpec",
     "BankConflictProof",
     "CompiledGraph",
+    "compile",
     "compile_graph",
     "pass_allocate_sram",
     "pass_fuse_and_quantize",
+    "torch_backend",
     "verify_program_zero_bank_conflicts",
 ]
