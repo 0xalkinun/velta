@@ -636,29 +636,29 @@ def test_torch_frontend_architectures_and_quant() -> None:
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return F.softplus(x, beta=1.0, threshold=1.0)
 
-    class _BadDynEmb(nn.Module):
+    class _BadSparseEmb(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.e = nn.Embedding(16, 8)
+            self.e = nn.Embedding(16, 8, sparse=True)
 
         def forward(self, idx: torch.Tensor) -> torch.Tensor:
             return self.e(idx)
 
-    class _BadRmsEps12(nn.Module):
+    class _BadRmsEps2e5(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.w = nn.Parameter(torch.ones(16))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-12) * self.w
+            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 2e-5) * self.w
 
     for bad_m, bad_in in (
         (_BadNormP1(), (torch.randn(2, 16),)),
         (_BadConvDil(), (torch.randn(1, 8, 8),)),
         (_BadConvGrp(), (torch.randn(1, 8, 8),)),
         (_BadSoftplus(), (torch.randn(1, 8),)),
-        (_BadDynEmb(), (torch.tensor([1, 3, 5], dtype=torch.long),)),
-        (_BadRmsEps12(), (torch.randn(1, 4, 16),)),
+        (_BadSparseEmb(), (torch.tensor([1, 3, 5], dtype=torch.long),)),
+        (_BadRmsEps2e5(), (torch.randn(1, 4, 16),)),
     ):
         try:
             velta.compile(bad_m.eval(), bad_in, linear_fmt="bf16")
@@ -760,7 +760,421 @@ def test_torch_frontend_architectures_and_quant() -> None:
     assert torch.allclose(y_cm2, y_cm_ref, rtol=2e-2, atol=2e-2)
 
 
+def test_torch_frontend_dynamic_gather_norms_and_core_ops() -> None:
+    """Dynamic embedding/index_select via gather, tanh, pad, eval BatchNorm, GroupNorm, Gemma norms & eps 1..8."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import velta
+    from velta.isa import Op, ReduceOp, decode_program
+
+    def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+        return float(F.cosine_similarity(a.float().reshape(1, -1), b.float().reshape(1, -1)).item())
+
+    # 1. Dynamic nn.Embedding (1D, 2D, 3D int64/int32 + padding_idx + runtime updates + negative/OOB rejection)
+    torch.manual_seed(101)
+    for idx_a, idx_b in (
+        (torch.tensor([0, 5, 12, 3, 31, 7], dtype=torch.long), torch.tensor([9, 0, 18, 22, 4, 1], dtype=torch.int32)),
+        (torch.randint(0, 32, (2, 8), dtype=torch.long), torch.randint(0, 32, (2, 8), dtype=torch.long)),
+        (torch.randint(0, 32, (2, 2, 4), dtype=torch.long), torch.randint(0, 32, (2, 2, 4), dtype=torch.int32)),
+    ):
+        class _DynEmb(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(32, 24, padding_idx=0)
+
+            def forward(self, ids: torch.Tensor) -> torch.Tensor:
+                return self.emb(ids)
+
+        em = _DynEmb().eval()
+        vm_e = velta.compile(em, (idx_a,), linear_fmt="bf16")
+        assert vm_e.bank_proof.verified
+        assert any(nd.op == "gather" for nd in vm_e.ir_graph.nodes), "Expected IRGraph.gather for dynamic embedding"
+        for ids in (idx_a, idx_b):
+            with torch.no_grad():
+                yr = em(ids.to(torch.long))
+            yv = vm_e(ids)
+            assert vm_e.last_result is not None and vm_e.last_result.bank_conflicts == 0
+            assert tuple(yv.shape) == tuple(yr.shape) and torch.allclose(yv, yr, rtol=2e-2, atol=2e-2)
+        # Negative runtime index must raise ValueError, OOB must raise IndexError
+        bad_neg = idx_a.clone()
+        bad_neg.reshape(-1)[0] = -1
+        try:
+            vm_e(bad_neg)
+            raise AssertionError("Expected ValueError for negative runtime embedding index")
+        except ValueError:
+            pass
+        bad_oob = idx_a.clone()
+        bad_oob.reshape(-1)[0] = 32
+        try:
+            vm_e(bad_oob)
+            raise AssertionError("Expected IndexError for OOB runtime embedding index")
+        except IndexError:
+            pass
+
+    # 1b. Constant negative embedding index normalization & scale_grad_by_freq/sparse rejection
+    class _ConstNegEmb(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(16, 8)
+            self.register_buffer("cidx", torch.tensor([15, 0, 3], dtype=torch.long))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.emb(self.cidx)
+
+    cne = _ConstNegEmb().eval()
+    xcne = torch.randn(3, 8)
+    with torch.no_grad():
+        yr_cne = cne(xcne)
+    vm_cne = velta.compile(cne, (xcne,), linear_fmt="bf16")
+    yv_cne = vm_cne(xcne)
+    assert vm_cne.bank_proof.verified and vm_cne.last_result is not None and vm_cne.last_result.bank_conflicts == 0
+    assert torch.allclose(yv_cne, yr_cne, rtol=2e-2, atol=2e-2)
+
+    class _BadScaleGradEmb(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(16, 8, scale_grad_by_freq=True)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.e(ids)
+
+    try:
+        velta.compile(_BadScaleGradEmb().eval(), (torch.tensor([1, 2], dtype=torch.long),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for scale_grad_by_freq=True")
+    except NotImplementedError:
+        pass
+
+    # 1c. Dynamic nn.Embedding -> Transformer layer (Gemma RMSNorm + SDPA + SwiGLU + tied lm_head)
+    class _EmbTransformer(nn.Module):
+        def __init__(self, vocab: int = 64, d: int = 32, nh: int = 4) -> None:
+            super().__init__()
+            self.nh, self.hd = nh, d // nh
+            self.emb = nn.Embedding(vocab, d)
+            self.nw1 = nn.Parameter(torch.randn(d) * 0.1)
+            self.nw2 = nn.Parameter(torch.randn(d) * 0.1)
+            self.qkv = nn.Linear(d, 3 * d, bias=False)
+            self.o_proj = nn.Linear(d, d, bias=False)
+            self.gate = nn.Linear(d, d * 2, bias=False)
+            self.up = nn.Linear(d, d * 2, bias=False)
+            self.down = nn.Linear(d * 2, d, bias=False)
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+            self.lm_head.weight = self.emb.weight
+
+        def _gemma_rms(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)) * (1.0 + w)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            h = self.emb(ids)
+            b, s, d = h.shape
+            xn = self._gemma_rms(h, self.nw1)
+            q, k, v = self.qkv(xn).chunk(3, dim=-1)
+            q = q.view(b, s, self.nh, self.hd).transpose(1, 2)
+            k = k.view(b, s, self.nh, self.hd).transpose(1, 2)
+            v = v.view(b, s, self.nh, self.hd).transpose(1, 2)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            h = h + self.o_proj(a.transpose(1, 2).reshape(b, s, d))
+            xn2 = self._gemma_rms(h, self.nw2)
+            h = h + self.down(F.silu(self.gate(xn2)) * self.up(xn2))
+            return self.lm_head(h)
+
+    torch.manual_seed(102)
+    et = _EmbTransformer().eval()
+    ids1 = torch.randint(0, 64, (2, 6), dtype=torch.long)
+    ids2 = torch.randint(0, 64, (2, 6), dtype=torch.long)
+    vm_et = velta.compile(et, (ids1,), linear_fmt="mx8")
+    assert vm_et.bank_proof.verified
+    for ids in (ids1, ids2):
+        with torch.no_grad():
+            yr = et(ids)
+        yv = vm_et(ids)
+        assert vm_et.last_result is not None and vm_et.last_result.bank_conflicts == 0
+        assert tuple(yv.shape) == tuple(yr.shape) and _cos(yv, yr) > 0.995, f"EmbTransformer cos={_cos(yv, yr):.6f}"
+
+    # 2. Dynamic torch.index_select on static param & dynamic activation (dim=0, dim=1, dim=-1)
+    class _IdxSelMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tab = nn.Parameter(torch.randn(12, 8))
+
+        def forward(self, x: torch.Tensor, i0: torch.Tensor, i1: torch.Tensor, i2: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return (
+                torch.index_select(self.tab, 0, i0),
+                torch.index_select(x, 0, i0),
+                torch.index_select(x, 1, i1),
+                torch.index_select(x, -1, i2),
+            )
+
+    torch.manual_seed(103)
+    ism = _IdxSelMod().eval()
+    x_is = torch.randn(12, 6, 8)
+    ia0, ia1, ia2 = torch.tensor([2, 7, 0, 11]), torch.tensor([5, 1, 3]), torch.tensor([7, 0, 4, 2, 6])
+    ib0, ib1, ib2 = torch.tensor([9, 3, 4, 1]), torch.tensor([0, 4, 2]), torch.tensor([1, 5, 3, 7, 0])
+    vm_is = velta.compile(ism, (x_is, ia0, ia1, ia2), linear_fmt="bf16")
+    assert vm_is.bank_proof.verified
+    for args_is in ((x_is, ia0, ia1, ia2), (x_is * 0.5, ib0, ib1, ib2)):
+        with torch.no_grad():
+            refs = ism(*args_is)
+        outs = vm_is(*args_is)
+        assert vm_is.last_result is not None and vm_is.last_result.bank_conflicts == 0
+        for o, r in zip(outs, refs):
+            assert tuple(o.shape) == tuple(r.shape) and torch.allclose(o, r, rtol=2e-2, atol=2e-2)
+    try:
+        vm_is(x_is, torch.tensor([-1, 0, 1, 2]), ia1, ia2)
+        raise AssertionError("Expected ValueError for negative index_select runtime index")
+    except ValueError:
+        pass
+
+    # 3. torch.tanh across [-10, 10] & F.pad / aten.constant_pad_nd (positive, negative crop, mixed, mode reject)
+    class _TanhPadMod(nn.Module):
+        def forward(self, x_lin: torch.Tensor, x_p: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            t = torch.tanh(x_lin)
+            p_pos = F.pad(x_p, (1, 2, 0, 0, 2, 1), mode="constant", value=-0.5)
+            p_crop = F.pad(x_p, (-1, -1, 1, -1), mode="constant", value=0.25)
+            p_cnd = torch.ops.aten.constant_pad_nd.default(x_p, [2, 0], 1.5)
+            return t, p_pos, p_crop, p_cnd
+
+    tpm = _TanhPadMod().eval()
+    x_th = torch.linspace(-10.0, 10.0, 128).view(4, 32)
+    x_th[0, 0], x_th[0, 1], x_th[0, 2] = -10.0, 0.0, 10.0
+    x_pd = torch.randn(2, 4, 5)
+    with torch.no_grad():
+        r_th, r_pp, r_pc, r_cnd = tpm(x_th, x_pd)
+    vm_tp = velta.compile(tpm, (x_th, x_pd), linear_fmt="bf16")
+    v_th, v_pp, v_pc, v_cnd = vm_tp(x_th, x_pd)
+    assert vm_tp.bank_proof.verified and vm_tp.last_result is not None and vm_tp.last_result.bank_conflicts == 0
+    assert float((v_th - r_th).abs().max().item()) < 0.015, f"tanh max err={(v_th - r_th).abs().max().item():.5f}"
+    assert float(v_th[0, 0]) == -1.0 and float(v_th[0, 1]) == 0.0 and float(v_th[0, 2]) == 1.0
+    for o, r in ((v_pp, r_pp), (v_pc, r_pc), (v_cnd, r_cnd)):
+        assert tuple(o.shape) == tuple(r.shape) and torch.allclose(o, r, rtol=2e-2, atol=2e-2)
+
+    class _BadPadReflect(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.pad(x, (1, 1), mode="reflect")
+
+    try:
+        velta.compile(_BadPadReflect().eval(), (torch.randn(2, 4, 5),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for F.pad mode='reflect'")
+    except NotImplementedError:
+        pass
+
+    # 4. Eval BatchNorm (2D/3D/4D, affine & non-affine, rejecting training=True) & GroupNorm (affine & non-affine)
+    class _BNAndGN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn1_2d = nn.BatchNorm1d(16)
+            self.bn1_3d = nn.BatchNorm1d(16, affine=False)
+            self.bn2_aff = nn.BatchNorm2d(16)
+            self.bn2_no = nn.BatchNorm2d(16, affine=False)
+            self.gn_aff = nn.GroupNorm(4, 16)
+            self.gn_no = nn.GroupNorm(4, 16, affine=False)
+            for bn in (self.bn1_2d, self.bn1_3d, self.bn2_aff, self.bn2_no):
+                bn.running_mean.copy_(torch.randn(16) * 0.5)
+                bn.running_var.copy_(torch.rand(16) * 1.5 + 0.25)
+                if bn.affine:
+                    bn.weight.data.copy_(torch.randn(16) * 0.4 + 1.0)
+                    bn.bias.data.copy_(torch.randn(16) * 0.2)
+            self.gn_aff.weight.data.copy_(torch.randn(16) * 0.4 + 1.0)
+            self.gn_aff.bias.data.copy_(torch.randn(16) * 0.2)
+
+        def forward(self, x2: torch.Tensor, x3: torch.Tensor, x4: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return (
+                self.bn1_2d(x2),
+                self.bn1_3d(x3),
+                self.bn2_aff(x4),
+                self.bn2_no(x4),
+                self.gn_aff(x4),
+                self.gn_no(x4),
+            )
+
+    torch.manual_seed(104)
+    bg = _BNAndGN().eval()
+    x2_bg, x3_bg, x4_bg = torch.randn(2, 16), torch.randn(2, 16, 6), torch.randn(2, 16, 4, 4)
+    with torch.no_grad():
+        refs_bg = bg(x2_bg, x3_bg, x4_bg)
+    vm_bg = velta.compile(bg, (x2_bg, x3_bg, x4_bg), linear_fmt="bf16")
+    outs_bg = vm_bg(x2_bg, x3_bg, x4_bg)
+    assert vm_bg.bank_proof.verified and vm_bg.last_result is not None and vm_bg.last_result.bank_conflicts == 0
+    for idx_o, (o, r) in enumerate(zip(outs_bg, refs_bg)):
+        assert tuple(o.shape) == tuple(r.shape) and _cos(o, r) > 0.999, f"BN/GN out[{idx_o}] cos={_cos(o, r):.6f}"
+        assert torch.allclose(o, r, rtol=3e-2, atol=3e-2)
+
+    class _BadBNTrain(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn = nn.BatchNorm2d(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bn(x)
+
+    try:
+        velta.compile(_BadBNTrain().train(), (torch.randn(2, 8, 4, 4),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for training-mode BatchNorm2d")
+    except NotImplementedError:
+        pass
+
+    # 5. Gemma RMSNorm (x*(1+w), x/sqrt(var+eps), unweighted, bf16->fp32->bf16) & unified eps 1e-12 -> eps_pow=8
+    class _GemmaNormSuite(nn.Module):
+        def __init__(self, d: int = 32) -> None:
+            super().__init__()
+            self.w1 = nn.Parameter(torch.randn(d) * 0.2)
+            self.w2 = nn.Parameter(torch.randn(d) * 0.2)
+            self.rms12 = nn.RMSNorm(d, eps=1e-12)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            g1 = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)) * (1.0 + self.w1)
+            g2 = (self.w2 + 1.0) * (x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6))
+            g3 = x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
+            l2 = F.normalize(x, p=2.0, dim=-1)
+            r12 = self.rms12(x)
+            return g1, g2, g3, l2, r12
+
+    torch.manual_seed(105)
+    gns = _GemmaNormSuite().eval()
+    x_gn = torch.randn(2, 4, 32)
+    with torch.no_grad():
+        refs_gn = gns(x_gn)
+    vm_gn = velta.compile(gns, (x_gn,), linear_fmt="bf16")
+    outs_gn = vm_gn(x_gn)
+    assert vm_gn.bank_proof.verified and vm_gn.last_result is not None and vm_gn.last_result.bank_conflicts == 0
+    # Verify Gemma 1+w was compile-time folded (zero IR 'add' nodes emitted) and all RMSNORM eps_pow in 1..8
+    assert not any(nd.op == "add" for nd in vm_gn.ir_graph.nodes), "Expected compile-time folding of Gemma (1+w)"
+    rms_insts = [ins for ins in decode_program(vm_gn.compiled.program) if ins.op == Op.VEC_REDUCE and ins.subop == ReduceOp.RMSNORM]
+    assert len(rms_insts) == 5 and all(1 <= ins.dim2 <= 8 for ins in rms_insts), f"Invalid RMSNORM eps_pow: {[i.dim2 for i in rms_insts]}"
+    assert sum(1 for ins in rms_insts if ins.dim2 == 8) == 2, f"Expected 2 eps_pow=8 insts (F.normalize + RMSNorm 1e-12), got {[i.dim2 for i in rms_insts]}"
+    for idx_o, (o, r) in enumerate(zip(outs_gn, refs_gn)):
+        assert tuple(o.shape) == tuple(r.shape) and _cos(o, r) > 0.999, f"GemmaNorm out[{idx_o}] cos={_cos(o, r):.6f}"
+        assert torch.allclose(o, r, rtol=3e-2, atol=3e-2)
+
+    # Non-power-of-10 eps still rejected cleanly on nn.RMSNorm / nn.GroupNorm
+    for bad_eps_m, bad_in in (
+        (nn.RMSNorm(16, eps=1.5e-5), (torch.randn(2, 16),)),
+        (nn.GroupNorm(4, 16, eps=2e-5), (torch.randn(2, 16, 4, 4),)),
+    ):
+        try:
+            velta.compile(bad_eps_m.eval(), bad_in, linear_fmt="bf16")
+            raise AssertionError(f"Expected NotImplementedError for non-power-of-10 eps on {type(bad_eps_m).__name__}")
+        except NotImplementedError:
+            pass
+
+    # 6. Adversarial regression tests for Slice 1
+    # 6a. Mismatched numerator/denominator in div+sqrt raises NotImplementedError (never IndexError)
+    class _DivSqrtMismatch(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return x / torch.sqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+    try:
+        velta.compile(_DivSqrtMismatch().eval(), (torch.randn(2, 16), torch.randn(2, 16)), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for mismatched div/sqrt norm")
+    except NotImplementedError:
+        pass
+
+    # 6b. 1D unweighted RMSNorm squared (`u = x / sqrt(mean(x^2)+eps)`, returning `u * u`) falls through to Pass 2
+    class _Rms1DSq(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            u = x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return u * u
+
+    r1sq = _Rms1DSq().eval()
+    x1sq = torch.randn(16)
+    with torch.no_grad():
+        yr_1sq = r1sq(x1sq)
+    vm_1sq = velta.compile(r1sq, (x1sq,), linear_fmt="bf16")
+    yv_1sq = vm_1sq(x1sq)
+    assert vm_1sq.bank_proof.verified and vm_1sq.last_result is not None and vm_1sq.last_result.bank_conflicts == 0
+    assert tuple(yv_1sq.shape) == tuple(yr_1sq.shape) and torch.allclose(yv_1sq, yr_1sq, rtol=3e-2, atol=3e-2)
+
+    # 6c. Bool runtime input rejected on nn.Embedding(1, 8)
+    class _Emb1(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(1, 8)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.e(ids)
+
+    vm_e1 = velta.compile(_Emb1().eval(), (torch.tensor([0], dtype=torch.long),), linear_fmt="bf16")
+    try:
+        vm_e1(torch.tensor([True]))
+        raise AssertionError("Expected ValueError for bool input to nn.Embedding")
+    except ValueError:
+        pass
+
+    # 6d. Transposed & sliced dynamic embedding indices catch OOB while allowing out-of-slice padding
+    class _EmbTrans(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(8, 4)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.e(ids.transpose(0, 1))
+
+    vm_et2 = velta.compile(_EmbTrans().eval(), (torch.tensor([[0, 1], [2, 3]], dtype=torch.long),), linear_fmt="bf16")
+    try:
+        vm_et2(torch.tensor([[0, 9], [2, 3]], dtype=torch.long))
+        raise AssertionError("Expected IndexError for OOB transposed embedding index")
+    except IndexError:
+        pass
+
+    class _EmbSlice(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(8, 4)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return self.e(ids[:, :3])
+
+    esl = _EmbSlice().eval()
+    vm_esl = velta.compile(esl, (torch.tensor([[0, 1, 2, 0, 0], [3, 4, 5, 0, 0]], dtype=torch.long),), linear_fmt="bf16")
+    pad_ids = torch.tensor([[0, 1, 2, 99, -1], [3, 4, 5, 99, -1]], dtype=torch.long)
+    with torch.no_grad():
+        yr_esl = esl(pad_ids)
+    yv_esl = vm_esl(pad_ids)
+    assert vm_esl.bank_proof.verified and vm_esl.last_result is not None and vm_esl.last_result.bank_conflicts == 0
+    assert torch.allclose(yv_esl, yr_esl, rtol=2e-2, atol=2e-2)
+    try:
+        vm_esl(torch.tensor([[0, 8, 2, 0, 0], [3, 4, 5, 0, 0]], dtype=torch.long))
+        raise AssertionError("Expected IndexError for OOB sliced embedding index")
+    except IndexError:
+        pass
+    try:
+        vm_esl(torch.tensor([[0, -1, 2, 0, 0], [3, 4, 5, 0, 0]], dtype=torch.long))
+        raise AssertionError("Expected ValueError for negative sliced embedding index")
+    except ValueError:
+        pass
+
+    # 6e. Constant OOB / negative embedding indices rejected with IndexError for both dynamic and static weights
+    class _DynWConstIdx(nn.Module):
+        def __init__(self, vals: list[int]) -> None:
+            super().__init__()
+            self.register_buffer("cidx", torch.tensor(vals, dtype=torch.long))
+
+        def forward(self, w: torch.Tensor) -> torch.Tensor:
+            return F.embedding(self.cidx, w)
+
+    class _StatWConstNeg(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.e = nn.Embedding(8, 4)
+            self.register_buffer("cidx", torch.tensor([-1, 0], dtype=torch.long))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.e(self.cidx)
+
+    for bad_em, bad_ex in (
+        (_DynWConstIdx([99, 0]), (torch.randn(8, 4),)),
+        (_DynWConstIdx([-1, 0]), (torch.randn(8, 4),)),
+        (_StatWConstNeg(), (torch.randn(2, 4),)),
+    ):
+        try:
+            velta.compile(bad_em.eval(), bad_ex, linear_fmt="bf16")
+            raise AssertionError(f"Expected IndexError for invalid constant embedding index in {type(bad_em).__name__}")
+        except IndexError:
+            pass
+
+
 TESTS = (
     test_torch_frontend_compile_and_backend,
     test_torch_frontend_architectures_and_quant,
+    test_torch_frontend_dynamic_gather_norms_and_core_ops,
 )

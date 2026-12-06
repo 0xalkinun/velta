@@ -112,11 +112,13 @@ def _const_scalar(arg: Any, const_vals: dict[str, Any], *, positive_only: bool =
     return val
 
 
-def _is_hw_rmsnorm_eps(eps: float) -> bool:
-    if not (1e-8 <= eps <= 1e-1):
-        return False
+def _hw_rmsnorm_eps(eps: float) -> float | None:
+    if not (1e-12 <= eps <= 1e-1):
+        return None
     lg = -math.log10(eps)
-    return abs(lg - round(lg)) < 1e-3
+    if abs(lg - round(lg)) >= 1e-3:
+        return None
+    return 10.0 ** (-min(8, int(round(lg))))
 
 
 def _chain(start: Any, stop: Any) -> set[torch.fx.Node]:
@@ -153,10 +155,14 @@ def _const_fold(ep: torch.export.ExportedProgram, seeds: dict[str, torch.Tensor]
 
 
 def _match_norm_patterns(
-    ep: torch.export.ExportedProgram, const_vals: dict[str, Any]
-) -> tuple[dict[str, tuple[torch.fx.Node, torch.fx.Node, float]], dict[str, tuple[torch.fx.Node, float, bool]], set[str]]:
-    """Pre-pass pattern matcher for HF decomposed RMSNorm and L2-norm (`F.normalize` & rsqrt-sum)."""
-    rms_matches: dict[str, tuple[torch.fx.Node, torch.fx.Node, float]] = {}
+    ep: torch.export.ExportedProgram, const_vals: dict[str, Any], param_names: set[str]
+) -> tuple[
+    dict[str, tuple[torch.fx.Node, torch.fx.Node | None, float, float]],
+    dict[str, tuple[torch.fx.Node, float, bool]],
+    set[str],
+]:
+    """Pre-pass pattern matcher for HF/Gemma decomposed RMSNorm and L2-norm (`F.normalize` & rsqrt/sqrt-sum)."""
+    rms_matches: dict[str, tuple[torch.fx.Node, torch.fx.Node | None, float, float]] = {}
     l2_matches: dict[str, tuple[torch.fx.Node, float, bool]] = {}
     skip: set[str] = set()
 
@@ -165,16 +171,47 @@ def _match_norm_patterns(
         acc |= _chain(node, u)
         return u
 
-    def _match_rsqrt_core(n_mul: Any, red_tgt: Any) -> tuple[torch.fx.Node, float, set[torch.fx.Node]] | None:
-        if not (_is_call(n_mul, aten.mul.Tensor) and len(n_mul.args) == 2):
+    def _match_gemma_weight(w_c: torch.fx.Node, w_shp: tuple[int, ...]) -> tuple[torch.fx.Node, float, set[torch.fx.Node]] | None:
+        extra: set[torch.fx.Node] = set()
+        w_u = _unwrap_into(w_c, extra)
+        if not (_is_call(w_u, _ADD_OPS) and len(w_u.args) >= 2):
             return None
-        ma, mb = n_mul.args
+        alpha = float(w_u.kwargs.get("alpha", 1.0))
+        wa, wb = w_u.args[0], w_u.args[1]
+        for p_arg, sc_arg, mult in ((wa, wb, alpha), (wb, wa, 1.0 if alpha == 1.0 else 0.0)):
+            if mult == 0.0:
+                continue
+            sv = _const_scalar(sc_arg, const_vals)
+            if sv is None or not isinstance(p_arg, torch.fx.Node):
+                continue
+            p_node = _unwrap_float_noop(p_arg)
+            if isinstance(p_node, torch.fx.Node) and p_node.name in param_names and _node_shape(p_node) == w_shp:
+                return p_node, sv * mult, (extra | {w_u} | _chain(p_arg, p_node))
+        return None
+
+    def _match_rsqrt_core(n_core: Any, red_tgt: Any) -> tuple[torch.fx.Node, float, set[torch.fx.Node]] | None:
+        if not (isinstance(n_core, torch.fx.Node) and n_core.op == "call_function" and len(n_core.args) == 2):
+            return None
+        ma, mb = n_core.args
         if not (isinstance(ma, torch.fx.Node) and isinstance(mb, torch.fx.Node)):
             return None
-        for x_in, rs in ((ma, mb), (mb, ma)):
-            if not _is_call(rs, aten.rsqrt.default) or not _is_call(rs.args[0], _ADD_OPS):
+        if n_core.target == aten.mul.Tensor:
+            cands = ((ma, mb, aten.rsqrt.default), (mb, ma, aten.rsqrt.default))
+        elif n_core.target in (aten.div.Tensor, aten.true_divide.Tensor):
+            cands = ((ma, mb, aten.sqrt.default),)
+        else:
+            return None
+        for x_in, den, fn_tgt in cands:
+            extra: set[torch.fx.Node] = set()
+            cur = _unwrap_into(den, extra)
+            if _is_call(cur, aten.expand.default):
+                extra.add(cur)
+                cur = _unwrap_into(cur.args[0], extra)
+            if not _is_call(cur, fn_tgt):
                 continue
-            n_add = rs.args[0]
+            n_add = _unwrap_into(cur.args[0], extra)
+            if not _is_call(n_add, _ADD_OPS):
+                continue
             alpha = float(n_add.kwargs.get("alpha", 1.0))
             aa, ab = n_add.args[0], n_add.args[1]
             ev_b = _const_scalar(ab, const_vals, positive_only=True)
@@ -185,9 +222,11 @@ def _match_norm_patterns(
                 n_red, eps = ab, ev_a
             else:
                 continue
-            if not (_is_hw_rmsnorm_eps(eps) and _is_call(n_red, red_tgt)):
+            n_red = _unwrap_into(n_red, extra)
+            eps_hw = _hw_rmsnorm_eps(eps)
+            if eps_hw is None or not _is_call(n_red, red_tgt):
                 continue
-            n_pow = n_red.args[0]
+            n_pow = _unwrap_into(n_red.args[0], extra)
             rdims = n_red.args[1] if len(n_red.args) > 1 else [-1]
             keepdim = n_red.args[2] if len(n_red.args) > 2 else False
             x_orig = _unwrap_float_noop(x_in)
@@ -195,17 +234,22 @@ def _match_norm_patterns(
             if not (
                 isinstance(n_pow, torch.fx.Node) and n_pow.op == "call_function" and keepdim
                 and isinstance(rdims, (list, tuple)) and len(rdims) == 1 and x_shp is not None
-                and rdims[0] in (-1, len(x_shp) - 1)
+                and _node_shape(n_core) == x_shp and rdims[0] in (-1, len(x_shp) - 1)
             ):
                 continue
             if n_pow.target == aten.pow.Tensor_Scalar and n_pow.args[1] == 2:
                 x_pow = _unwrap_float_noop(n_pow.args[0])
+                if x_pow != x_orig:
+                    continue
+                pow_ch = _chain(n_pow.args[0], x_orig)
             elif n_pow.target == aten.mul.Tensor and _unwrap_float_noop(n_pow.args[0]) == _unwrap_float_noop(n_pow.args[1]):
                 x_pow = _unwrap_float_noop(n_pow.args[0])
+                if x_pow != x_orig:
+                    continue
+                pow_ch = _chain(n_pow.args[0], x_orig) | _chain(n_pow.args[1], x_orig)
             else:
                 continue
-            if x_pow == x_orig:
-                return x_orig, eps, ({n_pow, n_red, n_add, rs} | _chain(x_in, x_orig) | _chain(n_pow.args[0], x_orig))
+            return x_orig, eps_hw, ({n_pow, n_red, n_add, cur} | extra | _chain(x_in, x_orig) | pow_ch)
         return None
 
     for n_out in ep.graph.nodes:
@@ -227,8 +271,16 @@ def _match_norm_patterns(
                 x_orig, eps, core_int = core
                 x_shp = _node_shape(x_orig)
                 internal = core_int | {n_mx} | _chain(norm_c, n_mx)
-                if x_shp is not None and x_shp[-1] == w_shp[0] and _no_ext_users(internal, n_out):
-                    rms_matches[n_out.name] = (x_orig, w_c, eps)
+                if x_shp is None or x_shp[-1] != w_shp[0] or w_c in internal or _unwrap_float_noop(w_c) in internal:
+                    continue
+                gm = _match_gemma_weight(w_c, w_shp)
+                if gm is not None and _no_ext_users(internal | gm[2], n_out):
+                    rms_matches[n_out.name] = (x_orig, gm[0], eps, gm[1])
+                    skip.update(nd.name for nd in (internal | gm[2]))
+                    matched_rms = True
+                    break
+                if _no_ext_users(internal, n_out):
+                    rms_matches[n_out.name] = (x_orig, w_c, eps, 0.0)
                     skip.update(nd.name for nd in internal)
                     matched_rms = True
                     break
@@ -245,31 +297,48 @@ def _match_norm_patterns(
                 internal_a.add(cur)
                 cur = _unwrap_into(cur.args[0], internal_a)
             eps = 1e-6
+            ok_a = True
             if _is_call(cur, (aten.clamp_min.default, aten.clamp.default)):
                 lo = _const_scalar(cur.args[1], const_vals, positive_only=True) if len(cur.args) > 1 else None
                 hi = cur.args[2] if (cur.target == aten.clamp.default and len(cur.args) > 2) else None
                 if lo is None or hi is not None or lo > 1e-3:
-                    continue
-                eps = lo
-                internal_a.add(cur)
-                cur = _unwrap_into(cur.args[0], internal_a)
-            if not _is_call(cur, aten.linalg_vector_norm.default):
-                continue
-            ord_v = cur.args[1] if len(cur.args) > 1 else cur.kwargs.get("ord", 2.0)
-            dims = cur.args[2] if len(cur.args) > 2 else cur.kwargs.get("dim")
-            keepdim = bool(cur.args[3] if len(cur.args) > 3 else cur.kwargs.get("keepdim", False))
-            x_orig, x_norm = _unwrap_float_noop(a), _unwrap_float_noop(cur.args[0])
-            x_shp = _node_shape(x_orig)
-            if (
-                ord_v not in (None, 2, 2.0) or not keepdim or x_orig != x_norm or x_shp is None
-                or _node_shape(n_out) != x_shp
-                or not isinstance(dims, (list, tuple)) or len(dims) != 1 or dims[0] not in (-1, len(x_shp) - 1)
-            ):
-                continue
-            internal_a |= {cur} | _chain(a, x_orig) | _chain(cur.args[0], x_orig)
-            if _no_ext_users(internal_a, n_out):
-                l2_matches[n_out.name] = (x_orig, eps, False)
-                skip.update(nd.name for nd in internal_a)
+                    ok_a = False
+                else:
+                    eps = lo
+                    internal_a.add(cur)
+                    cur = _unwrap_into(cur.args[0], internal_a)
+            matched_a = False
+            if ok_a and _is_call(cur, aten.linalg_vector_norm.default):
+                ord_v = cur.args[1] if len(cur.args) > 1 else cur.kwargs.get("ord", 2.0)
+                dims = cur.args[2] if len(cur.args) > 2 else cur.kwargs.get("dim")
+                keepdim = bool(cur.args[3] if len(cur.args) > 3 else cur.kwargs.get("keepdim", False))
+                x_orig, x_norm = _unwrap_float_noop(a), _unwrap_float_noop(cur.args[0])
+                x_shp = _node_shape(x_orig)
+                if (
+                    ord_v in (None, 2, 2.0) and keepdim and x_orig == x_norm and x_shp is not None
+                    and _node_shape(n_out) == x_shp
+                    and isinstance(dims, (list, tuple)) and len(dims) == 1 and dims[0] in (-1, len(x_shp) - 1)
+                ):
+                    internal_a |= {cur} | _chain(a, x_orig) | _chain(cur.args[0], x_orig)
+                    if _no_ext_users(internal_a, n_out):
+                        l2_matches[n_out.name] = (x_orig, eps, False)
+                        skip.update(nd.name for nd in internal_a)
+                        matched_a = True
+            if not matched_a:
+                core = _match_rsqrt_core(n_out, aten.sum.dim_IntList)
+                if core is not None and _node_shape(n_out) == _node_shape(core[0]) and _no_ext_users(core[2], n_out):
+                    l2_matches[n_out.name] = (core[0], core[1], True)
+                    skip.update(nd.name for nd in core[2])
+
+    # Pass 2: unweighted RMSNorm (`x / sqrt(mean(x^2) + eps)` or `x * rsqrt(mean(x^2) + eps)`)
+    for n_out in ep.graph.nodes:
+        if n_out.op != "call_function" or n_out.name in skip or n_out.name in rms_matches or n_out.name in l2_matches:
+            continue
+        if n_out.target in (aten.mul.Tensor, aten.div.Tensor, aten.true_divide.Tensor):
+            core = _match_rsqrt_core(n_out, aten.mean.dim)
+            if core is not None and _no_ext_users(core[2], n_out):
+                rms_matches[n_out.name] = (core[0], None, core[1], 0.0)
+                skip.update(nd.name for nd in core[2])
     return rms_matches, l2_matches, skip
 
 
@@ -313,9 +382,10 @@ class _TorchLowerer:
         self.vec_cache: dict[tuple[int, float], str] = {}
         self.c_cache: dict[str, str] = {}
         self.w_cache: dict[Any, Any] = {}
+        self.idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = {}
         self._init_placeholders()
         self.const_vals = _const_fold(ep, self.seeds)
-        self.rmsnorm_matches, self.l2norm_matches, self.skip_nodes = _match_norm_patterns(ep, self.const_vals)
+        self.rmsnorm_matches, self.l2norm_matches, self.skip_nodes = _match_norm_patterns(ep, self.const_vals, set(self.param_t))
 
     def _init_placeholders(self) -> None:
         sig, ep, g = self.sig, self.ep, self.g
@@ -415,6 +485,96 @@ class _TorchLowerer:
                 return self.g.view(ir_name, shp)
         return ir_name
 
+    def _root_user_input(self, arg: Any) -> tuple[str, tuple[Any, ...]] | None:
+        cur = arg
+        rev_steps: list[tuple[Any, ...]] = []
+        has_narrow = False
+        while isinstance(cur, torch.fx.Node):
+            if cur.op == "placeholder" and cur.name in self.user_in_names:
+                return cur.name, (tuple(reversed(rev_steps)) if has_narrow else ())
+            if cur.op != "call_function":
+                break
+            t = cur.target
+            if t in (_NOOP_OPS | _CAST_OPS):
+                cur = cur.args[0]
+            elif t in _VIEW_OPS:
+                shp = _node_shape(cur)
+                if shp is None:
+                    break
+                rev_steps.append(("view", shp))
+                cur = cur.args[0]
+            elif t == aten.expand.default:
+                shp = _node_shape(cur)
+                if shp is None:
+                    break
+                rev_steps.append(("expand", shp))
+                cur = cur.args[0]
+            elif t == aten.t.default:
+                rev_steps.append(("t",))
+                cur = cur.args[0]
+            elif t == aten.transpose.int:
+                rev_steps.append(("transpose", int(cur.args[1]), int(cur.args[2])))
+                cur = cur.args[0]
+            elif t == aten.permute.default:
+                rev_steps.append(("permute", tuple(int(p) for p in cur.args[1])))
+                cur = cur.args[0]
+            elif t == aten.repeat_interleave.self_int:
+                dim_a = None if (len(cur.args) <= 2 or cur.args[2] is None) else int(cur.args[2])
+                rev_steps.append(("repeat_interleave", int(cur.args[1]), dim_a))
+                cur = cur.args[0]
+            elif t == aten.slice.Tensor:
+                d = int(cur.args[1]) if len(cur.args) > 1 else 0
+                st = None if (len(cur.args) <= 2 or cur.args[2] is None) else int(cur.args[2])
+                en = None if (len(cur.args) <= 3 or cur.args[3] is None) else int(cur.args[3])
+                sp = 1 if len(cur.args) <= 4 else int(cur.args[4])
+                rev_steps.append(("slice", d, st, en, sp))
+                has_narrow = True
+                cur = cur.args[0]
+            elif t == aten.select.int:
+                rev_steps.append(("select", int(cur.args[1]), int(cur.args[2])))
+                has_narrow = True
+                cur = cur.args[0]
+            else:
+                break
+        return None
+
+    def _track_idx_bound(self, arg: Any, limit: int) -> None:
+        tracked = self._root_user_input(arg)
+        if tracked is not None:
+            root_in, steps = tracked
+            self.idx_bounds.setdefault(root_in, []).append((steps, limit))
+
+    def _static_tensor(self, arg: Any) -> torch.Tensor | None:
+        if not isinstance(arg, torch.fx.Node):
+            return None
+        val = self.param_t.get(arg.name, self.const_vals.get(arg.name))
+        if isinstance(val, torch.Tensor):
+            return val
+        u = _unwrap_float_noop(arg)
+        if isinstance(u, torch.fx.Node):
+            val = self.param_t.get(u.name, self.const_vals.get(u.name))
+            if isinstance(val, torch.Tensor):
+                return val
+        return None
+
+    def _apply_channel_affine(self, ix: str, w_n: Any, b_n: Any, op_ctx: str) -> str:
+        g = self.g
+        shp = g.tensors[ix].shape
+        b_sz, c_dim = shp[0], shp[1]
+        sp_ones = (1,) * (len(shp) - 2)
+        need_b = len(shp) > 2 and b_sz > 1 and int(math.prod(shp[2:])) > 1
+        y = ix
+        for param_n, fn_name in ((w_n, "mul"), (b_n, "add")):
+            if param_n is None:
+                continue
+            ip = self._ir(param_n)
+            self._require_float(f"{op_ctx}.{'weight' if fn_name == 'mul' else 'bias'}", ip)
+            ip = g.view(ip, (1, c_dim, *sp_ones))
+            if need_b:
+                ip = g.cat([ip] * b_sz, dim=0)
+            y = getattr(g, fn_name)(y, ip)
+        return y
+
     # --- Op-family lowerers ---
 
     def _lower_cast(self, node: torch.fx.Node) -> Any:
@@ -484,11 +644,74 @@ class _TorchLowerer:
             xs = [self._ir(t) for t in a[0]]
             return xs[0] if len(xs) == 1 else g.cat(xs, dim=int(a[1]) if len(a) > 1 else 0)
         if tgt == aten.embedding.default:
-            w_t = self.param_t.get(a[0].name, self.const_vals.get(a[0].name)) if isinstance(a[0], torch.fx.Node) else None
+            scale_grad = bool(a[3]) if len(a) > 3 else bool(node.kwargs.get("scale_grad_by_freq", False))
+            sparse = bool(a[4]) if len(a) > 4 else bool(node.kwargs.get("sparse", False))
+            if scale_grad or sparse:
+                raise NotImplementedError(f"aten.embedding does not support scale_grad_by_freq={scale_grad} or sparse={sparse}")
+            w_t = self._static_tensor(a[0])
             idx_t = self.const_vals.get(a[1].name) if isinstance(a[1], torch.fx.Node) else None
-            if not (isinstance(w_t, torch.Tensor) and isinstance(idx_t, torch.Tensor) and w_t.dtype.is_floating_point and not idx_t.dtype.is_floating_point and idx_t.dtype != torch.bool):
-                raise NotImplementedError("aten.embedding requires static float weight and constant integer indices on Velta")
-            return g.const(f"%emb_{node.name}", _to_np(torch.nn.functional.embedding(idx_t.to(torch.long), w_t.to(torch.float32)), "bf16"), dtype="bf16")
+            if isinstance(idx_t, torch.Tensor):
+                if idx_t.dtype.is_floating_point or idx_t.dtype == torch.bool:
+                    raise NotImplementedError(f"aten.embedding requires integer indices, got {idx_t.dtype}")
+            if isinstance(w_t, torch.Tensor) and isinstance(idx_t, torch.Tensor):
+                if not (w_t.dtype.is_floating_point and w_t.ndim == 2):
+                    raise NotImplementedError("aten.embedding requires 2D float weight and integer indices")
+                v_rows = int(w_t.shape[0])
+                idx_l = idx_t.to(torch.long)
+                if idx_l.numel() > 0 and (int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= v_rows):
+                    raise IndexError(f"aten.embedding constant index out of range [0, {v_rows})")
+                out_t = torch.nn.functional.embedding(idx_l, w_t.to(torch.float32))
+                return g.const(f"%emb_{node.name}", _to_np(out_t, "bf16"), dtype="bf16")
+            idx_dt = _node_dtype(a[1])
+            if idx_dt is not None and (idx_dt.is_floating_point or idx_dt == torch.bool):
+                raise NotImplementedError(f"aten.embedding requires integer indices, got {idx_dt}")
+            w_ir, idx_ir = self._ir(a[0]), self._ir(a[1])
+            self._require_float("embedding.weight", w_ir)
+            w_shp = g.tensors[w_ir].shape
+            if len(w_shp) != 2 or g.tensors[idx_ir].dtype != "u32":
+                raise NotImplementedError(f"aten.embedding requires 2D float weight and u32 indices (got weight={w_shp}, idx={g.tensors[idx_ir].dtype})")
+            v_rows, d_dim = w_shp
+            if isinstance(idx_t, torch.Tensor) and idx_t.numel() > 0:
+                idx_l = idx_t.to(torch.long)
+                if int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= v_rows:
+                    raise IndexError(f"aten.embedding constant index out of range [0, {v_rows})")
+            self._track_idx_bound(a[1], v_rows)
+            n_idx = g.tensors[idx_ir].numel
+            idx_1d = idx_ir if g.tensors[idx_ir].shape == (n_idx,) else g.view(idx_ir, (n_idx,))
+            out_2d = g.gather(w_ir, idx_1d)
+            idx_orig = _node_shape(a[1])
+            out_shp = (*idx_orig, d_dim) if idx_orig is not None else (*g.tensors[idx_ir].shape, d_dim)
+            return out_2d if g.tensors[out_2d].shape == out_shp else g.view(out_2d, out_shp)
+        if tgt == aten.index_select.default:
+            idx_dt = _node_dtype(a[2])
+            if idx_dt is not None and (idx_dt.is_floating_point or idx_dt == torch.bool):
+                raise NotImplementedError(f"aten.index_select requires integer index tensor, got {idx_dt}")
+            ix = self._ir(a[0])
+            self._require_float("index_select", ix)
+            shp = g.tensors[ix].shape
+            d = int(a[1]) % len(shp)
+            dim_len = shp[d]
+            idx_c = self.const_vals.get(a[2].name) if isinstance(a[2], torch.fx.Node) else None
+            if isinstance(idx_c, torch.Tensor) and idx_c.numel() > 0:
+                idx_l = idx_c.to(torch.long)
+                if int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= dim_len:
+                    raise IndexError(f"aten.index_select constant index out of range [0, {dim_len})")
+            idx_ir = self._ir(a[2])
+            if g.tensors[idx_ir].dtype != "u32" or len(g.tensors[idx_ir].shape) != 1:
+                raise NotImplementedError(f"aten.index_select requires 1D u32 index (got {g.tensors[idx_ir].shape}/{g.tensors[idx_ir].dtype})")
+            self._track_idx_bound(a[2], dim_len)
+            n_idx = g.tensors[idx_ir].shape[0]
+            outer = int(math.prod(shp[:d]))
+            inner = int(math.prod(shp[d + 1 :]))
+            out_shp = (*shp[:d], n_idx, *shp[d + 1 :])
+            if outer == 1:
+                t2 = ix if shp == (dim_len, inner) else g.view(ix, (dim_len, inner))
+                y2 = g.gather(t2, idx_ir)
+                return y2 if g.tensors[y2].shape == out_shp else g.view(y2, out_shp)
+            x3 = ix if shp == (outer, dim_len, inner) else g.view(ix, (outer, dim_len, inner))
+            parts = [g.gather(self._row(x3, o, (dim_len, inner)), idx_ir) for o in range(outer)]
+            cat_y = g.cat(parts, dim=0)
+            return cat_y if g.tensors[cat_y].shape == out_shp else g.view(cat_y, out_shp)
         # Slice / select / unbind / chunk / split
         ix = self._ir(a[0])
         shp = g.tensors[ix].shape
@@ -581,6 +804,8 @@ class _TorchLowerer:
             return getattr(g, _UNARY_EW[tgt])(ix)
         if tgt == aten.neg.default:
             return g.scale(ix, self._sc(-1.0))
+        if tgt == aten.tanh.default:
+            return g.sub(g.scale(g.sigmoid(g.scale(ix, self._sc(2.0))), self._sc(2.0)), self._sc(1.0))
         if tgt == aten.abs.default:
             return g.sub(g.scale(g.relu(ix), self._sc(2.0)), ix)
         if tgt == aten.softplus.default:
@@ -911,19 +1136,131 @@ class _TorchLowerer:
         w_n = a[2] if len(a) > 2 else None
         eps_i, def_eps = (3, 1e-6) if is_rms else (4, 1e-5)
         eps = float(a[eps_i]) if (len(a) > eps_i and a[eps_i] is not None) else def_eps
-        if not _is_hw_rmsnorm_eps(eps):
-            raise NotImplementedError(f"{op_name} requires hardware-representable eps == 10**-k (k in 1..8), got {eps}")
+        eps_hw = _hw_rmsnorm_eps(eps)
+        if eps_hw is None:
+            raise NotImplementedError(f"{op_name} requires hardware-representable eps == 10**-k (k in 1..12), got {eps}")
         iw = self._ir(w_n) if w_n is not None else self._const_vec(int(nshp[0]), 1.0)
         self._require_float(f"{op_name}.weight", iw)
         if is_rms:
-            return g.rmsnorm(ix, iw, eps=eps)
+            return g.rmsnorm(ix, iw, eps=eps_hw)
         mu = g.reduce("mean", ix, keepdim=True)
-        y = g.rmsnorm(g.sub(ix, mu), iw, eps=eps)
+        y = g.rmsnorm(g.sub(ix, mu), iw, eps=eps_hw)
         if len(a) > 3 and a[3] is not None:
             ib = self._ir(a[3])
             self._require_float("layer_norm.bias", ib)
             y = g.add(y, ib)
         return (y, mu, None) if tgt == aten.native_layer_norm.default else y
+
+    def _lower_pad(self, node: torch.fx.Node) -> str:
+        g, tgt, a = self.g, node.target, node.args
+        if tgt == aten.pad.default:
+            mode = a[2] if len(a) > 2 else node.kwargs.get("mode", "constant")
+            if mode != "constant":
+                raise NotImplementedError(f"aten.pad only supports mode='constant' (got mode={mode!r})")
+            raw_v = a[3] if len(a) > 3 else node.kwargs.get("value", None)
+        else:
+            raw_v = a[2] if len(a) > 2 else node.kwargs.get("value", 0.0)
+        pad_val = 0.0 if raw_v is None else float(raw_v)
+        ix = self._ir(a[0])
+        self._require_float(str(tgt), ix)
+        dt = g.tensors[ix].dtype
+        pads = [int(p) for p in a[1]]
+        nd = len(g.tensors[ix].shape)
+        if len(pads) % 2 != 0 or len(pads) // 2 > nd:
+            raise ValueError(f"{tgt} invalid pad {pads} for shape {g.tensors[ix].shape}")
+        cur = ix
+        for pi in range(0, len(pads), 2):
+            p_l, p_r = pads[pi], pads[pi + 1]
+            if p_l == 0 and p_r == 0:
+                continue
+            d = nd - 1 - (pi // 2)
+            cur_shp = g.tensors[cur].shape
+            dl = cur_shp[d]
+            out_dl = dl + p_l + p_r
+            if out_dl <= 0:
+                raise ValueError(f"{tgt} resulting dim {d} size {out_dl} <= 0 (dim_len={dl}, pad=({p_l}, {p_r}))")
+            st = -p_l if p_l < 0 else 0
+            en = dl + p_r if p_r < 0 else dl
+            if st >= en:
+                raise ValueError(f"{tgt} negative pad crops dim {d} to empty (start={st}, end={en}, dim_len={dl})")
+            if st > 0 or en < dl:
+                cur = g.slice(cur, d, st, en)
+                cur_shp = g.tensors[cur].shape
+            parts: list[str] = []
+            if p_l > 0:
+                l_shp = (*cur_shp[:d], p_l, *cur_shp[d + 1 :])
+                parts.append(g.const(f"%padl_{node.name}_{d}", np.full(l_shp, pad_val, dtype=np.float32), dtype=dt))
+            parts.append(cur)
+            if p_r > 0:
+                r_shp = (*cur_shp[:d], p_r, *cur_shp[d + 1 :])
+                parts.append(g.const(f"%padr_{node.name}_{d}", np.full(r_shp, pad_val, dtype=np.float32), dtype=dt))
+            if len(parts) > 1:
+                cur = g.cat(parts, dim=d)
+        return cur
+
+    def _lower_batch_norm(self, node: torch.fx.Node) -> Any:
+        g, tgt, a = self.g, node.target, node.args
+        ix = self._ir(a[0])
+        self._require_float("batch_norm", ix)
+        shp = g.tensors[ix].shape
+        if len(shp) < 2:
+            raise ValueError(f"batch_norm expects >=2D input, got {shp}")
+        is_no_tr = tgt == aten._native_batch_norm_legit_no_training.default
+        training = False if is_no_tr else bool(a[5])
+        if training:
+            raise NotImplementedError("Training-mode BatchNorm is not supported, call model.eval() first")
+        eps = float(a[6] if is_no_tr else a[7])
+        rm_t, rv_t = self._static_tensor(a[3]), self._static_tensor(a[4])
+        if rm_t is None or rv_t is None or not (rm_t.dtype.is_floating_point and rv_t.dtype.is_floating_point):
+            raise NotImplementedError("Eval BatchNorm requires compile-time float running_mean and running_var buffers")
+        w_t = self._static_tensor(a[1]) if a[1] is not None else None
+        b_t = self._static_tensor(a[2]) if a[2] is not None else None
+        if (a[1] is not None and w_t is None) or (a[2] is not None and b_t is None):
+            raise NotImplementedError("Eval BatchNorm requires compile-time weight and bias parameters")
+        b_sz, c_dim = shp[0], shp[1]
+        rm = rm_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim)
+        rv = rv_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim)
+        w_arr = w_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim) if w_t is not None else np.ones(c_dim, dtype=np.float32)
+        b_arr = b_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim) if b_t is not None else np.zeros(c_dim, dtype=np.float32)
+        scale_np = (w_arr / np.sqrt(rv + np.float32(eps))).astype(np.float32)
+        shift_np = (b_arr - rm * scale_np).astype(np.float32)
+        sp_ones = (1,) * (len(shp) - 2)
+        b_rep = b_sz if (len(shp) > 2 and b_sz > 1 and int(math.prod(shp[2:])) > 1) else 1
+        bc_shp = (b_rep, c_dim, *sp_ones)
+        sc_arr = np.broadcast_to(scale_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
+        sh_arr = np.broadcast_to(shift_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
+        w_sc = g.weight(f"%bn_sc_{node.name}", sc_arr, dtype="bf16")
+        w_sh = g.weight(f"%bn_sh_{node.name}", sh_arr, dtype="bf16")
+        y = g.add(g.mul(ix, w_sc), w_sh)
+        return y if tgt == aten.batch_norm.default else (y, None, None)
+
+    def _lower_group_norm(self, node: torch.fx.Node) -> Any:
+        g, tgt, a = self.g, node.target, node.args
+        ix = self._ir(a[0])
+        self._require_float("group_norm", ix)
+        shp = g.tensors[ix].shape
+        if len(shp) < 2:
+            raise ValueError(f"group_norm expects >=2D input, got {shp}")
+        is_native = tgt == aten.native_group_norm.default
+        if is_native:
+            w_n, b_n, num_groups, eps = a[1], a[2], int(a[6]), float(a[7])
+        else:
+            num_groups = int(a[1])
+            w_n = a[2] if len(a) > 2 else None
+            b_n = a[3] if len(a) > 3 else None
+            eps = float(a[4]) if (len(a) > 4 and a[4] is not None) else 1e-5
+        b_sz, c_dim = shp[0], shp[1]
+        if num_groups <= 0 or c_dim % num_groups != 0:
+            raise ValueError(f"group_norm requires C % num_groups == 0 (got C={c_dim}, num_groups={num_groups})")
+        eps_hw = _hw_rmsnorm_eps(eps)
+        if eps_hw is None:
+            raise NotImplementedError(f"group_norm requires hardware-representable eps == 10**-k (k in 1..12), got {eps}")
+        d_g = (c_dim // num_groups) * int(math.prod(shp[2:]))
+        xr = g.view(ix, (b_sz, num_groups, d_g))
+        mu = g.reduce("mean", xr, keepdim=True)
+        normed = g.rmsnorm(g.sub(xr, mu), self._const_vec(d_g, 1.0), eps=eps_hw)
+        y = self._apply_channel_affine(g.view(normed, shp), w_n, b_n, "group_norm")
+        return (y, None, None) if is_native else y
 
     def _lower_reduce(self, node: torch.fx.Node) -> str:
         g, tgt = self.g, node.target
@@ -953,22 +1290,25 @@ class _TorchLowerer:
             operator.getitem, aten.expand.default, aten.repeat_interleave.self_int, aten.t.default,
             aten.transpose.int, aten.permute.default, aten.slice.Tensor, aten.select.int,
             aten.chunk.default, aten.split.Tensor, aten.split_with_sizes.default, aten.unbind.int,
-            aten.cat.default, aten.embedding.default,
+            aten.cat.default, aten.embedding.default, aten.index_select.default,
         })},
+        **{op: "_lower_pad" for op in (aten.pad.default, aten.constant_pad_nd.default)},
         **{op: "_lower_bin" for op in (_ADD_OPS | _SUB_OPS | _MUL_OPS | _DIV_OPS | {aten.rsub.Scalar, aten.rsub.Tensor})},
         **{op: "_lower_unary" for op in (set(_UNARY_EW) | {
             aten.softplus.default, aten.abs.default, aten.clamp.default, aten.clamp_min.default,
-            aten.clamp_max.default, aten.pow.Tensor_Scalar, aten.neg.default,
+            aten.clamp_max.default, aten.pow.Tensor_Scalar, aten.neg.default, aten.tanh.default,
         })},
         **{op: "_lower_matmul" for op in (aten.linear.default, aten.mm.default, aten.matmul.default, aten.bmm.default, aten.dot.default, aten.mv.default, aten.addmm.default)},
         **{op: "_lower_conv" for op in (aten.conv2d.default, aten.conv2d.padding, aten.conv1d.default, aten.conv1d.padding, aten.convolution.default)},
         **{op: "_lower_pool" for op in (aten.max_pool2d.default, aten.max_pool2d_with_indices.default, aten.avg_pool2d.default, aten.upsample_bilinear2d.default, aten.upsample_bilinear2d.vec)},
         **{op: "_lower_norm" for op in (aten.rms_norm.default, aten.layer_norm.default, aten.native_layer_norm.default, aten.softmax.int, aten._softmax.default)},
+        **{op: "_lower_batch_norm" for op in (aten._native_batch_norm_legit_no_training.default, aten.native_batch_norm.default, aten.batch_norm.default)},
+        **{op: "_lower_group_norm" for op in (aten.group_norm.default, aten.native_group_norm.default)},
         **{op: "_lower_reduce" for op in _RED_OPS},
         aten.scaled_dot_product_attention.default: "_lower_sdpa",
     }
 
-    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str]]:
+    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str], dict[str, list[tuple[tuple[Any, ...], int]]]]:
         g = self.g
         for node in self.ep.graph.nodes:
             if node.op in ("placeholder", "output"):
@@ -979,8 +1319,18 @@ class _TorchLowerer:
             if tgt == aten._assert_tensor_metadata.default or nm in self.skip_nodes or nm in self.const_vals:
                 continue
             if nm in self.rmsnorm_matches:
-                x_orig, w_c, eps = self.rmsnorm_matches[nm]
-                ix, iw = self._ir(x_orig), self._ir(w_c)
+                x_orig, w_c, eps, w_off = self.rmsnorm_matches[nm]
+                ix = self._ir(x_orig)
+                if w_c is None:
+                    iw = self._const_vec(g.tensors[ix].shape[-1], 1.0)
+                elif w_off != 0.0:
+                    ck = (w_c.name, "add", w_off)
+                    if ck not in self.w_cache:
+                        wt = self.param_t[w_c.name]
+                        self.w_cache[ck] = g.weight(f"{w_c.name}_p{len(self.w_cache)}", (_to_np(wt, "bf16") + np.float32(w_off)).astype(np.float32), dtype="bf16")
+                    iw = self.w_cache[ck]
+                else:
+                    iw = self._ir(w_c)
                 self._require_float("rmsnorm", ix, iw)
                 self.env[nm] = g.rmsnorm(ix, iw, eps=eps)
             elif nm in self.l2norm_matches:
@@ -1019,12 +1369,12 @@ class _TorchLowerer:
                 raise NotImplementedError(f"Unsupported ExportedProgram output kind: {spec.kind}")
 
         g.validate_ssa()
-        return g, self.user_in_names, self.user_in_shapes, user_out_names, user_out_shapes, self.state_by_fqn
+        return g, self.user_in_names, self.user_in_shapes, user_out_names, user_out_shapes, self.state_by_fqn, self.idx_bounds
 
 
 def _lower_exported_to_ir(
     ep: torch.export.ExportedProgram, name: str
-) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str]]:
+) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str], dict[str, list[tuple[tuple[Any, ...], int]]]]:
     """Lower a PyTorch ExportedProgram (ATen FX graph) into a canonical Velta IRGraph."""
     return _TorchLowerer(ep, name).lower()
 
@@ -1037,6 +1387,7 @@ class VeltaModule:
         backend: VeltaBackend, input_names: list[str], input_shapes: list[tuple[int, ...]],
         output_names: list[str], output_shapes: list[tuple[int, ...]],
         out_spec: Any, state_by_fqn: dict[str, str],
+        idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] | None = None,
     ) -> None:
         self._source_module, self.compiled, self.ir_graph = source_module, compiled, ir_graph
         self.bank_proof: BankConflictProof = compiled.bank_proof
@@ -1044,6 +1395,30 @@ class VeltaModule:
         self._input_names, self._input_shapes = input_names, input_shapes
         self._output_names, self._output_shapes = output_names, output_shapes
         self._out_spec, self._state_by_fqn = out_spec, state_by_fqn
+        self._idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = dict(idx_bounds) if idx_bounds else {}
+
+    @staticmethod
+    def _apply_idx_steps(ti: torch.Tensor, steps: tuple[Any, ...]) -> torch.Tensor:
+        cur = ti
+        for st in steps:
+            op = st[0]
+            if op == "view":
+                cur = cur.reshape(st[1])
+            elif op == "expand":
+                cur = cur.expand(st[1])
+            elif op == "t":
+                cur = cur.t()
+            elif op == "transpose":
+                cur = cur.transpose(st[1], st[2])
+            elif op == "permute":
+                cur = cur.permute(st[1])
+            elif op == "repeat_interleave":
+                cur = cur.repeat_interleave(st[1], dim=st[2])
+            elif op == "slice":
+                cur = aten.slice.Tensor(cur, st[1], st[2], st[3], st[4])
+            elif op == "select":
+                cur = cur.select(st[1], st[2])
+        return cur
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
         if len(inputs) != len(self._input_names):
@@ -1053,6 +1428,27 @@ class VeltaModule:
             if tuple(t.shape) != exp_shp:
                 raise ValueError(f"Input {nm!r} shape {tuple(t.shape)} != expected {exp_shp}")
             _, ir_shp, dt = self.compiled.io_addrs[nm]
+            if dt == "u32":
+                if t.dtype.is_floating_point or t.dtype.is_complex:
+                    raise ValueError(f"Input {nm!r} expected integer tensor, got {t.dtype}")
+                bounds = self._idx_bounds.get(nm)
+                if bounds is not None and t.dtype == torch.bool:
+                    raise ValueError(f"Input {nm!r} expected integer index tensor, got torch.bool")
+                if t.dtype != torch.bool and t.numel() > 0:
+                    ti = t.detach().cpu().to(torch.int64)
+                    if bounds is not None:
+                        for steps, lim in bounds:
+                            sub = self._apply_idx_steps(ti, steps) if steps else ti
+                            if sub.numel() > 0:
+                                mn, mx = int(sub.min().item()), int(sub.max().item())
+                                if mn < 0:
+                                    raise ValueError(f"Input {nm!r} contains negative index {mn}, indices must be >= 0")
+                                if mx >= lim:
+                                    raise IndexError(f"Input {nm!r} index {mx} out of range [0, {lim})")
+                    else:
+                        mn = int(ti.min().item())
+                        if mn < 0:
+                            raise ValueError(f"Input {nm!r} contains negative index {mn}, indices must be >= 0")
             feed[nm] = _to_np(t, dt).reshape(ir_shp)
         outs_np, res = self.compiled.execute(self.backend, feed)
         self.last_result = res
@@ -1087,7 +1483,7 @@ def compile(
             "torch.compile(..., backend=velta.torch_backend()) does not support in-place buffer mutations; "
             "use velta.compile(model, example_inputs) with sync_states_to_module() for stateful modules"
         )
-    ir_graph, in_names, in_shapes, out_names, out_shapes, state_by_fqn = _lower_exported_to_ir(ep, type(model).__name__)
+    ir_graph, in_names, in_shapes, out_names, out_shapes, state_by_fqn, idx_bounds = _lower_exported_to_ir(ep, type(model).__name__)
     eff_cfg = backend.cfg if backend is not None else cfg
     compiled = compile_graph(
         ir_graph, cfg=eff_cfg, linear_fmt=linear_fmt, fmt_overrides=fmt_overrides,
@@ -1100,7 +1496,7 @@ def compile(
     return VeltaModule(
         source_module=model, compiled=compiled, ir_graph=ir_graph, backend=backend,
         input_names=in_names, input_shapes=in_shapes, output_names=out_names, output_shapes=out_shapes,
-        out_spec=ep.call_spec.out_spec, state_by_fqn=state_by_fqn,
+        out_spec=ep.call_spec.out_spec, state_by_fqn=state_by_fqn, idx_bounds=idx_bounds,
     )
 
 

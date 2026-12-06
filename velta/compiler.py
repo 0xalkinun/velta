@@ -2018,7 +2018,7 @@ class _Pass3Lowerer:
             self.prefetch_kind = "tiled2d" if self.sched._prefetched is not None else None
 
     def _emit_rmsnorm_inst(self, dst_s: int, x_s: int, w_s: int, rows: int, cols: int, eps: float) -> None:
-        eps_pow = max(1, min(12, round(-math.log10(max(float(eps), 1e-12)))))
+        eps_pow = max(1, min(8, round(-math.log10(max(float(eps), 1e-12)))))
         self.prog.extend([Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=dst_s, src0=x_s, src1=w_s, dim0=rows, dim1=cols, dim2=eps_pow), wait_comp()])
 
     # --- Op-family ISA emitters ---
