@@ -13,11 +13,7 @@ from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
 
 def test_velta_kernel_dsl() -> None:
     """VEL-20: Minimal `@velta.kernel` Python eDSL — 3 custom kernels, hardware loop, & compile-time fault catches [sim]."""
-    import velta
     from velta.isa import Op
-    from velta.quant import bf16_round, dequantize, quantize
-    from velta.runtime import SimBackend
-    from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
 
     def _cos(a: np.ndarray, b: np.ndarray) -> float:
         af, bf = a.astype(np.float64).reshape(-1), b.astype(np.float64).reshape(-1)

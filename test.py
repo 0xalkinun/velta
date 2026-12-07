@@ -42,6 +42,8 @@ _ORDER = (
     "test_flash_attn_prefill_bkv_override_autosizing",
     "test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16",
     "test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold",
+    "test_sim_dma_conflict_bounds_isa_quant_and_weights_safety",
+    "test_native_default_timeout_and_mmio_soft_rst_pend",
 )
 
 

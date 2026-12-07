@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+import operator
 
 
 class Op(IntEnum):
@@ -138,28 +139,51 @@ class Inst:
 
     def encode(self) -> bytes:
         """Encode instruction into exact 16-byte little-endian hardware word."""
-        b0 = ((int(self.op) & 0xF) | ((self.flags & 0xF) << 4)).to_bytes(1, "little")
+        op_lbl = getattr(self.op, "name", self.op)
+
+        def _u(name: str, val: object, mask: int) -> int:
+            if isinstance(val, bool):
+                raise TypeError(f"ISA {name} must be an integer for {op_lbl}, got bool")
+            iv = operator.index(val)
+            if not (0 <= iv <= mask):
+                raise ValueError(f"ISA {name} out of range for {op_lbl}: {iv} (expected 0..0x{mask:X})")
+            return iv
+
+        op_code = _u("op", self.op, 0xF)
+        flags = _u("flags", self.flags, 0xF)
+        b0 = (op_code | (flags << 4)).to_bytes(1, "little")
         if self.op in DMA_OPS:
-            b1 = ((self.slot & 0xF) | ((self.fmt & 0xF) << 4)).to_bytes(1, "little")
+            slot = _u("slot", self.slot, 0xF)
+            fmt = _u("fmt", self.fmt, 0xF)
+            sram_addr = _u("sram_addr", self.sram_addr, 0xFFFFFF)
+            dram_addr = _u("dram_addr", self.dram_addr, 0xFFFFFFFFFF)
+            size = _u("size", self.size, 0xFFFFFF)
+            stride = _u("stride", self.stride, 0xFFFFFF)
+            b1 = (slot | (fmt << 4)).to_bytes(1, "little")
             return (
                 b0
                 + b1
-                + (self.sram_addr & 0xFFFFFF).to_bytes(3, "little")
-                + (self.dram_addr & 0xFFFFFFFFFF).to_bytes(5, "little")
-                + (self.size & 0xFFFFFF).to_bytes(3, "little")
-                + (self.stride & 0xFFFFFF).to_bytes(3, "little")
+                + sram_addr.to_bytes(3, "little")
+                + dram_addr.to_bytes(5, "little")
+                + size.to_bytes(3, "little")
+                + stride.to_bytes(3, "little")
             )
-        if not (0 <= self.dim0 <= 0xFFFF and 0 <= self.dim1 <= 0xFFF and 0 <= self.dim2 <= 0xFFF):
-            raise ValueError(f"ISA dim overflow for {self.op.name}: dim0={self.dim0}, dim1={self.dim1}, dim2={self.dim2}")
-        b1 = (self.subop & 0xFF).to_bytes(1, "little")
-        dims_12 = (self.dim1 & 0xFFF) | ((self.dim2 & 0xFFF) << 12)
+        subop = _u("subop", self.subop, 0xFF)
+        dst = _u("dst", self.dst, 0xFFFFFF)
+        src0 = _u("src0", self.src0, 0xFFFFFF)
+        src1 = _u("src1", self.src1, 0xFFFFFF)
+        dim0 = _u("dim0", self.dim0, 0xFFFF)
+        dim1 = _u("dim1", self.dim1, 0xFFF)
+        dim2 = _u("dim2", self.dim2, 0xFFF)
+        b1 = subop.to_bytes(1, "little")
+        dims_12 = dim1 | (dim2 << 12)
         return (
             b0
             + b1
-            + (self.dst & 0xFFFFFF).to_bytes(3, "little")
-            + (self.src0 & 0xFFFFFF).to_bytes(3, "little")
-            + (self.src1 & 0xFFFFFF).to_bytes(3, "little")
-            + (self.dim0 & 0xFFFF).to_bytes(2, "little")
+            + dst.to_bytes(3, "little")
+            + src0.to_bytes(3, "little")
+            + src1.to_bytes(3, "little")
+            + dim0.to_bytes(2, "little")
             + dims_12.to_bytes(3, "little")
         )
 

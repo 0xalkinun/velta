@@ -40,6 +40,10 @@ extern "C" {
 #define VELTA_REG_AXI_WR_BEATS   0x54u
 #define VELTA_REG_AXI_WR_BURSTS  0x58u
 
+/* VELTA_REG_STATUS bit masks. */
+#define VELTA_STATUS_HALTED        0x1u
+#define VELTA_STATUS_SOFT_RST_PEND 0x2u
+
 /* Hardware instruction & DRAM address capacity ceilings. */
 #define VELTA_IMEM_MAX_INSTS     4096u
 #define VELTA_PROG_LEN_MAX       0xFFFFFFu

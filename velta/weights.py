@@ -116,9 +116,14 @@ class SafetensorsStore:
             raise ValueError(f"Unsupported safetensors dtype {dtype_name!r} for {name}")
         np_dt, _ = _ST_DTYPE[dtype_name]
         start, end = meta["data_offsets"]
+        if start < 0 or end < start:
+            raise ValueError(f"Invalid safetensors data_offsets for {name!r}: [{start}, {end}]")
+        expected = end - start
         with fpath.open("rb") as f:
             f.seek(data_start + start)
-            raw = f.read(end - start)
+            raw = f.read(expected)
+        if len(raw) != expected:
+            raise EOFError(f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}")
         arr = np.frombuffer(raw, dtype=np_dt).reshape(tuple(meta["shape"])).copy()
         if dtype_name == "BF16":
             return bf16_bits_to_fp32(arr) if as_fp32 else arr
@@ -217,6 +222,9 @@ class GGUFStore:
     def keys(self) -> list[str]:
         return list(self._tensors.keys())
 
+    def __contains__(self, name: str) -> bool:
+        return name in self._tensors
+
     def load(self, name: str) -> np.ndarray:
         """Load and dequantize tensor to float32."""
         shape, ggml_type, offset = self._tensors[name]
@@ -225,6 +233,8 @@ class GGUFStore:
         with self.path.open("rb") as f:
             f.seek(self._data_offset + offset)
             raw = f.read(nbytes)
+        if len(raw) != nbytes:
+            raise EOFError(f"Truncated GGUF tensor {name!r}: expected {nbytes} bytes, got {len(raw)}")
 
         if ggml_type == _GGUF_TYPE_F32:
             return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()

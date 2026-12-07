@@ -87,7 +87,7 @@ def fake_quant_torch(w: torch.Tensor, fmt: str, group_size: int = GROUP_SIZE) ->
             return lut[codes] * torch.where(e > 0, sc, torch.zeros_like(sc)).unsqueeze(-1)
 
         exp_hi = torch.zeros_like(amax, dtype=torch.int32)
-        exp_hi[nz] = torch.clamp(torch.ceil(torch.log2(amax[nz] / 6.0)).to(torch.int32) + E8M0_BIAS, 1, 254)
+        exp_hi[nz] = torch.clamp(torch.ceil(torch.log2(amax[nz].to(torch.float64) / 6.0)).to(torch.int32) + E8M0_BIAS, 1, 254)
         dq_hi = _dq_for_exp(exp_hi)
         err_hi = ((x - dq_hi) ** 2).sum(dim=-1)
 
@@ -101,21 +101,23 @@ def fake_quant_torch(w: torch.Tensor, fmt: str, group_size: int = GROUP_SIZE) ->
         return out.reshape(orig_shape)
 
     if fmt == "int4":
-        scale_f16 = torch.where(nz, amax / 7.0, torch.zeros_like(amax)).to(torch.float16)
+        fp16_max = float(torch.finfo(torch.float16).max)
+        scale_f16 = torch.clamp(torch.where(nz, amax / 7.0, torch.zeros_like(amax)), max=fp16_max).to(torch.float16)
         scale = torch.where(scale_f16 > 0, scale_f16.to(torch.float32), torch.ones_like(amax))
         q = torch.clamp(torch.round(x / scale.unsqueeze(-1)), -7, 7)
         return (q * scale_f16.to(torch.float32).unsqueeze(-1)).reshape(orig_shape)
 
     if fmt == "mx8":
         exp = torch.zeros_like(amax, dtype=torch.int32)
-        exp[nz] = torch.clamp(torch.ceil(torch.log2(amax[nz] / 127.0)).to(torch.int32) + E8M0_BIAS, 1, 254)
+        exp[nz] = torch.clamp(torch.ceil(torch.log2(amax[nz].to(torch.float64) / 127.0)).to(torch.int32) + E8M0_BIAS, 1, 254)
         scale = torch.where(nz, torch.ldexp(torch.ones_like(amax), exp - E8M0_BIAS), torch.ones_like(amax))
         q = torch.clamp(torch.round(x / scale.unsqueeze(-1)), -127, 127)
         out = q * torch.where(nz, scale, torch.zeros_like(scale)).unsqueeze(-1)
         return out.reshape(orig_shape)
 
     if fmt == "int8":
-        scale_f16 = torch.where(nz, amax / 127.0, torch.zeros_like(amax)).to(torch.float16)
+        fp16_max = float(torch.finfo(torch.float16).max)
+        scale_f16 = torch.clamp(torch.where(nz, amax / 127.0, torch.zeros_like(amax)), max=fp16_max).to(torch.float16)
         scale = torch.where(scale_f16 > 0, scale_f16.to(torch.float32), torch.ones_like(amax))
         q = torch.clamp(torch.round(x / scale.unsqueeze(-1)), -127, 127)
         return (q * scale_f16.to(torch.float32).unsqueeze(-1)).reshape(orig_shape)
@@ -141,9 +143,20 @@ def eval_model(model_id: str, local_only: bool = False, trust_remote_code: bool 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\n=== Real-Weight Quant Sweep: {model_id} [rtx3090] ===")
+    if device.type == "cuda":
+        gpu_name = torch.cuda.get_device_name(0)
+        prov_tag = "[rtx3090]" if "3090" in gpu_name else f"[cuda:{gpu_name}]"
+    else:
+        prov_tag = "[cpu]"
+    print(f"\n=== Real-Weight Quant Sweep: {model_id} {prov_tag} ===")
     tok = AutoTokenizer.from_pretrained(model_id, local_files_only=local_only, trust_remote_code=trust_remote_code)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device, local_files_only=local_only, trust_remote_code=trust_remote_code)
+    load_kw = {"device_map": device, "local_files_only": local_only, "trust_remote_code": trust_remote_code}
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, **load_kw)
+    except TypeError as exc:
+        if "dtype" not in str(exc):
+            raise
+        model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, **load_kw)
     model.eval()
 
     ids = tok(EVAL_TEXT, return_tensors="pt").input_ids.to(device)
@@ -215,7 +228,8 @@ def eval_model(model_id: str, local_only: bool = False, trust_remote_code: bool 
         print(f"{label:<18} {eff_bpw:>8.2f} {ppl:>8.3f} {dppl:>+7.2f}% {cos:>10.5f} {top1:>7.2f}%")
 
     del model
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def main() -> None:

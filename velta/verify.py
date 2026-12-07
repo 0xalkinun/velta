@@ -21,7 +21,7 @@ from velta.weights import SafetensorsStore, resolve_model_path
 from velta.profiler import profile_compiled
 from velta.quant import QuantTensor, dequantize
 from velta.runtime import SimBackend, VerilatorAXIBackend
-from velta.sanitizer import _graph_output_slices, sanitize_compiled, sanitize_program
+from velta.sanitizer import _graph_output_slices, sanitize_compiled
 from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, TileConfig
 
 BUILTIN_TARGETS: tuple[str, ...] = ("smollm", "qwen3.5", "whisper", "dit", "cnn")
@@ -383,11 +383,9 @@ def verify_target(
                 cos = 0.0
             min_cos = min(min_cos, cos)
 
-    # Build clean initial step-0 DRAM image for profiler & hardware sanitizer
-    dram0 = cg.initial_dram(dict(zip(vm._input_names, input_steps[0])))
-    out_slices = output_slices_for_graph(cg)
+    # Profile & run hardware sanitizer on step-0 inputs
     prof = profile_compiled(vm, input_steps[0], cfg=cfg)
-    san = sanitize_program(cg.program, dram0, cfg, output_slices=out_slices)
+    san = sanitize_compiled(vm, input_steps[0], cfg=cfg)
 
     tags: list[str] = ["[sim]"]
     max_ulp: int | None = None
@@ -510,6 +508,11 @@ def verify_kernel(
 
     if isinstance(kernel, KernelDef):
         eff_cfg = cfg if cfg is not None else (RTL_EXACT_CFG if verilator_bin is not None else EDGE_LPDDR5X_CFG)
+        if verilator_bin is not None and eff_cfg.sram_kb > RTL_EXACT_CFG.sram_kb:
+            raise ValueError(
+                f"verify_kernel SRAM capacity ({eff_cfg.sram_kb}KB) exceeds RTL SRAM limit "
+                f"({RTL_EXACT_CFG.sram_kb}KB); compile with RTL_EXACT_CFG or FPGA_DDR4_CFG"
+            )
         ck = kernel.compile(**{**(compile_kwargs or {}), "cfg": eff_cfg})
     elif isinstance(kernel, CompiledKernel):
         if compile_kwargs:
@@ -520,6 +523,11 @@ def verify_kernel(
             raise ValueError(
                 f"verify_kernel cfg ({eff_cfg.sram_kb}KB/{eff_cfg.sram_banks}b) "
                 f"!= kernel ({ck.cfg.sram_kb}KB/{ck.cfg.sram_banks}b)"
+            )
+        if verilator_bin is not None and eff_cfg.sram_kb > RTL_EXACT_CFG.sram_kb:
+            raise ValueError(
+                f"verify_kernel SRAM capacity ({eff_cfg.sram_kb}KB) exceeds RTL SRAM limit "
+                f"({RTL_EXACT_CFG.sram_kb}KB); recompile with RTL_EXACT_CFG or FPGA_DDR4_CFG"
             )
     else:
         raise TypeError(f"verify_kernel expects CompiledKernel or KernelDef, got {type(kernel).__name__}")

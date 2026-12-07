@@ -199,19 +199,6 @@ def _merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return out
 
 
-def _intersect_len(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
-    i = j = tot = 0
-    while i < len(a) and j < len(b):
-        lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
-        if hi > lo:
-            tot += hi - lo
-        if a[i][1] < b[j][1]:
-            i += 1
-        else:
-            j += 1
-    return tot
-
-
 def profile_program(
     program: bytes | list[Inst],
     dram: bytearray | bytes,

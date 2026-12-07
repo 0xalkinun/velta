@@ -203,7 +203,7 @@ class NativeBackend(VeltaBackend):
         dram_size: int | None = None,
         dram_mb: int = 128,
         dram_offset: int = 0,
-        timeout_ms: int = 30000,
+        timeout_ms: int = 0,
         cfg: TileConfig | None = None,
     ) -> None:
         self._ctx: ctypes.c_void_p | None = None

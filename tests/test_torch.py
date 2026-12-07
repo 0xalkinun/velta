@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import numpy as np
 
 import velta
@@ -10,6 +11,14 @@ from velta.ir import IRGraph
 from velta.runtime import SimBackend
 from velta.sim import EDGE_LPDDR5X_CFG
 from velta.verify import resolve_target
+from velta.weights import resolve_model_path
+
+
+def _has_torch(test_name: str) -> bool:
+    if importlib.util.find_spec("torch") is None:
+        print(f"SKIP: {test_name} (optional PyTorch not installed)")
+        return False
+    return True
 
 
 def _cos(a, b) -> float:
@@ -22,7 +31,6 @@ def test_torch_frontend_compile_and_backend() -> None:
     """Zero-rewrite PyTorch frontend: isolation, SmolLM-135M, Whisper, DiT, CNN, stateful."""
     import subprocess
     import sys
-    import velta
 
     # 1. Pure-NumPy isolation check: `import velta` must NEVER import torch
     chk = subprocess.run(
@@ -30,55 +38,62 @@ def test_torch_frontend_compile_and_backend() -> None:
         capture_output=True, text=True, check=False,
     )
     assert chk.returncode == 0, f"torch leaked on `import velta`: {chk.stderr}"
+    if not _has_torch("test_torch_frontend_compile_and_backend"):
+        return
 
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from transformers.utils import logging as hf_logging
 
-    hf_logging.set_verbosity_error()
-    hf_logging.disable_progress_bar()
+    has_tf = importlib.util.find_spec("transformers") is not None
+    if has_tf:
+        from transformers.utils import logging as hf_logging
+
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
 
     # 2. Real cached HuggingFaceTB/SmolLM-135M MLP (velta.compile + torch.compile) & Full Layer 0
-    _, l0, _, _ = resolve_target("smollm")
-    mlp = l0.l0.mlp
-    torch.manual_seed(0)
-    x_smol = torch.randn(1, 4, mlp.gate_proj.in_features)
-    with torch.no_grad():
-        y_mlp_ref = mlp(x_smol)
+    if has_tf and resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True) is not None:
+        _, l0, _, _ = resolve_target("smollm")
+        mlp = l0.l0.mlp
+        torch.manual_seed(0)
+        x_smol = torch.randn(1, 4, mlp.gate_proj.in_features)
+        with torch.no_grad():
+            y_mlp_ref = mlp(x_smol)
 
-    vm_mlp = velta.compile(mlp, (x_smol,), linear_fmt="bf16")
-    y_mlp_v = vm_mlp(x_smol)
-    assert "fused_swiglu" in [n.op for n in vm_mlp.compiled.fused_graph.nodes]
-    assert vm_mlp.bank_proof.verified and vm_mlp.last_result is not None and vm_mlp.last_result.bank_conflicts == 0
-    assert _cos(y_mlp_v, y_mlp_ref) > 0.999, f"SmolLM MLP velta.compile cos={_cos(y_mlp_v, y_mlp_ref):.6f}"
+        vm_mlp = velta.compile(mlp, (x_smol,), linear_fmt="bf16")
+        y_mlp_v = vm_mlp(x_smol)
+        assert "fused_swiglu" in [n.op for n in vm_mlp.compiled.fused_graph.nodes]
+        assert vm_mlp.bank_proof.verified and vm_mlp.last_result is not None and vm_mlp.last_result.bank_conflicts == 0
+        assert _cos(y_mlp_v, y_mlp_ref) > 0.999, f"SmolLM MLP velta.compile cos={_cos(y_mlp_v, y_mlp_ref):.6f}"
 
-    be = velta.torch_backend(linear_fmt="bf16")
-    c_mlp = torch.compile(mlp, backend=be)
-    with torch.no_grad():
-        y_mlp_tc = c_mlp(x_smol)
-    vmod_tc = be.compiled_modules[0]
-    assert "fused_swiglu" in [n.op for n in vmod_tc.compiled.fused_graph.nodes]
-    assert vmod_tc.bank_proof.verified and vmod_tc.last_result is not None and vmod_tc.last_result.bank_conflicts == 0
-    assert _cos(y_mlp_tc, y_mlp_ref) > 0.999, f"SmolLM MLP torch.compile cos={_cos(y_mlp_tc, y_mlp_ref):.6f}"
+        be = velta.torch_backend(linear_fmt="bf16")
+        c_mlp = torch.compile(mlp, backend=be)
+        with torch.no_grad():
+            y_mlp_tc = c_mlp(x_smol)
+        vmod_tc = be.compiled_modules[0]
+        assert "fused_swiglu" in [n.op for n in vmod_tc.compiled.fused_graph.nodes]
+        assert vmod_tc.bank_proof.verified and vmod_tc.last_result is not None and vmod_tc.last_result.bank_conflicts == 0
+        assert _cos(y_mlp_tc, y_mlp_ref) > 0.999, f"SmolLM MLP torch.compile cos={_cos(y_mlp_tc, y_mlp_ref):.6f}"
 
-    with torch.no_grad():
-        y_l0_ref = l0(x_smol)
-    vm_l0 = velta.compile(l0, (x_smol,), linear_fmt="bf16")
-    y_l0_v = vm_l0(x_smol)
-    l0_ops = [n.op for n in vm_l0.compiled.fused_graph.nodes]
-    assert l0_ops.count("rmsnorm") == 2 and l0_ops.count("fused_swiglu") == 1
-    assert vm_l0.bank_proof.verified and vm_l0.last_result is not None and vm_l0.last_result.bank_conflicts == 0
-    assert _cos(y_l0_v, y_l0_ref) > 0.999, f"SmolLM Layer 0 cos={_cos(y_l0_v, y_l0_ref):.6f}"
+        with torch.no_grad():
+            y_l0_ref = l0(x_smol)
+        vm_l0 = velta.compile(l0, (x_smol,), linear_fmt="bf16")
+        y_l0_v = vm_l0(x_smol)
+        l0_ops = [n.op for n in vm_l0.compiled.fused_graph.nodes]
+        assert l0_ops.count("rmsnorm") == 2 and l0_ops.count("fused_swiglu") == 1
+        assert vm_l0.bank_proof.verified and vm_l0.last_result is not None and vm_l0.last_result.bank_conflicts == 0
+        assert _cos(y_l0_v, y_l0_ref) > 0.999, f"SmolLM Layer 0 cos={_cos(y_l0_v, y_l0_ref):.6f}"
 
     # 3. Real cached openai/whisper-small EncoderLayer (LayerNorm + biased Linear + SDPA + GELU)
-    _, wenc, [(xw,)], _ = resolve_target("whisper")
-    with torch.no_grad():
-        yw_ref = wenc(xw)
-    vm_w = velta.compile(wenc, (xw,), linear_fmt="bf16")
-    yw_v = vm_w(xw)
-    assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
-    assert _cos(yw_v, yw_ref) > 0.999, f"Whisper EncoderLayer cos={_cos(yw_v, yw_ref):.6f}"
+    if has_tf and resolve_model_path("openai/whisper-small", missing_ok=True) is not None:
+        _, wenc, [(xw,)], _ = resolve_target("whisper")
+        with torch.no_grad():
+            yw_ref = wenc(xw)
+        vm_w = velta.compile(wenc, (xw,), linear_fmt="bf16")
+        yw_v = vm_w(xw)
+        assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
+        assert _cos(yw_v, yw_ref) > 0.999, f"Whisper EncoderLayer cos={_cos(yw_v, yw_ref):.6f}"
 
     # 4. DiT AdaLN-Zero block + TinyCNN (Conv2d padding + bias + ReLU + MaxPool2d + AvgPool2d + Bilinear)
     torch.manual_seed(0)
@@ -465,28 +480,31 @@ def test_torch_frontend_compile_and_backend() -> None:
 
 def test_torch_frontend_architectures_and_quant() -> None:
     """VEL-19 Slice 2: 5 distinct real architectures (bf16/mx8/mx4) + torch.compile backend [sim]."""
+    if not _has_torch("test_torch_frontend_architectures_and_quant"):
+        return
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
-    from transformers.models.siglip.modeling_siglip import SiglipEncoderLayer, SiglipVisionEmbeddings
+
+    has_tf = importlib.util.find_spec("transformers") is not None
 
     # 1. Dense LLM: real cached SmolLM-135M Layer 0 (bf16, mx8, mx4 + torch.compile backend)
-    _, smol_mod, [(x_smol,)], _ = resolve_target("smollm")
-    with torch.no_grad():
-        y_smol_ref = smol_mod(x_smol)
-    for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995), ("mx4", 0.985)):
-        vm = velta.compile(smol_mod, (x_smol,), linear_fmt=fmt)
-        y = vm(x_smol)
-        assert vm.bank_proof.verified and vm.last_result is not None and vm.last_result.bank_conflicts == 0
-        assert _cos(y, y_smol_ref) >= min_cos, f"SmolLM-135M [{fmt}] cos={_cos(y, y_smol_ref):.6f} < {min_cos}"
-    tb_smol = velta.torch_backend(linear_fmt="mx8")
-    smol_tc = torch.compile(smol_mod, backend=tb_smol, fullgraph=True)
-    with torch.no_grad():
-        y_smol_tc = smol_tc(x_smol)
-    assert len(tb_smol.compiled_modules) == 1 and tb_smol.compiled_modules[0].bank_proof.verified
-    assert tb_smol.compiled_modules[0].last_result is not None and tb_smol.compiled_modules[0].last_result.bank_conflicts == 0
-    assert _cos(y_smol_tc, y_smol_ref) >= 0.9995
+    if has_tf and resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True) is not None:
+        _, smol_mod, [(x_smol,)], _ = resolve_target("smollm")
+        with torch.no_grad():
+            y_smol_ref = smol_mod(x_smol)
+        for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995), ("mx4", 0.985)):
+            vm = velta.compile(smol_mod, (x_smol,), linear_fmt=fmt)
+            y = vm(x_smol)
+            assert vm.bank_proof.verified and vm.last_result is not None and vm.last_result.bank_conflicts == 0
+            assert _cos(y, y_smol_ref) >= min_cos, f"SmolLM-135M [{fmt}] cos={_cos(y, y_smol_ref):.6f} < {min_cos}"
+        tb_smol = velta.torch_backend(linear_fmt="mx8")
+        smol_tc = torch.compile(smol_mod, backend=tb_smol, fullgraph=True)
+        with torch.no_grad():
+            y_smol_tc = smol_tc(x_smol)
+        assert len(tb_smol.compiled_modules) == 1 and tb_smol.compiled_modules[0].bank_proof.verified
+        assert tb_smol.compiled_modules[0].last_result is not None and tb_smol.compiled_modules[0].last_result.bank_conflicts == 0
+        assert _cos(y_smol_tc, y_smol_ref) >= 0.9995
 
     # 2. Hybrid SSM / Gated DeltaNet (Qwen3.5 architecture, real cached Qwen3.5-2B Layer 0 weight slice)
     for fmt, min_cos in (("bf16", 0.999), ("mx8", 0.998)):
@@ -505,38 +523,42 @@ def test_torch_frontend_architectures_and_quant() -> None:
         assert _cos(dn_vel.conv_state, dn_ref.conv_state) >= 0.999
 
     # 3. Vision Transformer (real transformers SiglipVisionEmbeddings + SiglipEncoderLayer) + CNN
-    torch.manual_seed(13)
-    scfg = SiglipVisionConfig(
-        hidden_size=128, intermediate_size=256, num_hidden_layers=1,
-        num_attention_heads=4, image_size=28, patch_size=14, _attn_implementation="sdpa",
-    )
+    if has_tf:
+        from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
+        from transformers.models.siglip.modeling_siglip import SiglipEncoderLayer, SiglipVisionEmbeddings
 
-    class _SiglipBlock(nn.Module):
-        def __init__(self, cfg: SiglipVisionConfig) -> None:
-            super().__init__()
-            self.emb = SiglipVisionEmbeddings(cfg)
-            self.enc = SiglipEncoderLayer(cfg)
+        torch.manual_seed(13)
+        scfg = SiglipVisionConfig(
+            hidden_size=128, intermediate_size=256, num_hidden_layers=1,
+            num_attention_heads=4, image_size=28, patch_size=14, _attn_implementation="sdpa",
+        )
 
-        def forward(self, px: torch.Tensor) -> torch.Tensor:
-            out = self.enc(self.emb(px), attention_mask=None)
-            return out[0] if isinstance(out, tuple) else out
+        class _SiglipBlock(nn.Module):
+            def __init__(self, cfg: SiglipVisionConfig) -> None:
+                super().__init__()
+                self.emb = SiglipVisionEmbeddings(cfg)
+                self.enc = SiglipEncoderLayer(cfg)
 
-    sig_mod = _SiglipBlock(scfg).eval()
-    x_sig = torch.randn(1, 3, 28, 28) * 0.5
-    with torch.no_grad():
-        y_sig_ref = sig_mod(x_sig)
-    for fmt in ("bf16", "mx8"):
-        vm_s = velta.compile(sig_mod, (x_sig,), linear_fmt=fmt)
-        y_s = vm_s(x_sig)
-        assert vm_s.bank_proof.verified and vm_s.last_result is not None and vm_s.last_result.bank_conflicts == 0
-        assert _cos(y_s, y_sig_ref) >= 0.9999
-    tb_sig = velta.torch_backend(linear_fmt="mx8")
-    sig_tc = torch.compile(sig_mod, backend=tb_sig, fullgraph=True)
-    with torch.no_grad():
-        y_sig_tc = sig_tc(x_sig)
-    assert len(tb_sig.compiled_modules) == 1 and tb_sig.compiled_modules[0].bank_proof.verified
-    assert tb_sig.compiled_modules[0].last_result is not None and tb_sig.compiled_modules[0].last_result.bank_conflicts == 0
-    assert _cos(y_sig_tc, y_sig_ref) >= 0.9999
+            def forward(self, px: torch.Tensor) -> torch.Tensor:
+                out = self.enc(self.emb(px), attention_mask=None)
+                return out[0] if isinstance(out, tuple) else out
+
+        sig_mod = _SiglipBlock(scfg).eval()
+        x_sig = torch.randn(1, 3, 28, 28) * 0.5
+        with torch.no_grad():
+            y_sig_ref = sig_mod(x_sig)
+        for fmt in ("bf16", "mx8"):
+            vm_s = velta.compile(sig_mod, (x_sig,), linear_fmt=fmt)
+            y_s = vm_s(x_sig)
+            assert vm_s.bank_proof.verified and vm_s.last_result is not None and vm_s.last_result.bank_conflicts == 0
+            assert _cos(y_s, y_sig_ref) >= 0.9999
+        tb_sig = velta.torch_backend(linear_fmt="mx8")
+        sig_tc = torch.compile(sig_mod, backend=tb_sig, fullgraph=True)
+        with torch.no_grad():
+            y_sig_tc = sig_tc(x_sig)
+        assert len(tb_sig.compiled_modules) == 1 and tb_sig.compiled_modules[0].bank_proof.verified
+        assert tb_sig.compiled_modules[0].last_result is not None and tb_sig.compiled_modules[0].last_result.bank_conflicts == 0
+        assert _cos(y_sig_tc, y_sig_ref) >= 0.9999
 
     class _VisionCNN(nn.Module):
         def __init__(self) -> None:
@@ -559,14 +581,15 @@ def test_torch_frontend_architectures_and_quant() -> None:
     assert tuple(y_cnn.shape) == tuple(y_cnn_ref.shape) and _cos(y_cnn, y_cnn_ref) >= 0.999
 
     # 4. Audio Transformer: real cached openai/whisper-small EncoderLayer 0 (bf16, mx8)
-    _, w_mod, [(x_w,)], _ = resolve_target("whisper")
-    with torch.no_grad():
-        y_w_ref = w_mod(x_w)
-    for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995)):
-        vm_w = velta.compile(w_mod, (x_w,), linear_fmt=fmt)
-        y_w = vm_w(x_w)
-        assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
-        assert _cos(y_w, y_w_ref) >= min_cos
+    if has_tf and resolve_model_path("openai/whisper-small", missing_ok=True) is not None:
+        _, w_mod, [(x_w,)], _ = resolve_target("whisper")
+        with torch.no_grad():
+            y_w_ref = w_mod(x_w)
+        for fmt, min_cos in (("bf16", 0.9999), ("mx8", 0.9995)):
+            vm_w = velta.compile(w_mod, (x_w,), linear_fmt=fmt)
+            y_w = vm_w(x_w)
+            assert vm_w.bank_proof.verified and vm_w.last_result is not None and vm_w.last_result.bank_conflicts == 0
+            assert _cos(y_w, y_w_ref) >= min_cos
 
     # 5. Diffusion Transformer: DiT AdaLN-Zero block (bf16, mx8, mx4 + torch.compile backend)
     _, dit_mod, [(x_dit, c_dit)], _ = resolve_target("dit")
@@ -762,10 +785,11 @@ def test_torch_frontend_architectures_and_quant() -> None:
 
 def test_torch_frontend_dynamic_gather_norms_and_core_ops() -> None:
     """Dynamic embedding/index_select via gather, tanh, pad, eval BatchNorm, GroupNorm, Gemma norms & eps 1..8."""
+    if not _has_torch("test_torch_frontend_dynamic_gather_norms_and_core_ops"):
+        return
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    import velta
     from velta.isa import Op, ReduceOp, decode_program
 
     def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -1174,10 +1198,11 @@ def test_torch_frontend_dynamic_gather_norms_and_core_ops() -> None:
 
 
 def test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc() -> None:
+    if not _has_torch("test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc"):
+        return
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    import velta
     from velta.sim import RTL_EXACT_CFG
 
     # 1a. S=512 causal GQA prefill FlashAttention in 1 MB RTL_EXACT_CFG SRAM (zero O(S^2) SRAM)
@@ -1381,10 +1406,11 @@ def test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc() -> None:
 
 def test_vel28_slice1_torch_regressions() -> None:
     """VEL-28 Slice 1: Shared-backend DRAM isolation, RNG const-fold guard, int64 output, SDPA batch-broadcast."""
+    if not _has_torch("test_vel28_slice1_torch_regressions"):
+        return
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
-    from velta.runtime import SimBackend
     from velta.sim import RTL_EXACT_CFG
 
     torch.manual_seed(2801)
@@ -1526,6 +1552,7 @@ def test_vel28_slice1_torch_regressions() -> None:
 
     vm_pe = velta.compile(_PartialIdxAndEcho().eval(), (torch.tensor([[1, 2, 3, 4]], dtype=torch.int64),), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
     emb_ok, tail_ok = vm_pe(torch.tensor([[1, 2, 3, 4]], dtype=torch.int64))
+    assert tuple(emb_ok.shape) == (1, 2, 16)
     assert tail_ok.dtype == torch.int64 and torch.equal(tail_ok, torch.tensor([[3, 4]], dtype=torch.int64))
     for bad_unindexed in (torch.tensor([[1, 2, -5, 4]], dtype=torch.int64), torch.tensor([[1, 2, (1 << 33), 4]], dtype=torch.int64)):
         try:
@@ -1571,12 +1598,13 @@ def test_vel28_slice1_torch_regressions() -> None:
 
 def test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold() -> None:
     """Torch frontend: OpOverload/inplace buffer mutation detection, exact gather index bounds, multi-subgraph resident tracking, LeafSpec suppression, eval dropout const-fold & 3D conv/pool guards."""
+    if not _has_torch("test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold"):
+        return
     import warnings
     import torch
     import torch.fx as fx
     import torch.nn as nn
     import torch.nn.functional as F
-    from velta.runtime import SimBackend
     from velta.sim import RTL_EXACT_CFG
     from velta.torch_frontend import _is_lifted_const_buf
 

@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import numpy as np
 
-from tests import ROOT
 from tests.helpers import (
     compile_conv2d_im2col,
     compile_dit_adaln_mlp_block,
@@ -25,7 +24,7 @@ from velta.compiler import (
     verify_program_zero_bank_conflicts,
 )
 from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph
-from velta.weights import SafetensorsStore
+from velta.weights import SafetensorsStore, resolve_model_path
 from velta.isa import (
     FmtCode,
     Inst,
@@ -89,13 +88,10 @@ def _build_smollm_layer_ir(store: SafetensorsStore, layer_idx: int = 0, *, pos: 
 
 def test_real_cached_safetensors_ir() -> None:
     # Opportunistically verify against real cached SmolLM-135M weights if present on host.
-    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    if not hub.exists():
+    snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if snap is None:
         return
-    snaps = sorted(hub.iterdir())
-    if not snaps:
-        return
-    store = SafetensorsStore.open(snaps[0])
+    store = SafetensorsStore.open(snap)
     g = _build_smollm_layer_ir(store, layer_idx=0)
     g.validate_ssa()
     assert int(store.config["hidden_size"]) == 576
@@ -110,9 +106,10 @@ def test_real_cached_safetensors_ir() -> None:
 
 def test_sim_full_real_transformer_layer_bit_exact() -> None:
     """Week-2 exit gate: full real Transformer layer via 16-opcode binary ISA -> TileSim, bit-exact."""
-    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    assert hub.exists(), "Expected cached SmolLM-135M snapshot for real-weight layer verification"
-    snap = sorted(hub.iterdir())[0]
+    snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if snap is None:
+        print("SKIP: cached HuggingFaceTB/SmolLM-135M snapshot not found")
+        return
     store = SafetensorsStore.open(snap)
     cfg = store.config
     ir_g = _build_smollm_layer_ir(store, layer_idx=0, pos=3, max_ctx=4)
@@ -337,10 +334,9 @@ def test_compile_tiled_gemm_prefill_bit_exact() -> None:
 
 def test_compile_full_real_model_decode_bw_gate() -> None:
     """Week-3 exit gate: full 30-layer real SmolLM-135M decode hits >80% DRAM BW, 0 conflicts, real tokens."""
-    hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    if not hub.exists():
+    snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if snap is None:
         return
-    snap = sorted(hub.iterdir())[0]
     store = SafetensorsStore.open(snap)
 
     # Prompt: "The capital of France is" -> [504, 3575, 282, 4649, 314]; expect " Paris" (7042)
@@ -388,10 +384,9 @@ def test_compile_paged_kv_gather_bit_exact() -> None:
 
 def test_compile_real_vision_and_hybrid_ssm_blocks() -> None:
     """Week-4 ISA completeness gate: real Qwen3.5-2B ViT vision (MX8+2D+Pool) & hybrid short-conv (MX4+CONV_STEP)."""
-    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if not hub.exists():
+    snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if snap is None:
         return
-    snap = sorted(hub.iterdir())[0]
     st = SafetensorsStore.open(snap)
     rng = np.random.default_rng(55)
 
@@ -494,10 +489,10 @@ def test_compile_yolo_conv2d_and_dit_adaln_bit_exact() -> None:
 
 def test_multitile_ring_noc_scaling_real_weights() -> None:
     """Verify 1 -> 2 -> 4 -> 8 tile tensor-parallel scaling & accuracy on real Qwen3.5-2B MLP."""
-    hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if not hub.exists():
+    snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if snap is None:
         return
-    st = SafetensorsStore.open(sorted(hub.iterdir())[0])
+    st = SafetensorsStore.open(snap)
     w_g = st.load("model.language_model.layers.0.mlp.gate_proj.weight") # [6144, 2048]
     w_u = st.load("model.language_model.layers.0.mlp.up_proj.weight")
     w_d = st.load("model.language_model.layers.0.mlp.down_proj.weight")
@@ -560,11 +555,10 @@ def test_compile_hybrid_qwen35_multilayer() -> None:
     """Real multi-layer Qwen3.5-2B hybrid (3x Gated DeltaNet + 1x Full GQA) decode on frozen 16-op ISA."""
     from velta.models import CompiledHybridModel
 
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+    snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if snap is None:
         return
-    d = sorted(qwen_hub.iterdir())[0]
-    store = SafetensorsStore.open(d)
+    store = SafetensorsStore.open(snap)
     m = CompiledHybridModel(store, n_layers=4, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16)
     outs = []
     for pos, tid in enumerate([760, 6511]):
@@ -682,12 +676,12 @@ def test_fpga_1mb_qwen35_and_scheduler_clamping() -> None:
         pass
 
     # 5. Real Qwen/Qwen3.5-2B on 1 MB FPGA_DDR4_CFG vs 4 MB EDGE_LPDDR5X_CFG (bit-exact, 0 conflicts)
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+    snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if snap is None:
         return
     from velta.models import CompiledHybridModel
 
-    store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    store = SafetensorsStore.open(snap)
     # Case A: hidden states (include_lm_head=False), default n_tile=256
     m_fpga = CompiledHybridModel(
         store, backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
@@ -833,7 +827,7 @@ def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
 
 
 def test_three_pass_compiler_and_static_bank_proof() -> None:
-    """VEL-18 Slice 1: Canonical 26-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
+    """VEL-18 Slice 1: Canonical 27-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
     from velta.models import CompiledHybridModel
 
     assert len(CANONICAL_OPS) == 27
@@ -913,15 +907,15 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     )
     assert verify_program_zero_bank_conflicts(p_pg, EDGE_LPDDR5X_CFG).verified and sim7.run(p_pg).bank_conflicts == 0
 
-    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    smol_store = SafetensorsStore.open(sorted(smol_hub.iterdir())[0]) if (smol_hub.exists() and list(smol_hub.iterdir())) else None
+    smol_snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    smol_store = SafetensorsStore.open(smol_snap) if smol_snap is not None else None
     if smol_store is not None:
         ct = CompiledTransformer(smol_store, backend=SimBackend(dram_mb=128, cfg=EDGE_LPDDR5X_CFG), n_layers=2, max_ctx=16)
         assert verify_program_zero_bank_conflicts(ct.compile_decode_step(5), EDGE_LPDDR5X_CFG).verified
 
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if qwen_hub.exists() and list(qwen_hub.iterdir()):
-        qwen_store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    qwen_snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if qwen_snap is not None:
+        qwen_store = SafetensorsStore.open(qwen_snap)
         ch = CompiledHybridModel(
             qwen_store,
             backend=SimBackend(dram_mb=256, cfg=FPGA_DDR4_CFG),
@@ -1640,7 +1634,7 @@ def test_dynamic_sram_spilling_dram_states_and_on_demand_consts() -> None:
 def test_tiled_matmul_conv2d_kn_streaming_and_gather() -> None:
     """VEL-25 Slice 2: tiled conv2d, K>4095 decode linear, N-chunked streaming, tiled matmul, and general gather."""
     from velta.ir import TensorSpec
-    from velta.isa import MM_ACCUMULATE, Op, decode_program
+    from velta.isa import MM_ACCUMULATE
 
     rng = np.random.default_rng(2502)
 
@@ -1956,9 +1950,8 @@ def test_tiled_matmul_conv2d_kn_streaming_and_gather() -> None:
 
 def test_external_dram_arena_and_vel27_regressions() -> None:
     """VEL-27 Slice 1 regressions: MM_ACCUMULATE aliasing/dram_only, PingPongStatePlan guards, external DRAM."""
-    from velta.isa import MM_ACCUMULATE, decode_program
+    from velta.isa import MM_ACCUMULATE
     from velta.profiler import profile_compiled
-    from velta.runtime import VerilatorAXIBackend
     from velta.schedule import _align
 
     rng = np.random.default_rng(2701)
@@ -2152,9 +2145,9 @@ def test_external_dram_arena_and_vel27_regressions() -> None:
     assert np.array_equal(bkt1.read_bf16(ykt_a, (1, 64)), okt0["y"])
 
     # 6. profile_compiled(model.last_compiled) + zero DRAM leak across repeated compile_decode_step calls
-    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    if smol_hub.exists() and list(smol_hub.iterdir()):
-        cm = CompiledTransformer(SafetensorsStore.open(sorted(smol_hub.iterdir())[0]), cfg=FPGA_DDR4_CFG, n_layers=1, max_ctx=16)
+    smol_snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if smol_snap is not None:
+        cm = CompiledTransformer(SafetensorsStore.open(smol_snap), cfg=FPGA_DDR4_CFG, n_layers=1, max_ctx=16)
         cm.compile_decode_step(0)
         used_step0 = cm.dram_used_bytes
         cm.compile_decode_step(3)
@@ -2400,9 +2393,7 @@ def test_vel28_slice1_compiler_and_model_regressions() -> None:
 
 def test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16() -> None:
     """Compiler prefetch, computed gather_idx, prologue placement, IR guards, fusion safety, LOOP cap & mesh BF16."""
-    from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
     from velta.models import CompiledHybridModel
-    from velta.weights import SafetensorsStore
 
     rng = np.random.default_rng(2803)
 
@@ -2569,9 +2560,9 @@ def test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16() -> None:
             pass
 
     # 5. CompiledHybridModel.__init__ zero-initializes rec_state_dram on poisoned backend
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if qwen_hub.exists() and list(qwen_hub.iterdir()):
-        q_store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    qwen_snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if qwen_snap is not None:
+        q_store = SafetensorsStore.open(qwen_snap)
         be_clean = SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG)
         be_dirty = SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG)
         be_dirty.sim.dram[:] = b"\x55" * len(be_dirty.sim.dram)

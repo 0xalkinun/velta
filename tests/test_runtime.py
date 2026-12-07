@@ -12,7 +12,6 @@ import time
 import numpy as np
 
 import velta
-from tests import ROOT
 from velta.models import CompiledTransformer
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
@@ -275,10 +274,6 @@ def test_native_libvelta_runtime() -> None:
     """VEL-21 Slice 1: C++17 libvelta + ctypes NativeBackend (sim + mmap MMIO + error paths)."""
     import ctypes
     import gc
-    import mmap
-    import os
-    import threading
-    import time
     import weakref
 
     from velta.native import (
@@ -295,20 +290,12 @@ def test_native_libvelta_runtime() -> None:
         REG_AXI_WR_BEATS,
         REG_AXI_WR_BURSTS,
         REG_BANK_CONFLICTS,
-        REG_CTRL,
         REG_DMA_BUSY_CYC,
         REG_INST_COUNT,
         REG_MAC_BUSY_CYC,
         REG_OVERLAP_CYC,
         REG_VEC_BUSY_CYC,
     )
-
-    def _expect(exc_type: type[BaseException], fn) -> None:
-        try:
-            fn()
-        except exc_type:
-            return
-        raise AssertionError(f"Expected {exc_type.__name__} to be raised")
 
     # 1. Force clean compile of libvelta.so (-Wall -Wextra -Werror) + concurrent ensure_libvelta() test
     so_path = ensure_libvelta(rebuild=True)
@@ -772,8 +759,85 @@ def test_vel28_slice2_runtime_regressions() -> None:
                 os.environ.pop("XDG_CACHE_HOME", None)
 
 
+def test_native_default_timeout_and_mmio_soft_rst_pend() -> None:
+    """Verify NativeBackend default timeout_ms==0 and MMIO polling waits on STATUS[1] (soft_rst_pend)."""
+    import inspect
+    from velta.native import NativeBackend
+
+    assert inspect.signature(NativeBackend.__init__).parameters["timeout_ms"].default == 0
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        ctrl_f, dram_f = tdp / "ctrl.bin", tdp / "dram.bin"
+        init_ctrl = bytearray(4096)
+        init_ctrl[REG_STATUS : REG_STATUS + 4] = struct.pack("<I", 0x3)  # halted | soft_rst_pend
+        ctrl_f.write_bytes(bytes(init_ctrl))
+        dram_f.write_bytes(b"\x00" * 65536)
+
+        prog = encode_program([Inst(op=Op.HALT)])
+        state = {"early_start": False, "ran": False}
+        stop_ev = threading.Event()
+        err_holder: list[BaseException] = []
+
+        def _device() -> None:
+            cfd = os.open(str(ctrl_f), os.O_RDWR)
+            cmm = mmap.mmap(cfd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            try:
+                def r32(off: int) -> int:
+                    return struct.unpack("<I", cmm[off : off + 4])[0]
+
+                def w32(off: int, val: int) -> None:
+                    cmm[off : off + 4] = struct.pack("<I", val & 0xFFFFFFFF)
+
+                while not stop_ev.is_set():
+                    ctrl = r32(REG_CTRL)
+                    if ctrl & 0x2:
+                        w32(REG_CTRL, 0)
+                        # Clear halted (bit 0) first while keeping soft_rst_pend (bit 1) set!
+                        w32(REG_STATUS, 0x2)
+                        time.sleep(0.02)
+                        if r32(REG_CTRL) & 0x1:
+                            state["early_start"] = True
+                        w32(REG_STATUS, 0x0)
+                    elif ctrl & 0x1:
+                        state["ran"] = True
+                        w32(REG_CYCLE_COUNT, 123)
+                        w32(REG_CTRL, 0)
+                        w32(REG_STATUS, 0x1)
+                    time.sleep(0.0005)
+            except BaseException as exc:
+                err_holder.append(exc)
+            finally:
+                cmm.close()
+                os.close(cfd)
+
+        th = threading.Thread(target=_device, daemon=True)
+        th.start()
+        try:
+            with NativeBackend(
+                kind="mmio", ctrl_path=ctrl_f, dram_path=dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=2000
+            ) as mmio:
+                res = mmio.execute(prog, 64)
+                assert res.cycles == 123
+        finally:
+            stop_ev.set()
+            th.join(timeout=2.0)
+        assert not err_holder, f"Mock MMIO thread failed: {err_holder[0]!r}"
+        assert state["ran"] and not state["early_start"], "Host issued CTRL.start while STATUS[1] soft_rst_pend was high"
+
+        # Stuck STATUS=0x2 (halted=0, soft_rst_pend=1) MUST time out on soft-reset wait
+        stuck_ctrl = bytearray(4096)
+        stuck_ctrl[REG_STATUS : REG_STATUS + 4] = struct.pack("<I", 0x2)
+        ctrl_f.write_bytes(bytes(stuck_ctrl))
+        with NativeBackend(
+            kind="mmio", ctrl_path=ctrl_f, dram_path=dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=40
+        ) as mmio_stuck:
+            _expect(TimeoutError, lambda: mmio_stuck.execute(prog, 64))
+
+
 TESTS = (
     test_fpga_mmio_backend_and_gguf_compiled_decode,
     test_native_libvelta_runtime,
     test_vel28_slice2_runtime_regressions,
+    test_native_default_timeout_and_mmio_soft_rst_pend,
 )

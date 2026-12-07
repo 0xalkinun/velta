@@ -20,54 +20,62 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.helpers import compile_vision_mlp_and_pool
+from velta.compiler import compile_graph
+from velta.ir import IRGraph
 from velta.models import CompiledHybridModel
-from velta.schedule import DoubleBufferScheduler, SRAMPlan, _align
-from velta.weights import SafetensorsStore, resolve_model_path
-from velta.isa import FMT_TO_CODE, Inst, Op, encode_program, wait_comp, wait_dma
-from velta.quant import bf16_round, pack_blocks, quantize
+from velta.quant import bf16_round, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
+from velta.weights import SafetensorsStore, resolve_model_path
 
 
 def run_vla_benchmark(n_layers: int = 4, frames: int = 3) -> dict[str, float | int]:
+    if n_layers < 1:
+        raise ValueError(f"n_layers must be >= 1 (got {n_layers})")
+    if frames < 1:
+        raise ValueError(f"frames must be >= 1 (got {frames})")
+
     store = SafetensorsStore.open(resolve_model_path("Qwen/Qwen3.5-2B"))
     cfg = EDGE_LPDDR5X_CFG
 
-    # Stage 1: Real Qwen3.5-2B Vision ViT block (16x16 patches = 256 tokens -> 2x2 merge -> 64 tokens)
+    # Stage 1: Real Qwen3.5-2B Vision MLP + 2x2 avg pool ((16, 256) -> (16, 512) -> (8, 256) = 2048-d)
     rng = np.random.default_rng(7)
     fc1 = quantize(store.load("model.visual.blocks.0.mlp.linear_fc1.weight")[:512, :256], "mx8")
-    vis_sim = TileSim(dram_mb=16, cfg=cfg)
     cam_frame = bf16_round((rng.standard_normal((16, 256)) * 0.25).astype(np.float32))
-    vis_prog, _, vis_out_d, _ = compile_vision_mlp_and_pool(sim=vis_sim, patches=cam_frame, w_fc1_q=fc1, pool_k=2)
+    g_vis = IRGraph("vla_vision")
+    p_in = g_vis.input("patches", cam_frame.shape, dtype="bf16")
+    g_vis.data[p_in] = cam_frame
+    w_fc1 = g_vis.weight("w_fc1", fc1)
+    vis_fc1 = g_vis.gelu(g_vis.linear(p_in, w_fc1, fmt="mx8"))
+    g_vis.mark_output(g_vis.pool(vis_fc1, mode="avgpool", k=2, out_name="pooled"))
+    cg_vis = compile_graph(g_vis, cfg=cfg, linear_fmt="mx8", n_tile=128, k_tile=256)
+    vis_sim = TileSim(dram_mb=16, cfg=cfg)
+    cg_vis.load_into(vis_sim)
+    vis_prog = cg_vis.program
+    vis_out_d = cg_vis.io_addrs["pooled"][0]
 
     # Stage 2: Real Qwen3.5-2B Hybrid Reasoning Core (Gated DeltaNet + Full GQA)
     hybrid = CompiledHybridModel(
-        store, cfg=cfg, n_layers=n_layers, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16
+        store,
+        cfg=cfg,
+        n_layers=n_layers,
+        linear_fmt="mx4",
+        gate_fmt="mx8",
+        include_lm_head=False,
+        max_ctx=max(16, frames + 2),
     )
 
     # Stage 3: Continuous 7-DoF x 8-step (padded to 64) Action Head [64, 2048] MX8
     w_act = quantize((rng.standard_normal((64, 2048)) * 0.05).astype(np.float32), "mx8")
+    g_act = IRGraph("vla_action_head")
+    x_act = g_act.input("latent", (1, 2048), dtype="bf16")
+    w_act_t = g_act.weight("w_act", w_act)
+    g_act.mark_output(g_act.linear(x_act, w_act_t, fmt="mx8", out_name="actions"))
+    cg_act = compile_graph(g_act, cfg=cfg, linear_fmt="mx8", n_tile=64)
     act_sim = TileSim(dram_mb=4, cfg=cfg)
-    w_act_raw = pack_blocks(w_act)
-    x_act_d = 0
-    w_act_d = _align(2048 * 2, 64)
-    y_act_d = _align(w_act_d + len(w_act_raw), 64)
-    act_sim.dram_write(w_act_d, w_act_raw)
-    sram = SRAMPlan.for_cfg(cfg)
-    s_x, s_y = sram.alloc(2048 * 2), sram.alloc(64 * 2)
-    sched = DoubleBufferScheduler(sram)
-    sched.prog.extend([
-        Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_act_d, size=2048 * 2),
-        wait_dma(1 << 2),
-    ])
-    sched.emit_linear_decode(dst_sram=s_y, src_sram=s_x, w_dram=w_act_d, m=1, n=64, k=2048, fmt="mx8", n_tile=64)
-    sched.prog.extend([
-        wait_comp(),
-        Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_y, dram_addr=y_act_d, size=64 * 2),
-        wait_dma(1 << 2),
-        Inst(op=Op.HALT),
-    ])
-    act_prog = encode_program(sched.prog)
+    cg_act.load_into(act_sim)
+    act_prog = cg_act.program
+    x_act_d = cg_act.io_addrs["latent"][0]
+    y_act_d = cg_act.io_addrs["actions"][0]
 
     frame_cycles: list[int] = []
     frame_mj: list[float] = []

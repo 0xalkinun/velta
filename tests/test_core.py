@@ -22,7 +22,7 @@ from velta.schedule import (
     emit_tiled_flash_attention,
     flash_attn_tile_size,
 )
-from velta.weights import GGUFStore, SafetensorsStore
+from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 from velta.isa import (
     FmtCode,
     Inst,
@@ -408,8 +408,7 @@ def test_cosim_bundle_export_and_verify() -> None:
 
 def test_vla_robotics_pipeline_determinism() -> None:
     """Chained Vision (Qwen3.5 ViT MX8) -> Hybrid Core -> 7-DoF Action Head hits 0-jitter & 0 bank conflicts."""
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
+    if resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True) is None:
         return
     from bench.vla_pipeline import run_vla_benchmark
 
@@ -711,9 +710,9 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
     _run_direct_flash(1024, 256, seed=1011, check_rtl=False)
 
     # 2a. Real-weight SmolLM-135M CompiledTransformer at max_ctx=4096, pos=512 (seq_len=513 tail tile!) on 1 MB FPGA
-    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    if smol_hub.exists() and list(smol_hub.iterdir()):
-        store_s = SafetensorsStore.open(sorted(smol_hub.iterdir())[0])
+    smol_snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if smol_snap is not None:
+        store_s = SafetensorsStore.open(smol_snap)
         pos_test = 512  # seq_len=513 = 8*64 + 1 (exercises partial tail tile b_t=1)
         cm = CompiledTransformer(
             store_s, cfg=FPGA_DDR4_CFG, linear_fmt="mx4", head_fmt="mx8", max_ctx=4096, n_layers=2, n_tile=256
@@ -773,11 +772,11 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
         assert cos_smol > 0.999, f"SmolLM-135M 4K (pos=512) cosine vs FP32 ref too low: {cos_smol:.6f}"
 
     # 2b. Real-weight Qwen/Qwen3.5-2B CompiledHybridModel at max_ctx=4096, pos=512 (seq_len=513) on 1 MB FPGA
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+    qwen_snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if qwen_snap is not None:
         from velta.models import CompiledHybridModel, _FullAttnAddr
 
-        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        store_q = SafetensorsStore.open(qwen_snap)
         pos_test = 512
         mh = CompiledHybridModel(
             store_q, cfg=FPGA_DDR4_CFG, n_layers=4, linear_fmt="mx4", gate_fmt="mx8",
@@ -993,11 +992,11 @@ def test_fp32_deltanet_state_and_pytorch_parity() -> None:
     )
 
     # 3. Real-weight Qwen/Qwen3.5-2B multi-token CompiledHybridModel(..., state_dtype="fp32") on 1 MB FPGA
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+    qwen_snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if qwen_snap is not None:
         from velta.models import CompiledHybridModel
 
-        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        store_q = SafetensorsStore.open(qwen_snap)
         try:
             CompiledHybridModel(store_q, n_layers=1, include_lm_head=False, state_dtype="fp16")
             raise AssertionError("Expected ValueError for invalid state_dtype")
@@ -1367,9 +1366,9 @@ def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
     _assert_calibrated("FlashAttn-512-hd128", out_fa_sim, res_fa_sim, out_fa_rtl, res_fa_rtl)
 
     # 3c. Real Qwen/Qwen3.5-2B 2-layer hybrid (if cached)
-    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    if qwen_hub.exists() and list(qwen_hub.iterdir()):
-        store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+    qwen_snap = resolve_model_path("Qwen/Qwen3.5-2B", missing_ok=True)
+    if qwen_snap is not None:
+        store_q = SafetensorsStore.open(qwen_snap)
         m_sim = CompiledHybridModel(
             store_q, backend=SimBackend(dram_mb=256, cfg=RTL_EXACT_CFG),
             n_layers=2, linear_fmt="mx4", gate_fmt="mx8", include_lm_head=False, max_ctx=16
@@ -1383,9 +1382,9 @@ def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
         _assert_calibrated("Qwen3.5-2B-2L", out_q_sim, res_q_sim, out_q_rtl, res_q_rtl)
 
     # 3d. Real SmolLM-135M layer 0 (if cached)
-    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
-    if smol_hub.exists() and list(smol_hub.iterdir()):
-        store_s = SafetensorsStore.open(sorted(smol_hub.iterdir())[0])
+    smol_snap = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if smol_snap is not None:
+        store_s = SafetensorsStore.open(smol_snap)
         c_sim = CompiledTransformer(
             store_s, backend=SimBackend(dram_mb=128, cfg=RTL_EXACT_CFG),
             n_layers=1, linear_fmt="mx4", head_fmt="mx8", max_ctx=16, n_tile=256
@@ -1404,8 +1403,7 @@ def test_vel28_slice2_core_cli_regressions() -> None:
     import subprocess
     import sys
     from velta.__main__ import build_parser
-    from velta.quant import quantize, unpack_blocks
-    from velta.weights import GGUFStore, _gguf_nbytes, resolve_model_path
+    from velta.weights import _gguf_nbytes
 
     # 1. quant.py: unpack_blocks validation + quantize() non-finite rejection
     for bad_call in (
@@ -1522,7 +1520,7 @@ def test_vel28_slice2_core_cli_regressions() -> None:
 
 def test_flash_attn_prefill_bkv_override_autosizing() -> None:
     """Verify flash_attn_prefill_tile_sizes and alloc_flash_attn_prefill_sram b_kv override auto-sizing."""
-    from velta.schedule import SRAMPlan, alloc_flash_attn_prefill_sram, flash_attn_prefill_tile_sizes
+    from velta.schedule import alloc_flash_attn_prefill_sram, flash_attn_prefill_tile_sizes
 
     cfg = TileConfig(name="fa-prefill-128k", sram_kb=128, sram_banks=8)  # 16 KB/bank
     bq_small, bkv_small = flash_attn_prefill_tile_sizes(cfg, hd=64, max_sq=64, b_kv=16)
@@ -1546,6 +1544,166 @@ def test_flash_attn_prefill_bkv_override_autosizing() -> None:
     except MemoryError:
         pass
 
+def test_sim_dma_conflict_bounds_isa_quant_and_weights_safety() -> None:
+    """Verify non-monotonic DMA conflict tracking, TileSim OOB reads, ISA field bounds, quant extremes, and weight EOF."""
+    import warnings
+
+    # 1. Non-monotonic DMA window bank-conflict detection:
+    #    VEC #1 occupies VEC engine [0..long]; DMA_LOAD on bank 0 runs [1..short];
+    #    VEC #2 on bank 2 waits for VEC #1 (c_start = long > d_e); MATMUL on bank 0
+    #    starts earlier at _issue_cyc = 3 < d_e and MUST collide with the live DMA window!
+    cfg = EDGE_LPDDR5X_CFG
+    bank = cfg.sram_bank_bytes
+    sim = TileSim(dram_mb=1, cfg=cfg)
+    prog = encode_program([
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=3 * bank, src0=2 * bank, dim0=16, dim1=1024),
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=4096),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=4 * bank, src0=2 * bank, dim0=1, dim1=128),
+        Inst(op=Op.MATMUL_BF16, dst=5 * bank, src0=0, src1=bank, dim0=4, dim1=32, dim2=32),
+        Inst(op=Op.HALT),
+    ])
+    st = sim.run(prog)
+    assert st.bank_conflicts >= 1, f"Missed bank conflict across non-monotonic VEC/MATMUL start: {st}"
+    assert st.bank_conflict_stall_cycles > 0
+
+    # 2. TileSim read helpers raise IndexError on OOB (matching write helpers)
+    for bad_read in (
+        lambda: sim.dram_read_bf16(-2, (4,)),
+        lambda: sim.dram_read_bf16(len(sim.dram) - 2, (4,)),
+        lambda: sim.sram_read_bf16(-2, (4,)),
+        lambda: sim.sram_read_bf16(len(sim.sram) - 2, (4,)),
+        lambda: sim.sram_read_fp32(-4, (4,)),
+        lambda: sim.sram_read_fp32(len(sim.sram) - 4, (4,)),
+    ):
+        try:
+            bad_read()
+            raise AssertionError("Expected IndexError on TileSim OOB read")
+        except IndexError:
+            pass
+
+    # 3. Inst.encode() rejects negative and overflowing fields for Format A & Format B
+    bad_insts = (
+        Inst(op=Op.DMA_LOAD, flags=-1),
+        Inst(op=Op.DMA_LOAD, flags=0x10),
+        Inst(op=Op.DMA_LOAD, slot=-1),
+        Inst(op=Op.DMA_LOAD, slot=0x10),
+        Inst(op=Op.DMA_LOAD, fmt=-1),
+        Inst(op=Op.DMA_LOAD, fmt=0x10),
+        Inst(op=Op.DMA_LOAD, sram_addr=-1),
+        Inst(op=Op.DMA_LOAD, sram_addr=0x1000000),
+        Inst(op=Op.DMA_LOAD, dram_addr=-1),
+        Inst(op=Op.DMA_LOAD, dram_addr=1 << 40),
+        Inst(op=Op.DMA_LOAD, size=-1),
+        Inst(op=Op.DMA_LOAD, size=0x1000000),
+        Inst(op=Op.DMA_LOAD, stride=-1),
+        Inst(op=Op.DMA_LOAD, stride=0x1000000),
+        Inst(op=Op.VEC_ELEMWISE, flags=0x10),
+        Inst(op=Op.VEC_ELEMWISE, subop=-1),
+        Inst(op=Op.VEC_ELEMWISE, subop=0x100),
+        Inst(op=Op.VEC_ELEMWISE, dst=-1),
+        Inst(op=Op.VEC_ELEMWISE, dst=0x1000000),
+        Inst(op=Op.VEC_ELEMWISE, src0=0x1000000),
+        Inst(op=Op.VEC_ELEMWISE, src1=-1),
+        Inst(op=Op.MATMUL_BF16, dim0=0x10000),
+        Inst(op=Op.MATMUL_BF16, dim1=0x1000),
+        Inst(op=Op.MATMUL_BF16, dim2=-1),
+    )
+    for bad in bad_insts:
+        try:
+            bad.encode()
+            raise AssertionError(f"Expected ValueError encoding out-of-range {bad}")
+        except ValueError:
+            pass
+    for bad_ty in (Inst(op=Op.DMA_LOAD, size=True), Inst(op=Op.VEC_ELEMWISE, dst=1.5)):  # type: ignore[arg-type]
+        try:
+            bad_ty.encode()
+            raise AssertionError(f"Expected TypeError encoding non-int {bad_ty}")
+        except TypeError:
+            pass
+    assert Inst.decode(Inst(op=Op.DMA_LOAD, size=np.int64(64), sram_addr=np.uint32(128)).encode()).size == 64  # type: ignore[arg-type]
+
+    # 4. Quantizer FP16 scale clamp (no inf/NaN on large int4/int8), FP32 subnormal mx4/mx8, bf16 padded unpack
+    big = np.zeros((2, 32), dtype=np.float32)
+    big[0, 0], big[0, 1], big[1, 0] = 1e6, -1e6, 1e12
+    for fmt in ("int4", "int8"):
+        qt = quantize(big, fmt)
+        assert qt.scales is not None and np.all(np.isfinite(qt.scales)), f"{fmt} scale overflowed: {qt.scales}"
+        dq = dequantize(qt)
+        assert np.all(np.isfinite(dq)), f"{fmt} dequantize produced NaN/Inf on large finite input"
+        assert dq[0, 2] == 0.0
+
+    sub = np.zeros((1, 32), dtype=np.float32)
+    sub[0, 0] = np.float32(1e-44)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for fmt in ("mx4", "mx8"):
+            dq_sub = dequantize(quantize(sub, fmt))
+            assert np.all(np.isfinite(dq_sub)), f"{fmt} subnormal produced NaN/Inf"
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)], f"Unexpected RuntimeWarning: {caught}"
+
+    bf_arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    bf_raw = pack_blocks(quantize(bf_arr, "bf16")) + b"\x00" * 16
+    bf_unpacked = unpack_blocks(bf_raw, "bf16", (3, 4))
+    assert np.array_equal(dequantize(bf_unpacked), bf16_round(bf_arr))
+
+    # 5. GGUFStore.__contains__ and truncated safetensors/GGUF EOFError
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        t_name = b"w"
+        gguf_hdr = (
+            b"GGUF"
+            + struct.pack("<IQQ", 3, 1, 0)
+            + struct.pack("<Q", len(t_name)) + t_name
+            + struct.pack("<IQ", 1, 4)
+            + struct.pack("<IQ", 0, 0)
+        )
+        pad = (-len(gguf_hdr)) % 32
+        gguf_ok = tdp / "ok.gguf"
+        gguf_ok.write_bytes(gguf_hdr + b"\x00" * pad + np.arange(4, dtype="<f4").tobytes())
+        gs = GGUFStore.open(gguf_ok)
+        assert "w" in gs and "missing" not in gs
+        assert np.array_equal(gs.load("w"), np.arange(4, dtype=np.float32))
+
+        gguf_trunc = tdp / "trunc.gguf"
+        gguf_trunc.write_bytes(gguf_hdr + b"\x00" * pad + b"\x00" * 4)
+        gs_t = GGUFStore.open(gguf_trunc)
+        try:
+            gs_t.load("w")
+            raise AssertionError("Expected EOFError on truncated GGUF tensor")
+        except EOFError:
+            pass
+
+        st_hdr = json.dumps({"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode("utf-8")
+        st_trunc = tdp / "trunc.safetensors"
+        st_trunc.write_bytes(struct.pack("<Q", len(st_hdr)) + st_hdr + b"\x00" * 4)
+        ss_t = SafetensorsStore.open(st_trunc)
+        try:
+            ss_t.load("w")
+            raise AssertionError("Expected EOFError on truncated safetensors tensor")
+        except EOFError:
+            pass
+
+        st_inv_hdr = json.dumps({"w": {"dtype": "F32", "shape": [4], "data_offsets": [16, 8]}}).encode("utf-8")
+        st_inv = tdp / "inv.safetensors"
+        st_inv.write_bytes(struct.pack("<Q", len(st_inv_hdr)) + st_inv_hdr + b"\x00" * 32)
+        ss_inv = SafetensorsStore.open(st_inv)
+        try:
+            ss_inv.load("w")
+            raise AssertionError("Expected ValueError on inverted safetensors data_offsets")
+        except ValueError:
+            pass
+
+    # 6. VLA pipeline invalid arg validation
+    from bench.vla_pipeline import run_vla_benchmark
+
+    for bad_call in (lambda: run_vla_benchmark(n_layers=0, frames=1), lambda: run_vla_benchmark(n_layers=1, frames=0)):
+        try:
+            bad_call()
+            raise AssertionError("Expected ValueError for non-positive VLA args")
+        except ValueError:
+            pass
+
+
 TESTS = (
     test_package_metadata,
     test_isa_spec_present,
@@ -1567,4 +1725,5 @@ TESTS = (
     test_rtl_exact_calibration_and_bank_conflict_stalls,
     test_vel28_slice2_core_cli_regressions,
     test_flash_attn_prefill_bkv_override_autosizing,
+    test_sim_dma_conflict_bounds_isa_quant_and_weights_safety,
 )

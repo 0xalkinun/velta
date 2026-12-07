@@ -292,6 +292,7 @@ class TileSim:
                         self.stats.bank_conflict_stall_cycles += stall
                     else:
                         ov_total += ov
+            if d_e > self._issue_cyc:
                 alive.append((d_s, d_e, s_lo, s_hi, slot, dma_mask, trace_idx))
             if self._trace is not None and trace_idx >= 0 and (d_s != orig_s or d_e != orig_e):
                 self._trace[trace_idx] = replace(self._trace[trace_idx], start_cyc=d_s, end_cyc=d_e)
@@ -317,8 +318,9 @@ class TileSim:
         return len(raw)
 
     def dram_read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        nbytes = int(np.prod(shape)) * 2
-        bits = np.frombuffer(self.dram, dtype="<u2", count=nbytes // 2, offset=addr).reshape(shape).copy()
+        count = int(math.prod(shape))
+        _check_bounds(len(self.dram), addr, count * 2, "dram_read_bf16")
+        bits = np.frombuffer(self.dram, dtype="<u2", count=count, offset=addr).reshape(shape).copy()
         return bf16_bits_to_fp32(bits)
 
     def sram_write_bf16(self, addr: int, arr: np.ndarray) -> int:
@@ -328,7 +330,8 @@ class TileSim:
         return len(raw)
 
     def sram_read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        count = int(np.prod(shape))
+        count = int(math.prod(shape))
+        _check_bounds(len(self.sram), addr, count * 2, "sram_read_bf16")
         bits = np.frombuffer(self.sram, dtype="<u2", count=count, offset=addr).reshape(shape).copy()
         return bf16_bits_to_fp32(bits)
 
@@ -339,7 +342,8 @@ class TileSim:
         return len(raw)
 
     def sram_read_fp32(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        count = int(np.prod(shape))
+        count = int(math.prod(shape))
+        _check_bounds(len(self.sram), addr, count * 4, "sram_read_fp32")
         return np.frombuffer(self.sram, dtype="<f4", count=count, offset=addr).reshape(shape).copy()
 
     # --- Execution engine ---

@@ -14,7 +14,7 @@ from velta.models import CompiledHybridModel, CompiledTransformer
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 from velta.profiler import profile_compiled
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sanitizer import sanitize_program, sanitize_static
+from velta.sanitizer import sanitize_compiled, sanitize_program, sanitize_static
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig
 
 _PROFILES: dict[str, TileConfig] = {
@@ -109,8 +109,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.dram_mb is not None and args.dram_mb <= 0:
-        ap.error("--dram-mb must be positive")
     if args.tokens < 0:
         ap.error("--tokens must be non-negative")
     if args.layers is not None and args.layers <= 0:
@@ -141,6 +139,8 @@ def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         )
     else:
         dram_mb = args.dram_mb if args.dram_mb is not None else 64
+        if args.profile != "fpga":
+            print(f"Note: --profile {args.profile} switched to FPGA_DDR4_CFG (1 MB RTL SRAM) for fpga.")
         backend = FPGAMmioBackend(
             args.ctrl_dev, args.dram_dev, dram_size=dram_mb * 1024 * 1024, cfg=FPGA_DDR4_CFG
         )
@@ -238,16 +238,13 @@ def _cmd_sanitize(args: argparse.Namespace) -> None:
     else:
         try:
             from velta.torch_frontend import compile as velta_compile
-            from velta.verify import output_slices_for_graph, resolve_target
+            from velta.verify import resolve_target
 
             _, vel_mod, input_steps, _ = resolve_target(args.target)
             vm = velta_compile(vel_mod, input_steps[0], cfg=cfg, linear_fmt=args.fmt)
         except ImportError as exc:
             _raise_torch_extra(exc)
-        cg = vm.compiled
-        dram = cg.initial_dram(dict(zip(vm._input_names, input_steps[0])))
-        out_slices = output_slices_for_graph(cg)
-        rep = sanitize_program(cg.program, dram, cfg, output_slices=out_slices, run_dynamic=not args.static_only, strict=args.strict)
+        rep = sanitize_compiled(vm, input_steps[0], cfg=cfg, run_dynamic=not args.static_only, strict=args.strict)
 
     print(rep.format_report())
     if not rep.passed:

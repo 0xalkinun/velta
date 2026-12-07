@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -14,19 +15,22 @@ from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
 
 def test_profiler_sanitizer_and_verify_cli() -> None:
     """VEL-21 Slice 2: Profiler, static+dynamic hardware sanitizer, and 1-command verify CLI [sim]."""
-    import json
     import os
     import subprocess
     import sys
-    import tempfile
     from velta.compiler import CompiledGraph, _encode_typed, compile_graph
     from velta.ir import IRGraph
     from velta.isa import Inst, Op, VecOp, WAIT_COMP, WAIT_DMA, encode_program
     from velta.profiler import profile_compiled, profile_program
     from velta.quant import pack_blocks, quantize
     from velta.sanitizer import DynamicSanitizer, sanitize_program, sanitize_static
-    from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, TileSim
+    from velta.sim import TileSim
     from velta.verify import verify_target
+    from velta.weights import resolve_model_path
+
+    has_torch = importlib.util.find_spec("torch") is not None
+    has_transformers = importlib.util.find_spec("transformers") is not None
+    has_smollm = has_transformers and resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True) is not None
 
     # 0. Pure-NumPy import isolation check (import velta MUST NEVER import torch)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -241,14 +245,20 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
     bad_fmt = sanitize_static(b"\x00" * 10, cfg)
     assert not bad_fmt.passed and any(f.kind == "program_format" for f in bad_fmt.findings)
 
-    # 3. 1-Command Verification (`verify_target`) across 4 architectures
-    for tgt, fmt in (("smollm", "mx8"), ("qwen3.5", "bf16"), ("dit", "mx8"), ("cnn", "bf16")):
-        vr = verify_target(tgt, fmt=fmt, cfg=RTL_EXACT_CFG)
-        assert vr.passed, f"verify_target({tgt!r}, fmt={fmt!r}) failed:\n{vr.format_table()}"
-        assert vr.bank_conflicts_static == 0 and vr.bank_conflicts_runtime == 0
-        assert vr.sanitizer_passed and vr.cosine >= 0.99 and "[sim]" in vr.tags
+    # 3. 1-Command Verification (`verify_target`) across architectures (optional torch/HF)
+    if has_torch:
+        targets = (("qwen3.5", "bf16"), ("dit", "mx8"), ("cnn", "bf16"))
+        if has_smollm:
+            targets = (("smollm", "mx8"),) + targets
+        for tgt, fmt in targets:
+            vr = verify_target(tgt, fmt=fmt, cfg=RTL_EXACT_CFG)
+            assert vr.passed, f"verify_target({tgt!r}, fmt={fmt!r}) failed:\n{vr.format_table()}"
+            assert vr.bank_conflicts_static == 0 and vr.bank_conflicts_runtime == 0
+            assert vr.sanitizer_passed and vr.cosine >= 0.99 and "[sim]" in vr.tags
+    else:
+        print("SKIP: PyTorch not installed; skipping verify_target & torch CLI subtests")
 
-    # 4. Real CLI subprocess tests (profile, sanitize pass & fail, verify)
+    # 4. Real CLI subprocess tests (pure-NumPy .vbin sanitize + optional torch profile/sanitize/verify)
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         trace_p = tdp / "dit_trace.json"
@@ -257,33 +267,35 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
         bad_vbin = tdp / "bad_bc.vbin"
         bad_vbin.write_bytes(bc_prog)
 
-        r_prof = subprocess.run(
-            [sys.executable, "-m", "velta", "profile", "--target", "dit", "--fmt", "mx8",
-             "--chrome-trace", str(trace_p), "--json", str(prof_p)],
-            capture_output=True, text=True, check=False, env=env,
-        )
-        assert r_prof.returncode == 0 and "[sim]" in r_prof.stdout, r_prof.stderr
-        assert trace_p.is_file() and json.loads(trace_p.read_text())["displayTimeUnit"] == "ns"
-        assert prof_p.is_file() and json.loads(prof_p.read_text())["cycles"] > 0
-
-        r_san = subprocess.run(
-            [sys.executable, "-m", "velta", "sanitize", "--target", "dit", "--fmt", "mx8"],
-            capture_output=True, text=True, check=False, env=env,
-        )
-        assert r_san.returncode == 0 and "PASS" in r_san.stdout, r_san.stderr
-
         r_san_bad = subprocess.run(
             [sys.executable, "-m", "velta", "sanitize", "--target", str(bad_vbin), "--profile", "rtl-exact"],
             capture_output=True, text=True, check=False, env=env,
         )
         assert r_san_bad.returncode == 1 and "FAIL" in r_san_bad.stdout and "bank_conflict" in r_san_bad.stdout
 
-        r_ver = subprocess.run(
-            [sys.executable, "-m", "velta", "verify", "--target", "smollm", "--fmt", "mx8", "--json", str(ver_p)],
-            capture_output=True, text=True, check=False, env=env,
-        )
-        assert r_ver.returncode == 0 and "[sim]" in r_ver.stdout and "PASS" in r_ver.stdout, r_ver.stderr
-        assert ver_p.is_file() and json.loads(ver_p.read_text())["passed"] is True
+        if has_torch:
+            r_prof = subprocess.run(
+                [sys.executable, "-m", "velta", "profile", "--target", "dit", "--fmt", "mx8",
+                 "--chrome-trace", str(trace_p), "--json", str(prof_p)],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            assert r_prof.returncode == 0 and "[sim]" in r_prof.stdout, r_prof.stderr
+            assert trace_p.is_file() and json.loads(trace_p.read_text())["displayTimeUnit"] == "ns"
+            assert prof_p.is_file() and json.loads(prof_p.read_text())["cycles"] > 0
+
+            r_san = subprocess.run(
+                [sys.executable, "-m", "velta", "sanitize", "--target", "dit", "--fmt", "mx8"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            assert r_san.returncode == 0 and "PASS" in r_san.stdout, r_san.stderr
+
+            if has_smollm:
+                r_ver = subprocess.run(
+                    [sys.executable, "-m", "velta", "verify", "--target", "smollm", "--fmt", "mx8", "--json", str(ver_p)],
+                    capture_output=True, text=True, check=False, env=env,
+                )
+                assert r_ver.returncode == 0 and "[sim]" in r_ver.stdout and "PASS" in r_ver.stdout, r_ver.stderr
+                assert ver_p.is_file() and json.loads(ver_p.read_text())["passed"] is True
 
     # 5. Adversarial regressions (ULP NaN/Inf/len, overflow verify, stateful slices, interval overlap, subop dedup)
     import math as _math
@@ -310,31 +322,31 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
     except ValueError:
         pass
 
-    # 5b. verify_target on overflowing module (x * 1e38 * 1e38) must FAIL with cosine=0.0, max_abs_err=inf
-    import torch as _torch
-    import torch.nn as _nn
+    # 5b/5c. Torch-dependent verify_target overflow & stateful qwen3.5 output slices
+    if has_torch:
+        import torch as _torch
+        import torch.nn as _nn
 
-    class _OverflowMod(_nn.Module):
-        def forward(self, x: _torch.Tensor) -> _torch.Tensor:
-            return (x * 1e38) * 1e38
+        class _OverflowMod(_nn.Module):
+            def forward(self, x: _torch.Tensor) -> _torch.Tensor:
+                return (x * 1e38) * 1e38
 
-    _ov_mod_name = "_velta_test_overflow_target"
-    _ov_pkg = _types.ModuleType(_ov_mod_name)
-    _ov_pkg.make_overflow = lambda: (_OverflowMod().eval(), (_torch.ones(1, 8),))
-    sys.modules[_ov_mod_name] = _ov_pkg
-    try:
-        vr_ov = verify_target(f"{_ov_mod_name}:make_overflow", fmt="bf16", cfg=RTL_EXACT_CFG)
-        assert not vr_ov.passed and vr_ov.cosine == 0.0 and _math.isinf(vr_ov.max_abs_err)
-    finally:
-        sys.modules.pop(_ov_mod_name, None)
+        _ov_mod_name = "_velta_test_overflow_target"
+        _ov_pkg = _types.ModuleType(_ov_mod_name)
+        _ov_pkg.make_overflow = lambda: (_OverflowMod().eval(), (_torch.ones(1, 8),))
+        sys.modules[_ov_mod_name] = _ov_pkg
+        try:
+            vr_ov = verify_target(f"{_ov_mod_name}:make_overflow", fmt="bf16", cfg=RTL_EXACT_CFG)
+            assert not vr_ov.passed and vr_ov.cosine == 0.0 and _math.isinf(vr_ov.max_abs_err)
+        finally:
+            sys.modules.pop(_ov_mod_name, None)
 
-    # 5c. output_slices_for_graph on stateful qwen3.5 includes persisted conv_state & rec_state + output
-    _, q_vel, q_steps, _ = resolve_target("qwen3.5")
-    vm_q = velta.compile(q_vel, q_steps[0], cfg=RTL_EXACT_CFG, linear_fmt="bf16")
-    q_slice_names = [nm for nm, _, _, _ in output_slices_for_graph(vm_q.compiled)]
-    assert len(q_slice_names) >= 3, f"Expected output + 2 states, got {q_slice_names}"
-    assert any("conv_state" in nm for nm in q_slice_names), f"Missing conv_state in {q_slice_names}"
-    assert any("rec_state" in nm for nm in q_slice_names), f"Missing rec_state in {q_slice_names}"
+        _, q_vel, q_steps, _ = resolve_target("qwen3.5")
+        vm_q = velta.compile(q_vel, q_steps[0], cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+        q_slice_names = [nm for nm, _, _, _ in output_slices_for_graph(vm_q.compiled)]
+        assert len(q_slice_names) >= 3, f"Expected output + 2 states, got {q_slice_names}"
+        assert any("conv_state" in nm for nm in q_slice_names), f"Missing conv_state in {q_slice_names}"
+        assert any("rec_state" in nm for nm in q_slice_names), f"Missing rec_state in {q_slice_names}"
 
     # 5d. Concurrent VEC + MATMUL + DMA on EDGE_LPDDR5X_CFG keeps exact interval overlap <= 100%
     eb = EDGE_LPDDR5X_CFG.sram_bank_bytes
@@ -420,6 +432,14 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
     vk_ck = verify_kernel(ck_t, {"x": x_in}, ref_fn=_ref_add_silu)
     assert vk_ck.passed and vk_ck.cosine > 0.999 and vk_ck.max_abs_err < 0.05
 
+    # 4MB EDGE_LPDDR5X_CFG pre-compiled kernel must be rejected when verilator_bin is provided
+    ck_4mb = _tools_add_silu.compile(cfg=EDGE_LPDDR5X_CFG)
+    try:
+        verify_kernel(ck_4mb, {"x": x_in}, verilator_bin="/nonexistent/vbin")
+        raise AssertionError("Expected ValueError for 4MB SRAM CompiledKernel with verilator_bin")
+    except ValueError:
+        pass
+
     # 5h. Regression (Fix 4): faulty OOB CompiledKernel returns VerifyReport(passed=False, sanitizer_passed=False) cleanly
     from velta.kernel import CompiledKernel
 
@@ -449,7 +469,6 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
 
 def test_docs_snippets_runnable() -> None:
     """Execute every fenced Python snippet in README.md and docs/guide.md & guard public repo hygiene."""
-    import importlib.util
     import re
 
     # 1. Zero private-repo leaks across public docs, velta/, tests/, bench/, and AGENTS.md
@@ -495,7 +514,7 @@ def test_docs_snippets_runnable() -> None:
 def test_vel28_slice2_tools_regressions() -> None:
     """VEL-28 Slice 2: verify, sanitizer, sim/profiler bank conflicts, and __all__ regressions."""
     import inspect
-    from velta.compiler import CompiledGraph, compile_graph
+    from velta.compiler import compile_graph
     from velta.ir import IRGraph
     from velta.isa import (
         Inst, MM_OUT_FP32, MM_SRC1_FP32, Op, PoolOp, ReduceOp,
@@ -532,7 +551,7 @@ def test_vel28_slice2_tools_regressions() -> None:
     g_q = IRGraph("quant_out_slice")
     qw = g_q.weight("w", quantize(rng.standard_normal((32, 32)).astype(np.float32) * 0.2, "mx4"))
     g_q.mark_output(qw)
-    cg_base = compile_graph(_tiny_graph(rng), cfg=RTL_EXACT_CFG)
+    cg_base = compile_graph(_tiny_graph(), cfg=RTL_EXACT_CFG)
     cg_q = dc_replace(
         cg_base,
         fused_graph=g_q,
@@ -684,7 +703,7 @@ def test_vel28_slice2_tools_regressions() -> None:
         assert hasattr(velta, sym), f"Missing attribute velta.{sym}"
 
 
-def _tiny_graph(rng: np.random.Generator):
+def _tiny_graph():
     from velta.ir import IRGraph
 
     g = IRGraph("tiny_bp")

@@ -28,7 +28,6 @@ class ModelSpec:
     hidden: int
     layers: int
     kv_bytes_per_tok: int     # KV-cache / recurrent state bytes per context token (BF16)
-    is_hybrid_ssm: bool = False
 
     def decode_bytes_per_token(self, fmt: str = "mx4", ctx_len: int = 2048) -> float:
         """Bytes streamed from DRAM per generated token (weights + KV/state)."""
@@ -37,7 +36,7 @@ class ModelSpec:
         lm_head_params = (self.total_params_m - self.non_embed_params_m) * 1e6
         # Tied embeddings only stream lm_head (~half if untied; conservative full embed read).
         lm_head_bytes = lm_head_params * (BITS_PER_ELEM["mx8"] / 8.0)
-        kv_bytes = self.kv_bytes_per_tok * (ctx_len if not self.is_hybrid_ssm else min(ctx_len, 2048))
+        kv_bytes = self.kv_bytes_per_tok * ctx_len
         return linear_bytes + lm_head_bytes + kv_bytes
 
     def flops_per_token(self) -> float:
@@ -58,7 +57,7 @@ class DeviceSpec:
 
 MODELS = [
     # LiquidAI/LFM2-1.2B: 16 layers (10 short-conv + 6 GQA attn), d=2048, vocab=65536
-    ModelSpec("LFM2-1.2B", total_params_m=1170.0, non_embed_params_m=1035.0, hidden=2048, layers=16, kv_bytes_per_tok=6 * 2 * 8 * 64 * 2, is_hybrid_ssm=True),
+    ModelSpec("LFM2-1.2B", total_params_m=1170.0, non_embed_params_m=1035.0, hidden=2048, layers=16, kv_bytes_per_tok=6 * 2 * 8 * 64 * 2),
     # Qwen3-1.7B: 28 layers, d=2048, 8 KV heads * 128 head_dim, vocab=151936 (tied)
     ModelSpec("Qwen3-1.7B", total_params_m=1720.0, non_embed_params_m=1410.0, hidden=2048, layers=28, kv_bytes_per_tok=28 * 2 * 8 * 128 * 2),
     # Qwen3-4B: 36 layers, d=2560, 8 KV heads * 128 head_dim, vocab=151936 (tied)

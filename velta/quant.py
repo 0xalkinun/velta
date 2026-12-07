@@ -16,6 +16,7 @@ import numpy as np
 
 GROUP_SIZE = 32
 E8M0_BIAS = 127
+_FP16_MAX = float(np.finfo(np.float16).max)
 
 # OCP FP4 E2M1 lookup table indexed by 4-bit code [sign(1) | exp(2) | mant(1)].
 FP4_E2M1_LUT = np.array(
@@ -87,7 +88,7 @@ def _e8m0_from_amax(amax: np.ndarray, max_val: float) -> tuple[np.ndarray, np.nd
     nz = amax > 0.0
     exp = np.zeros(amax.shape, dtype=np.uint8)
     if np.any(nz):
-        raw = np.ceil(np.log2(amax[nz] / max_val)).astype(np.int32) + E8M0_BIAS
+        raw = np.ceil(np.log2(amax[nz].astype(np.float64) / float(max_val))).astype(np.int32) + E8M0_BIAS
         exp[nz] = np.clip(raw, 1, 254).astype(np.uint8)
     scale = np.where(nz, np.ldexp(np.ones_like(amax, dtype=np.float32), exp.astype(np.int32) - E8M0_BIAS), 1.0)
     return exp, scale.astype(np.float32)
@@ -158,7 +159,7 @@ def quantize(x: np.ndarray, fmt: str, group_size: int = GROUP_SIZE) -> QuantTens
         return QuantTensor("mx4", arr.shape, _pack_nibbles(codes), exp, group_size)
 
     if fmt == "int4":
-        scale_f16 = np.where(amax > 0.0, amax / 7.0, 0.0).astype(np.float16)
+        scale_f16 = np.minimum(np.where(amax > 0.0, amax / 7.0, 0.0), _FP16_MAX).astype(np.float16)
         scale = np.where(scale_f16 > 0.0, scale_f16.astype(np.float32), 1.0)
         q = np.clip(np.rint(blocks / scale[..., None]), -7, 7).astype(np.int8)
         codes = (q.view(np.uint8) & np.uint8(0x0F))
@@ -170,7 +171,7 @@ def quantize(x: np.ndarray, fmt: str, group_size: int = GROUP_SIZE) -> QuantTens
         return QuantTensor("mx8", arr.shape, q.view(np.uint8), exp, group_size)
 
     if fmt == "int8":
-        scale_f16 = np.where(amax > 0.0, amax / 127.0, 0.0).astype(np.float16)
+        scale_f16 = np.minimum(np.where(amax > 0.0, amax / 127.0, 0.0), _FP16_MAX).astype(np.float16)
         scale = np.where(scale_f16 > 0.0, scale_f16.astype(np.float32), 1.0)
         q = np.clip(np.rint(blocks / scale[..., None]), -127, 127).astype(np.int8)
         return QuantTensor("int8", arr.shape, q.view(np.uint8), scale_f16, group_size)
@@ -255,7 +256,7 @@ def pack_blocks(q: QuantTensor) -> bytes:
 def unpack_blocks(raw: bytes | memoryview, fmt: str, shape: tuple[int, ...], group_size: int = GROUP_SIZE) -> QuantTensor:
     """Deserialize contiguous [scale | data] bytes back into a QuantTensor."""
     if fmt == "bf16":
-        data = np.frombuffer(raw, dtype="<u2").reshape(shape).copy()
+        data = np.frombuffer(raw, dtype="<u2", count=int(math.prod(shape))).reshape(shape).copy()
         return QuantTensor("bf16", shape, data, None, group_size=1)
     if fmt not in BLOCK_NBYTES:
         raise ValueError(f"Unsupported format: {fmt!r}")

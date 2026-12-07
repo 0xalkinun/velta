@@ -371,9 +371,13 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     argv_c.push_back(nullptr);
 
     int raw_pipe[2];
-    if (::pipe2(raw_pipe, O_CLOEXEC) != 0) return fail(ctx, VELTA_ERR_IO, "pipe2() failed");
+    if (::pipe(raw_pipe) != 0) return fail(ctx, VELTA_ERR_IO, "pipe() failed");
     ScopedFd rd_fd(raw_pipe[0]);
     ScopedFd wr_fd(raw_pipe[1]);
+    if (::fcntl(rd_fd.fd, F_SETFD, FD_CLOEXEC) != 0 ||
+        ::fcntl(wr_fd.fd, F_SETFD, FD_CLOEXEC) != 0) {
+        return fail(ctx, VELTA_ERR_IO, "fcntl(FD_CLOEXEC) failed");
+    }
 
     pid_t pid = ::fork();
     if (pid < 0) return fail(ctx, VELTA_ERR_EXEC, "fork() failed");
@@ -477,16 +481,16 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     return VELTA_OK;
 }
 
-int wait_status_bit(velta_ctx *ctx, bool want_set,
-                    std::chrono::steady_clock::time_point deadline,
-                    const char *timeout_msg) noexcept {
+int wait_status_mask(velta_ctx *ctx, uint32_t mask, uint32_t expected,
+                     std::chrono::steady_clock::time_point deadline,
+                     const char *timeout_msg) noexcept {
     uint32_t spins = 0;
     for (;;) {
         uint32_t st = mmio_read32(ctx, VELTA_REG_STATUS);
         if (st == 0xFFFFFFFFu) {
             return fail(ctx, VELTA_ERR_IO, "MMIO status read returned 0xFFFFFFFF (PCIe dead link)");
         }
-        if (((st & 0x1u) != 0u) == want_set) {
+        if ((st & mask) == expected) {
             return VELTA_OK;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -506,16 +510,24 @@ int exec_mmio(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->timeout_ms);
     mmio_write32(ctx, VELTA_REG_CTRL, 0x2u); // soft reset tile
-    int wrc = wait_status_bit(ctx, false, deadline,
-                              "MMIO soft-reset timed out waiting for STATUS.halted to clear");
+    int wrc = wait_status_mask(
+        ctx,
+        VELTA_STATUS_HALTED | VELTA_STATUS_SOFT_RST_PEND,
+        0u,
+        deadline,
+        "MMIO soft-reset timed out waiting for STATUS.halted and STATUS.soft_rst_pend to clear");
     if (wrc != VELTA_OK) return wrc;
 
     mmio_write32(ctx, VELTA_REG_PROG_BASE_LO, static_cast<uint32_t>(prog_base & 0xFFFFFFFFULL));
     mmio_write32(ctx, VELTA_REG_PROG_BASE_HI, static_cast<uint32_t>((prog_base >> 32) & 0xFFULL));
     mmio_write32(ctx, VELTA_REG_PROG_LEN, static_cast<uint32_t>(prog_bytes / 16));
     mmio_write32(ctx, VELTA_REG_CTRL, 0x1u); // start pulse
-    wrc = wait_status_bit(ctx, true, deadline,
-                          "MMIO execution timed out waiting for STATUS.halted");
+    wrc = wait_status_mask(
+        ctx,
+        VELTA_STATUS_HALTED,
+        VELTA_STATUS_HALTED,
+        deadline,
+        "MMIO execution timed out waiting for STATUS.halted");
     if (wrc != VELTA_OK) return wrc;
 
     copy_tag(res->tag, "[fpga]");
