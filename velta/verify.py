@@ -5,9 +5,11 @@ Pure Python + NumPy at import time (never imports torch until a target is resolv
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import copy
 from dataclasses import asdict, dataclass, field
 import importlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -17,9 +19,10 @@ import numpy as np
 from velta.compiler import CompiledGraph, _encode_typed
 from velta.weights import SafetensorsStore, resolve_model_path
 from velta.profiler import profile_compiled
-from velta.runtime import VerilatorAXIBackend
-from velta.sanitizer import sanitize_program
-from velta.sim import RTL_EXACT_CFG, TileConfig
+from velta.quant import QuantTensor
+from velta.runtime import SimBackend, VerilatorAXIBackend
+from velta.sanitizer import sanitize_compiled, sanitize_program
+from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, TileConfig
 
 BUILTIN_TARGETS: tuple[str, ...] = ("smollm", "qwen3.5", "whisper", "dit", "cnn")
 
@@ -446,6 +449,205 @@ def verify_target(
         passed=passed,
         fmt=fmt,
         cfg_name=cfg.name,
+        tags=tuple(tags),
+        cosine=min_cos,
+        max_abs_err=max_abs,
+        max_ulp=max_ulp,
+        bank_conflicts_static=static_conflicts,
+        bank_conflicts_runtime=runtime_conflicts,
+        sanitizer_passed=san.passed,
+        cycles=prof.cycles,
+        dram_bw_gbs=prof.dram_bw_gbs,
+        dram_bw_pct=prof.dram_bw_pct_roofline,
+        details=details,
+    )
+
+
+def _call_ref_fn(ref_fn: Callable[..., Any], inputs: dict[str, Any]) -> Any:
+    try:
+        sig = inspect.signature(ref_fn)
+        params = list(sig.parameters.values())
+        if (
+            len(params) == 1
+            and params[0].kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and params[0].name not in inputs
+        ):
+            return ref_fn(inputs)
+    except (TypeError, ValueError):
+        pass
+    return ref_fn(**inputs)
+
+
+def _as_float_vec(val: Any) -> np.ndarray:
+    if isinstance(val, QuantTensor):
+        return val.dequantize().astype(np.float32).reshape(-1)
+    if hasattr(val, "detach") and callable(val.detach):
+        return val.detach().cpu().float().numpy().reshape(-1)
+    return np.asarray(val, dtype=np.float32).reshape(-1)
+
+
+def verify_kernel(
+    kernel: Any,
+    inputs: dict[str, Any],
+    *,
+    ref_fn: Callable[..., Any] | None = None,
+    cfg: TileConfig | None = None,
+    verilator_bin: str | Path | None = None,
+    dram_mode: str = "lpddr5x",
+    cos_tol: float = 0.99,
+    max_abs_tol: float | None = None,
+    compile_kwargs: dict[str, Any] | None = None,
+) -> VerifyReport:
+    """Sanitize, profile, and verify a `@velta.kernel` (KernelDef or CompiledKernel) on [sim] (+ optional RTL)."""
+    from velta.kernel import CompiledKernel, KernelDef
+
+    if not isinstance(inputs, dict):
+        raise TypeError("verify_kernel inputs must be a dict mapping kernel input arg names to arrays")
+
+    if isinstance(kernel, KernelDef):
+        eff_cfg = cfg if cfg is not None else (RTL_EXACT_CFG if verilator_bin is not None else EDGE_LPDDR5X_CFG)
+        ck = kernel.compile(**{**(compile_kwargs or {}), "cfg": eff_cfg})
+    elif isinstance(kernel, CompiledKernel):
+        if compile_kwargs:
+            raise ValueError("compile_kwargs is only valid when passing a @velta.kernel KernelDef")
+        ck = kernel
+        eff_cfg = cfg if cfg is not None else ck.cfg
+        if (eff_cfg.sram_kb, eff_cfg.sram_banks) != (ck.cfg.sram_kb, ck.cfg.sram_banks):
+            raise ValueError(
+                f"verify_kernel cfg ({eff_cfg.sram_kb}KB/{eff_cfg.sram_banks}b) "
+                f"!= kernel ({ck.cfg.sram_kb}KB/{ck.cfg.sram_banks}b)"
+            )
+    else:
+        raise TypeError(f"verify_kernel expects CompiledKernel or KernelDef, got {type(kernel).__name__}")
+
+    san = sanitize_compiled(ck, inputs, cfg=eff_cfg)
+    static_conflicts = sum(1 for v in ck.bank_proof.conflicts if v.kind in ("dma_vs_comp", "comp_vs_dma"))
+    primary_fmt = ck.args[ck.outputs[0]].dtype if ck.outputs else "bf16"
+    n_san_err = sum(1 for f in san.findings if f.severity == "ERROR")
+    n_san_warn = sum(1 for f in san.findings if f.severity == "WARN")
+    if not san.passed or n_san_err > 0:
+        return VerifyReport(
+            target=ck.name,
+            passed=False,
+            fmt=primary_fmt,
+            cfg_name=eff_cfg.name,
+            tags=("[sim]",),
+            cosine=0.0,
+            max_abs_err=float("inf"),
+            max_ulp=None,
+            bank_conflicts_static=static_conflicts,
+            bank_conflicts_runtime=san.bank_conflicts,
+            sanitizer_passed=False,
+            cycles=0,
+            dram_bw_gbs=0.0,
+            dram_bw_pct=0.0,
+            details={
+                "insts": len(ck.insts),
+                "dram_used_bytes": ck.dram_used,
+                "icache_misses": 0,
+                "sanitizer_errors": n_san_err,
+                "sanitizer_warns": n_san_warn,
+                "sanitizer_report": san.format_report(),
+                "outputs": list(ck.outputs),
+            },
+        )
+    prof = profile_compiled(ck, inputs, cfg=eff_cfg)
+
+    need_mb = max(16, math.ceil((ck.dram_used + len(ck.program) + 65536) / (1024 * 1024)) + 4)
+    sim_be = SimBackend(dram_mb=need_mb, cfg=eff_cfg)
+    sim_outs, sim_res = ck.run(sim_be, **inputs)
+    sim_raws = [
+        (nm, sim_be.read_dram(ck.args[nm].addr, ck.args[nm].nbytes), ck.args[nm].dtype)
+        for nm in ck.outputs
+    ]
+    runtime_conflicts = sim_res.bank_conflicts
+
+    max_abs = 0.0
+    min_cos = 1.0
+    if ref_fn is not None:
+        ref_raw = _call_ref_fn(ref_fn, inputs)
+        if isinstance(ref_raw, dict):
+            pairs = [(ref_raw[nm], sim_outs[nm]) for nm in ck.outputs]
+        elif len(ck.outputs) == 1 and not isinstance(ref_raw, (tuple, list)):
+            pairs = [(ref_raw, sim_outs[ck.outputs[0]])]
+        elif isinstance(ref_raw, (tuple, list)) and len(ref_raw) == len(ck.outputs):
+            pairs = [(r_val, sim_outs[nm]) for r_val, nm in zip(ref_raw, ck.outputs)]
+        else:
+            raise ValueError(
+                f"ref_fn return value does not match kernel outputs {list(ck.outputs)}"
+            )
+        for r_val, s_val in pairs:
+            ra, sa = _as_float_vec(r_val), _as_float_vec(s_val)
+            if ra.shape != sa.shape:
+                raise ValueError(f"ref_fn output shape {ra.shape} != kernel output shape {sa.shape}")
+            if not (np.all(np.isfinite(ra)) and np.all(np.isfinite(sa))):
+                max_abs = float("inf")
+                min_cos = 0.0
+                continue
+            ra64, sa64 = ra.astype(np.float64), sa.astype(np.float64)
+            diff = float(np.max(np.abs(ra64 - sa64))) if ra64.size else 0.0
+            if not math.isfinite(diff):
+                max_abs = float("inf")
+                min_cos = 0.0
+                continue
+            max_abs = max(max_abs, diff)
+            denom = float(np.linalg.norm(ra64) * np.linalg.norm(sa64))
+            cos = float(np.dot(ra64, sa64) / denom) if denom > 0.0 else (1.0 if diff == 0.0 else 0.0)
+            if not math.isfinite(cos):
+                cos = 0.0
+            min_cos = min(min_cos, cos)
+
+    tags: list[str] = ["[sim]"]
+    max_ulp: int | None = None
+    details: dict[str, Any] = {
+        "insts": prof.insts,
+        "dram_used_bytes": ck.dram_used,
+        "icache_misses": prof.icache_misses,
+        "sanitizer_errors": sum(1 for f in san.findings if f.severity == "ERROR"),
+        "sanitizer_warns": sum(1 for f in san.findings if f.severity == "WARN"),
+        "outputs": list(ck.outputs),
+    }
+
+    verilator_ok = True
+    if verilator_bin is not None:
+        vbe = VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=need_mb, cfg=eff_cfg, dram_mode=dram_mode)
+        try:
+            _, vres = ck.run(vbe, **inputs)
+            ulp_hi = 0
+            for nm, sb, dt in sim_raws:
+                vb = vbe.read_dram(ck.args[nm].addr, ck.args[nm].nbytes)
+                ulp_hi = max(ulp_hi, _raw_ulp_diff(sb, vb, dt))
+            max_ulp = ulp_hi
+            runtime_conflicts += vres.bank_conflicts
+            tags.append(vbe.tag)
+            details["verilator"] = {
+                "tag": vres.tag,
+                "cycles": vres.cycles,
+                "insts": vres.insts,
+                "dma_cycles": vres.dma_cycles,
+                "overlap_cycles": vres.overlap_cycles,
+                "icache_misses": vres.icache_misses,
+                "bank_conflicts": vres.bank_conflicts,
+                "max_ulp": ulp_hi,
+            }
+            verilator_ok = (vres.bank_conflicts == 0) and (ulp_hi == 0)
+        finally:
+            if hasattr(vbe, "close"):
+                vbe.close()
+
+    passed = (
+        static_conflicts == 0
+        and runtime_conflicts == 0
+        and san.passed
+        and min_cos >= cos_tol
+        and (max_abs_tol is None or max_abs <= max_abs_tol)
+        and verilator_ok
+    )
+    return VerifyReport(
+        target=ck.name,
+        passed=passed,
+        fmt=primary_fmt,
+        cfg_name=eff_cfg.name,
         tags=tuple(tags),
         cosine=min_cos,
         max_abs_err=max_abs,

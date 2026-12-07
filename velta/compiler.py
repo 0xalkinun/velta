@@ -39,7 +39,7 @@ from velta.runtime import ExecResult, VeltaBackend
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim
 
 _LIN_LIKE_OPS = ("linear", "fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear")
-_PREFETCH_BARRIERS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "gather", "flash_attn", "paged_attn"))
+_PREFETCH_BARRIERS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "gather", "flash_attn", "paged_attn", "custom_kernel"))
 _W_IDX: dict[str, tuple[int, ...]] = {
     "linear": (1,), "fused_linear_act": (1,), "conv2d": (1,),
     "gather_linear": (1,), "fused_swiglu": (1, 2, 3), "fused_rmsnorm_linear": (2,),
@@ -611,7 +611,7 @@ def _build_view_groups(graph: IRGraph) -> tuple[dict[str, str], dict[str, list[s
 
 def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
     vroot, vmembers = _build_view_groups(graph)
-    non_dram, dram_cand, gather_idx, conv_in, gather_tab, fa_prefill_in = set(), set(), set(), set(), set(), set()
+    non_dram, dram_cand, gather_idx, conv_in, gather_tab, fa_prefill_in, ck_in = set(), set(), set(), set(), set(), set(), set()
     for node in graph.nodes:
         op, ins = node.op, node.inputs
         if op == "copy" and node.attrs.get("mode") == "view":
@@ -640,6 +640,9 @@ def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
             non_dram.add(vroot[ins[0]])
             dram_cand.add(ins[1])
             gather_idx.add(ins[2])
+        elif op == "custom_kernel":
+            for t in ins:
+                ck_in.add(vroot[t])
         else:
             w_idxs = _W_IDX.get(op, ())
             for idx, name in enumerate(ins):
@@ -661,7 +664,7 @@ def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
             dram_cand.add(t)
         else:
             non_dram.add(rt)
-    for r in fa_prefill_in:
+    for r in fa_prefill_in | ck_in:
         mems = vmembers[r]
         sp_r = graph.tensors[r]
         if (
@@ -984,6 +987,9 @@ def pass_allocate_sram(
             consumer_roles.setdefault(vroot[ins_n[0]], set()).add("sram_only")
             consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
             consumer_roles.setdefault(vroot[ins_n[2]], set()).add("sram_only")
+        elif op_n == "custom_kernel":
+            for t in ins_n:
+                consumer_roles.setdefault(vroot[t], set()).add("dram_ok")
         else:
             w_idxs = _W_IDX.get(op_n, ())
             for idx_i, t in enumerate(ins_n):
@@ -998,6 +1004,10 @@ def pass_allocate_sram(
         )
 
     for nd in graph.nodes:
+        if nd.op == "custom_kernel":
+            for y_n in nd.outputs:
+                dram_only_outputs.update(vmembers.get(y_n, [y_n]))
+            continue
         is_fa_prefill = nd.op == "flash_attn" and bool(nd.attrs.get("prefill"))
         is_mat_acc = nd.op == "matmul" and bool(nd.attrs.get("accumulate"))
         if is_fa_prefill or (not is_mat_acc and nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather")):
@@ -1068,7 +1078,7 @@ def pass_allocate_sram(
                 last_node_use[r] = max(last_node_use.get(r, -1), i)
 
     # Detect non-overlapping layout="dram" state chains eligible for w_ping/w_pong (Banks 4..7) streaming
-    _W_BANK_OPS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "flash_attn", "paged_attn"))
+    _W_BANK_OPS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "flash_attn", "paged_attn", "custom_kernel"))
     out_roots = {root_of[out] for out in graph.outputs if out not in dram_only and out not in gather_idx}
     pp_plans_list: list[PingPongStatePlan] = []
     pp_member_addr: dict[str, int] = {}
@@ -1188,7 +1198,7 @@ def pass_allocate_sram(
                 root_of[u] == st_r for ost, u in graph.state_updates.items() if ost != st
             )
             ret_aliased = (new_t != st) and (st_r in out_roots)
-            if p >= 0 and last_node_use.get(st_r, -1) <= p and not ret_aliased and not read_by_other_state:
+            if p >= 0 and new_t not in dram_only_outputs and last_node_use.get(st_r, -1) <= p and not ret_aliased and not read_by_other_state:
                 dram_state_wb_at.setdefault(p, []).append((st, new_t))
             else:
                 deferred_dram_wb.append((st, new_t))
@@ -1215,7 +1225,7 @@ def pass_allocate_sram(
     epilogue_out_items: list[tuple[str, str]] = []
     epilogue_state_items: list[tuple[str, str]] = []
     for out in graph.outputs:
-        if out in dram_only or out in gather_idx:
+        if out in dram_only or out in dram_only_outputs or out in gather_idx:
             continue
         sp_o = graph.tensors[out]
         if sp_o.role in ("const", "weight") and out not in graph.state_updates:
@@ -1262,7 +1272,7 @@ def pass_allocate_sram(
     post_ops_mut: dict[int, list[SpillOp]] = {}
     node_offsets: dict[tuple[int, str], int] = {}
     arena_hwm = fa_bank0_end
-    fa_consts_clobbered = False
+    fa_consts_clobbered = bool(fa_nodes) and any(n.op == "custom_kernel" for n in graph.nodes)
     total_unreused = 0
     spill_count = 0
     reload_count = 0
@@ -1444,6 +1454,49 @@ def pass_allocate_sram(
                 spilled.discard(r)
             continue
 
+        if node.op == "custom_kernel":
+            ck_in_roots = {root_of[inp] for inp in node.inputs if inp not in dram_only and inp not in gather_idx}
+            for r in sorted(list(resident)):
+                if last_use_of(r) > i:
+                    evict_root(r, i, emit_spill=True)
+                elif r in ck_in_roots:
+                    ra, rsz = resident.pop(r)
+                    if r not in dram_backed:
+                        nb_r = graph.tensors[r].nbytes
+                        pre_ops_mut.setdefault(i, []).append(
+                            SpillOp("spill", r, ra, nb_r, dram_key=f"spill:{r}")
+                        )
+                        dram_backed.add(r)
+                        spill_tensors.add(r)
+                        spill_count += 1
+                    free_blk_fn(ra, rsz)
+                    spilled.discard(r)
+                else:
+                    ra, rsz = resident.pop(r)
+                    free_blk_fn(ra, rsz)
+                    spilled.discard(r)
+            for out in node.outputs:
+                dram_backed.add(out)
+                if last_use_of(out) > i:
+                    spilled.add(out)
+            for g_t in sorted(gather_idx):
+                g_root = vroot[g_t]
+                g_ready = (
+                    g_t in prologue_tensors
+                    or g_root in prologue_tensors
+                    or (0 <= def_node[g_root] <= i and g_root in dram_backed)
+                )
+                if g_ready and any(
+                    g_t in graph.nodes[j].inputs for j in range(i + 1, n_nodes)
+                ):
+                    post_ops_mut.setdefault(i, []).append(
+                        SpillOp(
+                            "load_const", g_t, offsets[g_t], graph.tensors[g_t].nbytes,
+                            dram_key=reload_dram_key(g_root),
+                        )
+                    )
+            continue
+
         forbid = fa_forbid if node.op == "flash_attn" else ()
         # Before pinning node i's inputs, evict any resident tensor overlapping node-local FlashAttention scratch
         if forbid:
@@ -1602,6 +1655,27 @@ def pass_allocate_sram(
                 total_unreused += sz
         return resident[r][0]
 
+    def _emit_ep_chunked_copy(
+        src_r: str, dst_t: str, src_dkey: str, dst_dkey: str, *, store_kind: Literal["spill", "store_state"] = "store_state",
+    ) -> None:
+        nonlocal total_unreused
+        total_nb = graph.tensors[dst_t].nbytes
+        if total_nb <= 0:
+            return
+        raw_cap = min(act_limit, bank, 65535)
+        chunk_cap = (raw_cap // 64) * 64 if raw_cap >= 64 else raw_cap
+        if chunk_cap <= 0:
+            raise MemoryError(f"SRAM activation arena too small for epilogue chunked copy (act_limit={act_limit})")
+        stg_bytes = min(total_nb, chunk_cap)
+        stg_addr, stg_sz = ensure_space(stg_bytes, set(), n_nodes)
+        total_unreused += stg_sz
+        ep_list = pre_ops_mut.setdefault(n_nodes, [])
+        for off in range(0, total_nb, chunk_cap):
+            sz = min(chunk_cap, total_nb - off)
+            ep_list.append(SpillOp("reload", src_r, stg_addr, sz, dram_key=src_dkey, dram_offset=off))
+            ep_list.append(SpillOp(store_kind, dst_t, stg_addr, sz, dram_key=dst_dkey, dram_offset=off))
+        free_blk_fn(stg_addr, stg_sz)
+
     def _emit_ep_item(t_name: str, dkey: str) -> None:
         r = root_of[t_name]
         # Unmodified input already lives at out_dram[t_name] == tensor_dram[t_name]
@@ -1624,6 +1698,13 @@ def pass_allocate_sram(
             and r in dram_backed
             and r not in spill_tensors
         ):
+            ep_rem[r] -= 1
+            return
+        # Non-resident oversized or dram_only_outputs tensor: chunked DRAM->SRAM->DRAM copy bounded by act_limit & bank
+        if r not in resident and (
+            _align(max(graph.tensors[r].nbytes, 1), 64) > act_limit or r in dram_only_outputs
+        ):
+            _emit_ep_chunked_copy(r, t_name, reload_dram_key(r), dkey)
             ep_rem[r] -= 1
             return
         ra = _ensure_ep_resident(r)
@@ -1663,8 +1744,13 @@ def pass_allocate_sram(
         src_t, dkey = rem_states.pop(cyc_idx)
         dst_st = dkey[6:]
         if dst_st not in spill_tensors:
-            _ensure_ep_resident(dst_st)
-            dram_backed.discard(dst_st)
+            if dst_st not in resident and _align(max(graph.tensors[dst_st].nbytes, 1), 64) > act_limit:
+                spill_tensors.add(dst_st)
+                spill_count += 1
+                _emit_ep_chunked_copy(dst_st, dst_st, f"tensor:{dst_st}", f"spill:{dst_st}", store_kind="spill")
+            else:
+                _ensure_ep_resident(dst_st)
+                dram_backed.discard(dst_st)
         _emit_ep_item(src_t, dkey)
 
     # Ensure view aliases have consistent entries in offsets/sizes/bank_map
@@ -1925,7 +2011,7 @@ class _Pass3Lowerer:
             if name in fused.state_updates and fused.state_updates[name] != name:
                 addr = ext[name] if name in ext else self._dalloc(sp.nbytes)
                 self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
-            elif name in self.sram_alloc.dram_only and r in self.out_dram:
+            elif (name in self.sram_alloc.dram_only or name in self.sram_alloc.dram_only_outputs) and r in self.out_dram:
                 addr = self.out_dram[r]
                 self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
             else:
@@ -1938,7 +2024,7 @@ class _Pass3Lowerer:
                         self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
                     self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
                 self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
-                if name in self.sram_alloc.dram_only and r != name and r not in self.out_dram:
+                if (name in self.sram_alloc.dram_only or name in self.sram_alloc.dram_only_outputs) and r != name and r not in self.out_dram:
                     self.out_dram[r] = self.out_dram[name]
                     self.tensor_dram[r] = self.out_dram[name]
 
@@ -1970,10 +2056,17 @@ class _Pass3Lowerer:
                     gather_only_sharded.add(t_name)
 
         streamed_weights = {w for nd in fused.nodes for w in _weight_inputs(nd)}
+        ck_inputs = {
+            t
+            for nd in fused.nodes
+            if nd.op == "custom_kernel"
+            for inp in nd.inputs
+            for t in (inp, self.sram_alloc.root_of.get(inp, inp))
+        }
         for name, sp in fused.tensors.items():
             if (
                 name in self.tensor_dram
-                or (name in streamed_weights and name not in self.offsets)
+                or (name in streamed_weights and name not in self.offsets and name not in ck_inputs)
                 or name in gather_only_sharded
                 or sp.role not in ("const", "state", "weight", "input")
             ):
@@ -3122,6 +3215,176 @@ class _Pass3Lowerer:
             inst = Inst(op=Op.RESIZE_POOL, subop=_POOL_MAP[node.attrs["mode"]], dst=self._addr(i, y), src0=self._addr(i, x), dim0=h, dim1=w_dim, dim2=int(node.attrs["k"]))
         self.prog.extend([inst, wait_comp()])
 
+    def _custom_kernel_input_dram(self, name: str) -> int:
+        r = self.sram_alloc.root_of.get(name, name)
+        if r in self.spill_dram:
+            return self.spill_dram[r]
+        if name in self.sram_alloc.dram_only_outputs or r in self.sram_alloc.dram_only_outputs:
+            if name in self.out_dram:
+                return self.out_dram[name]
+            if r in self.out_dram:
+                return self.out_dram[r]
+        if name in self.tensor_dram:
+            return self.tensor_dram[name]
+        if r in self.tensor_dram:
+            return self.tensor_dram[r]
+        return self.out_dram[name] if name in self.out_dram else self.out_dram[r]
+
+    def _emit_custom_kernel(self, i: int, node: IRNode) -> None:
+        ck = node.attrs.get("kernel")
+        kdef = node.attrs.get("kernel_def")
+        ckw = dict(node.attrs.get("compile_kwargs") or {})
+        if kdef is not None:
+            if ck is None or (ck.cfg.sram_kb, ck.cfg.sram_banks) != (self.cfg.sram_kb, self.cfg.sram_banks):
+                ck = kdef.compile(**{**ckw, "cfg": self.cfg})
+        elif ck is None:
+            raise ValueError(f"custom_kernel node {i} is missing compiled kernel")
+        elif (ck.cfg.sram_kb, ck.cfg.sram_banks) != (self.cfg.sram_kb, self.cfg.sram_banks):
+            raise ValueError(
+                f"Pre-compiled custom_kernel {ck.name!r} targets "
+                f"({ck.cfg.sram_kb}KB/{ck.cfg.sram_banks} banks), incompatible with "
+                f"compile_graph cfg ({self.cfg.sram_kb}KB/{self.cfg.sram_banks} banks)"
+            )
+
+        if len(node.inputs) != len(ck._inputs):
+            raise ValueError(
+                f"custom_kernel {ck.name!r} expects {len(ck._inputs)} input(s), got {len(node.inputs)}"
+            )
+        if len(node.outputs) != len(ck.outputs):
+            raise ValueError(
+                f"custom_kernel {ck.name!r} produces {len(ck.outputs)} output(s), got {len(node.outputs)}"
+            )
+        exp_out_names = node.attrs.get("out_arg_names")
+        if exp_out_names is not None and tuple(exp_out_names) != tuple(ck.outputs):
+            raise ValueError(
+                f"custom_kernel {ck.name!r} declared output names {list(exp_out_names)} != kernel outputs {list(ck.outputs)}"
+            )
+        for inp_ir, arg_nm in zip(node.inputs, ck._inputs):
+            sp = self.fused.tensors[inp_ir]
+            buf = ck.args[arg_nm]
+            sp_dt = sp.fmt if sp.fmt is not None else sp.dtype
+            if sp.shape != buf.shape or sp_dt != buf.dtype:
+                raise ValueError(
+                    f"custom_kernel {ck.name!r} input {arg_nm!r} expects ({buf.shape}, {buf.dtype}), "
+                    f"got {inp_ir!r} ({sp.shape}, {sp_dt})"
+                )
+        for out_ir, arg_nm in zip(node.outputs, ck.outputs):
+            sp = self.fused.tensors[out_ir]
+            buf = ck.args[arg_nm]
+            sp_dt = sp.fmt if sp.fmt is not None else sp.dtype
+            if sp.shape != buf.shape or sp_dt != buf.dtype:
+                raise ValueError(
+                    f"custom_kernel {ck.name!r} output {arg_nm!r} expects ({buf.shape}, {buf.dtype}), "
+                    f"got {out_ir!r} ({sp.shape}, {sp_dt})"
+                )
+
+        self._flush_prefetch()
+        self.prog.append(Inst(op=Op.WAIT, flags=WAIT_ALL))
+
+        reloc_intervals: list[tuple[int, int, int]] = []
+        for old_addr, blob in ck.dram_images:
+            if not blob:
+                continue
+            new_addr = self._dalloc(len(blob), blob)
+            reloc_intervals.append((old_addr, old_addr + len(blob), new_addr))
+
+        in_map = dict(zip(ck._inputs, node.inputs))
+        out_map = dict(zip(ck.outputs, node.outputs))
+        chunk_max = min(self.cfg.sram_bank_bytes, 0xFFF000)
+        for arg_nm, buf in ck.args.items():
+            is_in = arg_nm in in_map
+            is_out = arg_nm in out_map
+            if is_in and not is_out:
+                new_addr = self._custom_kernel_input_dram(in_map[arg_nm])
+            elif is_out and not is_in:
+                new_addr = self.out_dram[out_map[arg_nm]]
+            elif is_in and is_out:
+                src_dram = self._custom_kernel_input_dram(in_map[arg_nm])
+                dst_dram = self.out_dram[out_map[arg_nm]]
+                fmt_c = int(FMT_TO_CODE[buf.dtype]) if buf.dtype in FMT_TO_CODE else self.bf16_fmt
+                for off in range(0, buf.nbytes, chunk_max):
+                    sz = min(chunk_max, buf.nbytes - off)
+                    self.prog.extend([
+                        Inst(op=Op.DMA_LOAD, slot=0, fmt=fmt_c, sram_addr=0, dram_addr=src_dram + off, size=sz),
+                        wait_dma(1 << 0),
+                        Inst(op=Op.DMA_STORE, slot=0, fmt=fmt_c, sram_addr=0, dram_addr=dst_dram + off, size=sz),
+                        wait_dma(1 << 0),
+                    ])
+                new_addr = dst_dram
+            else:
+                continue
+            if buf.nbytes > 0:
+                reloc_intervals.append((buf.addr, buf.addr + buf.nbytes, new_addr))
+
+        reloc_intervals.sort(key=lambda iv: iv[0])
+        for idx_iv in range(1, len(reloc_intervals)):
+            if reloc_intervals[idx_iv][0] < reloc_intervals[idx_iv - 1][1]:
+                raise ValueError(f"custom_kernel {ck.name!r} has overlapping DRAM relocation intervals")
+
+        body = list(ck.insts)
+        if body and body[-1].op == Op.HALT:
+            body.pop()
+
+        base_pc = len(self.prog)
+        for k_pc, inst in enumerate(body):
+            if inst.op == Op.HALT:
+                raise ValueError(f"custom_kernel {ck.name!r} contains non-trailing Op.HALT at pc={k_pc}")
+            if inst.op == Op.LOOP:
+                if not (0 <= inst.dst < k_pc):
+                    raise ValueError(
+                        f"custom_kernel {ck.name!r} has invalid LOOP target {inst.dst} at pc={k_pc}"
+                    )
+                self.prog.append(
+                    Inst(
+                        op=Op.LOOP, flags=inst.flags, subop=inst.subop,
+                        dst=base_pc + inst.dst, src0=inst.src0, src1=inst.src1,
+                        dim0=inst.dim0, dim1=inst.dim1, dim2=inst.dim2,
+                    )
+                )
+            elif inst.op in DMA_OPS:
+                matched: tuple[int, int, int] | None = None
+                for iv in reloc_intervals:
+                    if iv[0] <= inst.dram_addr < iv[1]:
+                        matched = iv
+                        break
+                if matched is None:
+                    raise ValueError(
+                        f"custom_kernel {ck.name!r} pc={k_pc} ({inst.op.name}) references "
+                        f"unrelocatable DRAM addr 0x{inst.dram_addr:x}"
+                    )
+                old_s, old_e, new_s = matched
+                if inst.op in (Op.DMA_LOAD, Op.DMA_STORE) and inst.dram_addr + inst.size > old_e:
+                    raise ValueError(
+                        f"custom_kernel {ck.name!r} pc={k_pc} ({inst.op.name}) DRAM transfer "
+                        f"[0x{inst.dram_addr:x}, 0x{inst.dram_addr + inst.size:x}) exceeds region end 0x{old_e:x}"
+                    )
+                if inst.op == Op.DMA_LOAD_2D:
+                    rows = (inst.size >> 12) & 0xFFF
+                    col_b = inst.size & 0xFFF
+                    if rows > 0 and inst.dram_addr + (rows - 1) * inst.stride + col_b > old_e:
+                        raise ValueError(
+                            f"custom_kernel {ck.name!r} pc={k_pc} (DMA_LOAD_2D) exceeds region end 0x{old_e:x}"
+                        )
+                if inst.op == Op.DMA_GATHER:
+                    n_idx = (inst.size >> 12) & 0xFFF
+                    row_b = inst.size & 0xFFF
+                    if n_idx > 0 and inst.dram_addr + row_b > old_e:
+                        raise ValueError(
+                            f"custom_kernel {ck.name!r} pc={k_pc} (DMA_GATHER) exceeds region end 0x{old_e:x}"
+                        )
+                reloc_dram = new_s + (inst.dram_addr - old_s)
+                self.prog.append(
+                    Inst(
+                        op=inst.op, flags=inst.flags, subop=inst.subop,
+                        slot=inst.slot, fmt=inst.fmt, sram_addr=inst.sram_addr,
+                        dram_addr=reloc_dram, size=inst.size, stride=inst.stride,
+                    )
+                )
+            else:
+                self.prog.append(inst)
+
+        self.prog.append(Inst(op=Op.WAIT, flags=WAIT_ALL))
+
     _OP_EMITTERS: dict[str, str] = {
         **{op: "_emit_linear_family" for op in _LIN_LIKE_OPS},
         **{op: "_emit_matmul_conv" for op in ("matmul", "conv2d", "gather_linear", "gather")},
@@ -3129,6 +3392,7 @@ class _Pass3Lowerer:
         **{op: "_emit_reduce" for op in _RED_MAP},
         **{op: "_emit_attn" for op in ("flash_attn", "paged_attn")},
         **{op: "_emit_simple_hw" for op in ("rope", "conv_step", "ssm_step", "pool")},
+        "custom_kernel": "_emit_custom_kernel",
     }
 
     def compile(self) -> CompiledGraph:

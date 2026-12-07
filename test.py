@@ -30,7 +30,7 @@ _ORDER = (
     "test_torch_frontend_compile_and_backend",
     "test_torch_frontend_architectures_and_quant", "test_torch_frontend_dynamic_gather_norms_and_core_ops",
     "test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc",
-    "test_velta_kernel_dsl",
+    "test_velta_kernel_dsl", "test_composable_custom_kernel_in_irgraph",
     "test_native_libvelta_runtime", "test_profiler_sanitizer_and_verify_cli",
     "test_docs_snippets_runnable",
 )

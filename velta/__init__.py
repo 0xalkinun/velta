@@ -17,11 +17,12 @@ from velta.sanitizer import (
     DynamicSanitizer,
     SanitizerFinding,
     SanitizerReport,
+    sanitize_compiled,
     sanitize_program,
     sanitize_static,
 )
 from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TraceEvent
-from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_target
+from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_kernel, verify_target
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 
 import velta.compile as _compile_compat  # noqa: F401  (keep velta.compile callable if submodule is imported later)
@@ -66,9 +67,11 @@ __all__ = [
     "profile_compiled",
     "profile_program",
     "ProfileReport",
+    "sanitize_compiled",
     "sanitize_program",
     "sanitize_static",
     "SanitizerReport",
+    "verify_kernel",
     "verify_target",
     "VerifyReport",
     "ensure_libvelta",

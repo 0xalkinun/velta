@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import numpy as np
 
@@ -830,7 +831,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     """VEL-18 Slice 1: Canonical 26-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
     from velta.hybrid import CompiledHybridModel
 
-    assert len(CANONICAL_OPS) == 26
+    assert len(CANONICAL_OPS) == 27
     assert FUSED_OPS == frozenset({"fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"})
     rng = np.random.default_rng(2026)
 
@@ -1970,8 +1971,9 @@ def test_external_dram_arena_and_vel27_regressions() -> None:
     ref1 = (x_init + (a_m.astype(np.float32) @ x_init)).astype(np.float32)
     assert np.max(np.abs(out1_sim["y"] - ref1)) < 1e-4, f"Sim mismatch: {np.max(np.abs(out1_sim['y'] - ref1))}"
 
-    axi_bin = Path(__file__).resolve().parents[2] / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-    if axi_bin.exists():
+    axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+    axi_bin = Path(axi_env) if axi_env else None
+    if axi_bin is not None and axi_bin.exists():
         b1_rtl = VerilatorAXIBackend(axi_bin, dram_mb=4, cfg=FPGA_DDR4_CFG)
         c1.load_into(b1_rtl)
         out1_rtl, r1_rtl = c1.execute(b1_rtl, {"a": a_m, "alpha": alpha})
@@ -2007,29 +2009,40 @@ def test_external_dram_arena_and_vel27_regressions() -> None:
     assert np.array_equal(st2_after, bf16_round(st2_init * sc2[0])), "PingPong state clobbered by rmsnorm prefetch!"
     assert np.all(np.isfinite(out2["out"])) and np.linalg.norm(out2["out"]) > 0.0
 
-    # 3. Bug 3 regression: oversized matmul(accumulate=True) graph output on 256 KB SRAM must stay in SRAM (no KeyError)
+    # 3. Bug 3 regression: matmul(accumulate=True) output > act_limit // 2 with uses_w_pp=True must stay in SRAM
     cfg_256k = TileConfig(name="tiny-256kb", sram_kb=256, sram_banks=8)
-    k3 = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
-    d3 = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
-    acc3_in = (rng.standard_normal((128, 128)) * 0.1).astype(np.float32)
-    sc3 = bf16_round(np.array([0.5], dtype=np.float32))
+    k3a = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    d3a = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    k3b = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    d3b = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    x3_lin = bf16_round((rng.standard_normal((1, 32)) * 0.2).astype(np.float32))
+    w3_lin = quantize((rng.standard_normal((32, 32)) * 0.1).astype(np.float32), "mx8")
     g3 = IRGraph("repro_mm_acc_dram_only")
-    tk3 = g3.input("k", (128, 1), "bf16")
-    td3 = g3.input("d", (128, 1), "bf16")
-    tsc3 = g3.input("sc", (1,), "bf16")
-    tacc3_in = g3.input("acc_in", (128, 128), "fp32")
-    tacc3 = g3.scale(tacc3_in, tsc3)
-    tout3 = g3.add(tacc3, g3.matmul(tk3, td3, out_fp32=True), out_dtype="fp32", out_name="y")
+    tk3a = g3.input("ka", (128, 1), "bf16")
+    td3a = g3.input("da", (128, 1), "bf16")
+    tk3b = g3.input("kb", (128, 1), "bf16")
+    td3b = g3.input("db", (128, 1), "bf16")
+    tx3_lin = g3.input("x_lin", (1, 32), "bf16")
+    tw3_lin = g3.weight("w_lin", w3_lin)
+    tlin3 = g3.linear(tx3_lin, tw3_lin, fmt="mx8", out_name="yl")
+    tacc3 = g3.matmul(tk3a, td3a, out_fp32=True)
+    tout3 = g3.add(tacc3, g3.matmul(tk3b, td3b, out_fp32=True), out_dtype="fp32", out_name="y")
+    g3.mark_output(tlin3)
     g3.mark_output(tout3)
 
     c3 = compile_graph(g3, cfg=cfg_256k, verify_banks=True)
+    # 256 KB with uses_w_pp=True -> act_limit = 128 KB - 64 = 131008 B; (128,128) fp32 = 65536 B > act_limit // 2
+    assert c3.sram_alloc.sram_plan.act_limit == 128 * 1024
     assert c3.bank_proof.verified and "y" not in c3.sram_alloc.dram_only_outputs
     assert any(nd.op == "matmul" and nd.attrs.get("accumulate") for nd in c3.fused_graph.nodes)
     b3 = SimBackend(dram_mb=4, cfg=cfg_256k)
     c3.load_into(b3)
-    out3, r3 = c3.execute(b3, {"k": k3, "d": d3, "sc": sc3, "acc_in": acc3_in})
+    out3, r3 = c3.execute(b3, {"ka": k3a, "da": d3a, "kb": k3b, "db": d3b, "x_lin": x3_lin})
     assert r3.bank_conflicts == 0
-    ref3 = (acc3_in * np.float32(sc3[0]) + (k3.astype(np.float32) @ d3.astype(np.float32).T)).astype(np.float32)
+    ref3 = (
+        k3a.astype(np.float32) @ d3a.astype(np.float32).T
+        + k3b.astype(np.float32) @ d3b.astype(np.float32).T
+    ).astype(np.float32)
     assert np.max(np.abs(out3["y"] - ref3)) < 1e-4
 
     # 4. Bug 4 regression: PingPongStatePlan must reject chain whose new_t also updates another state

@@ -8,10 +8,11 @@ misaligned addresses, invalid dimensions, and missing HALT terminators.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Sequence
 import numpy as np
 
-from velta.compiler import _inst_sram_ranges, verify_program_zero_bank_conflicts
+from velta.compiler import CompiledGraph, _inst_sram_ranges, verify_program_zero_bank_conflicts
 from velta.isa import Inst, Op, PoolOp, ReduceOp, VecOp, decode_program
 from velta.runtime import DRAM_ADDR_LIMIT, PROG_LEN_MAX
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim
@@ -368,3 +369,101 @@ def sanitize_program(
         oob_count=max(oob_total, dyn.oob_count),
         uninit_reads=dyn.uninit_reads,
     )
+
+
+def _to_numpy_if_tensor(val: Any) -> Any:
+    if hasattr(val, "detach") and callable(val.detach):
+        return val.detach().cpu().numpy()
+    return val
+
+
+def _graph_output_slices(cg: CompiledGraph) -> list[tuple[str, int, int, str]]:
+    slices: list[tuple[str, int, int, str]] = []
+    seen: set[tuple[int, int, str]] = set()
+    for nm in cg.fused_graph.outputs:
+        addr, shape, dt = cg.output_addrs.get(nm, cg.io_addrs[nm])
+        sp = cg.fused_graph.tensors.get(nm)
+        nbytes = sp.nbytes if sp is not None else int(math.prod(shape)) * (2 if dt == "bf16" else 4)
+        span = (addr, nbytes, dt)
+        if span not in seen:
+            seen.add(span)
+            slices.append((nm, addr, nbytes, dt))
+    for st in cg.fused_graph.states:
+        if st not in cg.io_addrs:
+            continue
+        addr, shape, dt = cg.io_addrs[st]
+        sp = cg.fused_graph.tensors.get(st)
+        nbytes = sp.nbytes if sp is not None else int(math.prod(shape)) * (2 if dt == "bf16" else 4)
+        span = (addr, nbytes, dt)
+        if span not in seen:
+            seen.add(span)
+            slices.append((st, addr, nbytes, dt))
+    return slices
+
+
+def sanitize_compiled(
+    compiled: Any,
+    inputs: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
+    *,
+    cfg: TileConfig | None = None,
+    run_dynamic: bool = True,
+    strict: bool = False,
+) -> SanitizerReport:
+    """Run static + optional dynamic hardware sanitization on a CompiledGraph, CompiledKernel, or VeltaModule."""
+    from velta.kernel import CompiledKernel, _pack_io_value
+
+    if isinstance(compiled, CompiledGraph):
+        if inputs is not None and not isinstance(inputs, dict):
+            raise TypeError("CompiledGraph inputs must be a dict mapping tensor names to arrays")
+        feed = {k: _to_numpy_if_tensor(v) for k, v in inputs.items()} if isinstance(inputs, dict) else None
+        dram = compiled.initial_dram(feed)
+        return sanitize_program(
+            compiled.program,
+            dram,
+            cfg or compiled.cfg,
+            output_slices=_graph_output_slices(compiled),
+            run_dynamic=run_dynamic,
+            strict=strict,
+        )
+
+    if isinstance(compiled, CompiledKernel):
+        if inputs is not None and not isinstance(inputs, dict):
+            raise TypeError("CompiledKernel inputs must be a dict mapping arg names to values")
+        dram = bytearray(max(compiled.dram_used, 64))
+        for addr, blob in compiled.dram_images:
+            dram[addr : addr + len(blob)] = blob
+        if isinstance(inputs, dict):
+            unknown = [k for k in inputs if k not in compiled._inputs]
+            if unknown:
+                raise KeyError(f"Unexpected input(s) {unknown}; expected {list(compiled._inputs)}")
+            for name, val in inputs.items():
+                buf = compiled.args[name]
+                _, raw = _pack_io_value(_to_numpy_if_tensor(val), buf.dtype, buf.shape, f"Input {name!r}")
+                dram[buf.addr : buf.addr + len(raw)] = raw
+        out_slices = [
+            (nm, compiled.args[nm].addr, compiled.args[nm].nbytes, compiled.args[nm].dtype)
+            for nm in compiled.outputs
+        ]
+        return sanitize_program(
+            compiled.program,
+            dram,
+            cfg or compiled.cfg,
+            output_slices=out_slices,
+            run_dynamic=run_dynamic,
+            strict=strict,
+        )
+
+    if hasattr(compiled, "compiled") and isinstance(compiled.compiled, CompiledGraph):
+        cg: CompiledGraph = compiled.compiled
+        feed_m: dict[str, Any] | None = None
+        if isinstance(inputs, dict):
+            feed_m = {k: _to_numpy_if_tensor(v) for k, v in inputs.items()}
+        elif inputs is not None:
+            in_names = getattr(compiled, "_input_names", ())
+            seq = inputs if isinstance(inputs, (tuple, list)) else (inputs,)
+            if len(seq) != len(in_names):
+                raise ValueError(f"Expected {len(in_names)} input(s), got {len(seq)}")
+            feed_m = {nm: _to_numpy_if_tensor(t) for nm, t in zip(in_names, seq)}
+        return sanitize_compiled(cg, feed_m, cfg=cfg, run_dynamic=run_dynamic, strict=strict)
+
+    raise TypeError(f"Unsupported object for sanitize_compiled: {type(compiled).__name__}")

@@ -1,7 +1,8 @@
-"""Minimal canonical 26-op SSA tensor graph IR for the Velta compiler."""
+"""Minimal canonical 27-op SSA tensor graph IR for the Velta compiler."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -25,7 +26,7 @@ def default_weight_fmt(name: str, shape: tuple[int, ...], linear_fmt: str = "mx4
 
 
 # ---------------------------------------------------------------------------
-# Canonical 26-Op SSA Tile IR (for 3-pass deterministic Velta compiler)
+# Canonical 27-Op SSA Tile IR (for 3-pass deterministic Velta compiler)
 # ---------------------------------------------------------------------------
 
 CANONICAL_OPS: frozenset[str] = frozenset({
@@ -37,8 +38,8 @@ CANONICAL_OPS: frozenset[str] = frozenset({
     "rmsnorm", "softmax", "sum", "max", "mean",
     # Sequence / Attention / State (5)
     "rope", "conv_step", "ssm_step", "flash_attn", "paged_attn",
-    # Spatial (1)
-    "pool",
+    # Spatial / Custom (2)
+    "pool", "custom_kernel",
 })
 
 FUSED_OPS: frozenset[str] = frozenset({
@@ -544,6 +545,114 @@ class IRGraph:
         h, w = xs.shape
         out_shape = (h * k, w * k) if mode == "bilinear" else (h // k, w // k)
         return self._emit("pool", (x,), out_shape, dtype="bf16", attrs={"mode": mode, "k": k}, out_name=out_name)
+
+    # --- Custom Kernel (1) ---
+
+    def custom_kernel(
+        self,
+        kernel: Any,
+        inputs: Sequence[str],
+        *,
+        outputs: Sequence[tuple[str, tuple[int, ...], str]] | None = None,
+        compile_kwargs: dict[str, Any] | None = None,
+        out_names: Sequence[str] | None = None,
+    ) -> str | tuple[str, ...]:
+        """Compose a `@velta.kernel` (KernelDef or CompiledKernel) inside an SSA IRGraph."""
+        from velta.kernel import CompiledKernel, KernelDef
+
+        in_tuple = tuple(inputs)
+        for inp in in_tuple:
+            self._spec(inp)
+
+        compiled_kernel: CompiledKernel | None = None
+        kernel_def: KernelDef | None = None
+        ckw: dict[str, Any] = dict(compile_kwargs or {})
+
+        if isinstance(kernel, CompiledKernel):
+            if ckw:
+                raise ValueError("compile_kwargs is only valid for @velta.kernel KernelDef, not CompiledKernel")
+            compiled_kernel = kernel
+            k_name = kernel.name
+        elif isinstance(kernel, KernelDef):
+            kernel_def = kernel
+            k_name = kernel.name
+            if outputs is None:
+                compiled_kernel = kernel_def.compile(**ckw)
+        else:
+            raise TypeError(f"custom_kernel expects CompiledKernel or KernelDef, got {type(kernel).__name__}")
+
+        if compiled_kernel is not None:
+            in_arg_names = compiled_kernel._inputs
+            out_arg_names = compiled_kernel.outputs
+            if len(in_tuple) != len(in_arg_names):
+                raise ValueError(
+                    f"custom_kernel {k_name!r} expects {len(in_arg_names)} input(s) {list(in_arg_names)}, "
+                    f"got {len(in_tuple)}"
+                )
+            for inp_ir, arg_nm in zip(in_tuple, in_arg_names):
+                sp = self._spec(inp_ir)
+                buf = compiled_kernel.args[arg_nm]
+                sp_dt = sp.fmt if sp.fmt is not None else sp.dtype
+                if sp.shape != buf.shape or sp_dt != buf.dtype:
+                    raise ValueError(
+                        f"custom_kernel {k_name!r} input {arg_nm!r} expects ({buf.shape}, {buf.dtype}), "
+                        f"got IR tensor {inp_ir!r} ({sp.shape}, {sp_dt})"
+                    )
+            if outputs is None:
+                out_specs = [
+                    (nm, compiled_kernel.args[nm].shape, compiled_kernel.args[nm].dtype)
+                    for nm in out_arg_names
+                ]
+            else:
+                out_specs = [(str(nm), tuple(int(d) for d in sh), str(dt)) for nm, sh, dt in outputs]
+                if len(out_specs) != len(out_arg_names):
+                    raise ValueError(
+                        f"custom_kernel {k_name!r} produces {len(out_arg_names)} output(s) {list(out_arg_names)}, "
+                        f"got {len(out_specs)}"
+                    )
+                for (nm, sh, dt), exp_nm in zip(out_specs, out_arg_names):
+                    ebuf = compiled_kernel.args[exp_nm]
+                    if nm != exp_nm or sh != ebuf.shape or dt != ebuf.dtype:
+                        raise ValueError(
+                            f"custom_kernel {k_name!r} output spec ({nm!r}, {sh}, {dt}) "
+                            f"does not match kernel arg ({exp_nm!r}, {ebuf.shape}, {ebuf.dtype})"
+                        )
+        else:
+            assert outputs is not None
+            out_specs = [(str(nm), tuple(int(d) for d in sh), str(dt)) for nm, sh, dt in outputs]
+
+        if not out_specs:
+            raise ValueError(f"custom_kernel {k_name!r} must declare at least one output argument")
+
+        if out_names is not None:
+            req_names: tuple[str | None, ...] = tuple(out_names)
+            if len(req_names) != len(out_specs):
+                raise ValueError(
+                    f"custom_kernel {k_name!r} expected {len(out_specs)} out_names, got {len(req_names)}"
+                )
+        else:
+            req_names = (None,) * len(out_specs)
+
+        ir_outs: list[str] = []
+        for (arg_nm, sh, dt), req_nm in zip(out_specs, req_names):
+            if not sh or any(d <= 0 for d in sh):
+                raise ValueError(f"custom_kernel {k_name!r} invalid output shape for {arg_nm!r}: {sh}")
+            if dt not in _VALID_DTYPES:
+                raise ValueError(f"custom_kernel {k_name!r} invalid output dtype for {arg_nm!r}: {dt!r}")
+            out_ir = self._fresh(f"{k_name}_{arg_nm}", req_nm)
+            fmt_val = dt if dt in _QUANT_FMTS else None
+            self._reg(TensorSpec(out_ir, sh, dtype=dt, role="act", fmt=fmt_val))
+            ir_outs.append(out_ir)
+
+        attrs: dict[str, Any] = {
+            "name": k_name,
+            "kernel": compiled_kernel,
+            "kernel_def": kernel_def,
+            "compile_kwargs": ckw,
+            "out_arg_names": tuple(nm for nm, _, _ in out_specs),
+        }
+        self.nodes.append(IRNode(op="custom_kernel", inputs=in_tuple, outputs=tuple(ir_outs), attrs=attrs))
+        return ir_outs[0] if len(ir_outs) == 1 else tuple(ir_outs)
 
     # --- Strict SSA Validator ---
 

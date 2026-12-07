@@ -31,7 +31,7 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
     # 0. Pure-NumPy import isolation check (import velta MUST NEVER import torch)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     iso = subprocess.run(
-        [sys.executable, "-c", "import sys, velta; assert 'torch' not in sys.modules; assert len(velta.CANONICAL_OPS) == 26"],
+        [sys.executable, "-c", "import sys, velta; assert 'torch' not in sys.modules; assert len(velta.CANONICAL_OPS) == 27; assert callable(velta.sanitize_compiled) and callable(velta.verify_kernel)"],
         capture_output=True, text=True, check=False, env=env,
     )
     assert iso.returncode == 0, f"Pure-NumPy import check failed: {iso.stderr}"
@@ -361,6 +361,90 @@ def test_profiler_sanitizer_and_verify_cli() -> None:
         Inst(op=Op.HALT),
     ]), cfg)
     assert not bad_sub.passed and len(bad_sub.findings) == 1 and bad_sub.findings[0].kind == "invalid_dim"
+
+    # 5f. sanitize_compiled on CompiledGraph, CompiledKernel, and duck-typed VeltaModule
+    from velta.sanitizer import sanitize_compiled
+    from velta.verify import verify_kernel
+
+    sc_cg = sanitize_compiled(cg, {"x": x_in})
+    assert sc_cg.passed and sc_cg.static_checked and sc_cg.dynamic_checked and sc_cg.bank_conflicts == 0
+    sc_cg_none = sanitize_compiled(cg)
+    assert sc_cg_none.passed and sc_cg_none.dynamic_checked
+
+    @velta.kernel
+    def _tools_add_silu(k: velta.KernelCtx) -> None:
+        d_x = k.arg("x", (1, 64), "bf16")
+        d_y = k.arg("y", (1, 64), "bf16", output=True)
+        d_b = k.const(np.full((1, 64), 0.25, dtype=np.float32), "bf16")
+        s_x = k.sram((1, 64), "bf16", bank=0)
+        s_b = k.sram((1, 64), "bf16", bank=1)
+        s_y = k.sram((1, 64), "bf16", bank=2)
+        k.load(s_x, d_x, slot=0)
+        k.load(s_b, d_b, slot=1)
+        k.wait_dma(mask=(1 << 0) | (1 << 1))
+        k.silu(s_x, s_y)
+        k.wait_comp()
+        k.add(s_y, s_b, s_y)
+        k.wait_comp()
+        k.store(d_y, s_y, slot=0)
+        k.wait_dma(mask=1 << 0)
+
+    ck_t = _tools_add_silu.compile(cfg=RTL_EXACT_CFG)
+    sc_ck = sanitize_compiled(ck_t, {"x": x_in})
+    assert sc_ck.passed and sc_ck.dynamic_checked and sc_ck.bank_conflicts == 0
+    sc_ck_zero = sanitize_compiled(ck_t)
+    assert sc_ck_zero.passed and sc_ck_zero.dynamic_checked
+
+    class _DuckVeltaModule:
+        def __init__(self, compiled_g: CompiledGraph) -> None:
+            self.compiled = compiled_g
+            self._input_names = tuple(compiled_g.fused_graph.inputs)
+
+    sc_vm = sanitize_compiled(_DuckVeltaModule(cg), (x_in,))
+    assert sc_vm.passed and sc_vm.dynamic_checked and sc_vm.bank_conflicts == 0
+
+    # 5g. verify_kernel on KernelDef & CompiledKernel with ref_fn (+ optional VELTA_VERILATOR_BIN)
+    def _ref_add_silu(x: np.ndarray) -> np.ndarray:
+        xf = x.astype(np.float32)
+        return xf / (1.0 + np.exp(-xf)) + 0.25
+
+    vbin_env = os.environ.get("VELTA_VERILATOR_BIN")
+    vbin_path = Path(vbin_env) if (vbin_env and Path(vbin_env).exists()) else None
+    vk_def = verify_kernel(_tools_add_silu, {"x": x_in}, ref_fn=_ref_add_silu, cfg=RTL_EXACT_CFG, verilator_bin=vbin_path)
+    assert vk_def.passed and vk_def.sanitizer_passed and vk_def.cosine > 0.999
+    assert vk_def.bank_conflicts_static == 0 and vk_def.bank_conflicts_runtime == 0
+    assert "[sim]" in vk_def.tags and "Velta Verify [PASS]" in vk_def.format_table()
+    if vbin_path is not None:
+        assert vk_def.max_ulp == 0 and "verilator" in vk_def.details
+
+    vk_ck = verify_kernel(ck_t, {"x": x_in}, ref_fn=_ref_add_silu)
+    assert vk_ck.passed and vk_ck.cosine > 0.999 and vk_ck.max_abs_err < 0.05
+
+    # 5h. Regression (Fix 4): faulty OOB CompiledKernel returns VerifyReport(passed=False, sanitizer_passed=False) cleanly
+    from velta.kernel import CompiledKernel
+
+    oob_insts = (
+        Inst(op=Op.DMA_LOAD, slot=0, fmt=0, sram_addr=0, dram_addr=ck_t.dram_used + 4096, size=128),
+        Inst(op=Op.WAIT, flags=WAIT_DMA, subop=1),
+        Inst(op=Op.HALT),
+    )
+    bad_ck = CompiledKernel(
+        name="faulty_oob_kernel",
+        program=encode_program(list(oob_insts)),
+        insts=oob_insts,
+        dram_used=ck_t.dram_used,
+        dram_images=ck_t.dram_images,
+        io_addrs=ck_t.io_addrs,
+        args=ck_t.args,
+        outputs=ck_t.outputs,
+        bank_proof=ck_t.bank_proof,
+        cfg=RTL_EXACT_CFG,
+        _inputs=ck_t._inputs,
+    )
+    vk_bad = verify_kernel(bad_ck, {"x": x_in}, ref_fn=_ref_add_silu, verilator_bin=vbin_path)
+    assert not vk_bad.passed and not vk_bad.sanitizer_passed
+    assert vk_bad.details["sanitizer_errors"] >= 1 and vk_bad.max_ulp is None
+    assert "Velta Verify [FAIL]" in vk_bad.format_table()
 
 
 def test_docs_snippets_runnable() -> None:
