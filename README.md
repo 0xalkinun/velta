@@ -64,7 +64,7 @@ velta sanitize --target cnn
 velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 ```
 
-> Note: `velta run` executes full models and requires `pip install "velta[torch]"` plus a locally cached HuggingFace snapshot (or local `.gguf` weights with tokenizer).
+> Note: `velta verify`/`profile`/`sanitize --target <preset>` and `velta run` require `pip install "velta[torch]"` (and `velta run` / `--target smollm` require a locally cached HuggingFace snapshot or local `.gguf` weights with tokenizer). `velta sanitize --target <program.vbin>` is pure-NumPy.
 
 ## Verified Numbers
 
@@ -73,7 +73,7 @@ velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 | Workload | Format | Provenance | Result |
 | :--- | :--- | :--- | :--- |
 | `SmolLM-135M` 30L decode (`EDGE_LPDDR5X_CFG`) | `MX4` + `MX8` | `[sim]` | `93.5%` DRAM BW util, `0` bank conflicts, exact next token (`" Paris"`) |
-| `SmolLM-135M` Layer 0 E2E (DDR4-2400) | `MX4` | `[verilator-axi4-ddr4]` | `3.12 GB/s` sustained, `0-ULP` hardware parity, `0` bank conflicts |
+| `SmolLM-135M` Layer 0 E2E (DDR4-2400) | `MX4` | `[verilator-axi4-ddr4]` | `3.30 GB/s` sustained, `0-ULP` hardware parity, `0` bank conflicts |
 | `Qwen3.5-2B` GatedDeltaNet + GQA (`FP32` state) | `MX4` / `MX8` | `[verilator-axi4]` | `0-ULP` output & `FP32`-state parity; PyTorch DeltaNet `MX8` `cos=0.9994` vs `FP32`, `0` bank conflicts |
 | `SigLIP` vision & `DiT` AdaLN-Zero blocks | `MX8` | `[verilator-axi4]` | `cos=0.99999` / `0.999995`, `0-ULP` parity, `0` bank conflicts |
 | `Whisper-small` encoder block (`velta verify`) | `MX8` | `[sim]` | `cos=0.99993`, sanitizer `PASS`, `0` bank conflicts |
