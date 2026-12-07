@@ -13,7 +13,7 @@ import numpy as np
 
 import velta
 from tests import ROOT
-from velta.compile import CompiledTransformer
+from velta.models import CompiledTransformer
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.weights import GGUFStore

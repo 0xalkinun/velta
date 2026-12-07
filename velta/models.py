@@ -8,7 +8,7 @@ zero host CPU fallback ops, and static 0-bank-conflict proofs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import numpy as np
 
@@ -162,6 +162,7 @@ class CompiledTransformer(_ModelCompilerMixin):
         self.n_h = int(self.mc["num_attention_heads"])
         self.n_kv = int(self.mc.get("num_key_value_heads", self.n_h))
         self.hd = int(self.mc.get("head_dim", self.d // self.n_h))
+        self.q_dim = self.n_h * self.hd
         self.kv_dim = self.n_kv * self.hd
         self.inter = int(self.mc["intermediate_size"])
         self.vocab = int(self.mc["vocab_size"])
@@ -174,9 +175,9 @@ class CompiledTransformer(_ModelCompilerMixin):
         if backend is None:
             safe_small_fmt = "bf16" if linear_fmt == "bf16" else ("mx8" if linear_fmt in ("mx4", "int4", "mx8") else linear_fmt)
             est_layer_w = (
-                self.d * _row_bytes(self.d, safe_small_fmt)
+                self.q_dim * _row_bytes(self.d, safe_small_fmt)
                 + 2 * self.kv_dim * _row_bytes(self.d, safe_small_fmt)
-                + self.d * _row_bytes(self.d, linear_fmt)
+                + self.d * _row_bytes(self.q_dim, linear_fmt)
                 + 2 * self.inter * _row_bytes(self.d, linear_fmt)
                 + self.d * _row_bytes(self.inter, linear_fmt)
                 + 2 * self.d * 2
@@ -287,10 +288,10 @@ class CompiledTransformer(_ModelCompilerMixin):
         for li, ly in enumerate(self.layers):
             n1 = g.weight(f"l{li}.norm1", (self.d,), dtype="bf16")
             n2 = g.weight(f"l{li}.norm2", (self.d,), dtype="bf16")
-            wq = g.weight(f"l{li}.q_proj", (self.d, self.d), dtype=ly.fmts["q_proj"], fmt=ly.fmts["q_proj"])
+            wq = g.weight(f"l{li}.q_proj", (self.q_dim, self.d), dtype=ly.fmts["q_proj"], fmt=ly.fmts["q_proj"])
             wk = g.weight(f"l{li}.k_proj", (self.kv_dim, self.d), dtype=ly.fmts["k_proj"], fmt=ly.fmts["k_proj"])
             wv = g.weight(f"l{li}.v_proj", (self.kv_dim, self.d), dtype=ly.fmts["v_proj"], fmt=ly.fmts["v_proj"])
-            wo = g.weight(f"l{li}.o_proj", (self.d, self.d), dtype=ly.fmts["o_proj"], fmt=ly.fmts["o_proj"])
+            wo = g.weight(f"l{li}.o_proj", (self.d, self.q_dim), dtype=ly.fmts["o_proj"], fmt=ly.fmts["o_proj"])
             ext[n1], ext[n2] = ly.norm1_dram, ly.norm2_dram
             ext[wq], ext[wk], ext[wv], ext[wo] = ly.q_dram, ly.k_dram, ly.v_dram, ly.o_dram
 
@@ -309,7 +310,7 @@ class CompiledTransformer(_ModelCompilerMixin):
                 n_heads=self.n_h, n_kv_heads=self.n_kv, head_dim=self.hd,
                 pos=pos, max_ctx=self.max_ctx, scale=scale,
             )
-            o = g.linear(g.view(attn, (1, self.d)), wo, fmt=ly.fmts["o_proj"])
+            o = g.linear(g.view(attn, (1, self.q_dim)), wo, fmt=ly.fmts["o_proj"])
             x = g.add(x, o)
 
             h2 = g.rmsnorm(x, n2, eps=eps)
@@ -355,6 +356,8 @@ class CompiledTransformer(_ModelCompilerMixin):
 
     def run_token_exec(self, token_id: int, pos: int) -> tuple[np.ndarray, ExecResult]:
         """Run one full decode step through the active VeltaBackend (sim / verilator-axi4 / fpga)."""
+        if isinstance(token_id, bool) or not (0 <= token_id < self.embed_table.shape[0]):
+            raise ValueError(f"token_id={token_id} out of range [0, {self.embed_table.shape[0]})")
         self.backend.write_bf16(self.x_dram, self.embed_table[token_id : token_id + 1])
         prog = self.compile_decode_step(pos)
         res = self.backend.execute(prog, self.dram_used_bytes)
@@ -385,6 +388,7 @@ class _LinearAttnAddr:
     gate_dram: int
     up_dram: int
     down_chunks_dram: list[int]  # K-chunks of [d, 2048]
+    conv_chunk_lens: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -534,12 +538,15 @@ class CompiledHybridModel(_ModelCompilerMixin):
             if self.layer_types[li] == "linear_attention":
                 cw = store.load(f"{lp}.linear_attn.conv1d.weight").reshape(self.lin_qkv_dim, self.conv_k)
                 conv_chunks: list[int] = []
+                conv_chunk_lens: list[int] = []
                 for c0 in range(0, self.lin_qkv_dim, self.conv_chunk):
                     chunk_w = cw[c0 : c0 + self.conv_chunk]
-                    # Contiguous [conv_w (2048, 4), conv_state (2048, 3)] in DRAM
-                    w_addr = self._write_bf16(chunk_w)
-                    self._alloc_dram(self.conv_chunk * (self.conv_k - 1) * 2)  # zero-init conv_state
+                    c_len = int(chunk_w.shape[0])
+                    # Single contiguous zero-initialized [conv_w (c_len, conv_k), conv_state (c_len, conv_k - 1)]
+                    packed_ws = np.concatenate([chunk_w.ravel(), np.zeros(c_len * (self.conv_k - 1), dtype=np.float32)])
+                    w_addr = self._write_bf16(packed_ws)
                     conv_chunks.append(w_addr)
+                    conv_chunk_lens.append(c_len)
                 neg_a = -np.exp(store.load(f"{lp}.linear_attn.A_log").astype(np.float32))
                 dt_b = store.load(f"{lp}.linear_attn.dt_bias")
                 rec_bytes = self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes
@@ -559,6 +566,7 @@ class CompiledHybridModel(_ModelCompilerMixin):
                     gate_dram=gate_d,
                     up_dram=up_d,
                     down_chunks_dram=down_chunks,
+                    conv_chunk_lens=conv_chunk_lens,
                 ))
             else:
                 # Reorder q_proj [n_h, 2*hd, d] -> separate q [n_h*hd, d] and gate [n_h*hd, d]
@@ -591,8 +599,8 @@ class CompiledHybridModel(_ModelCompilerMixin):
         """Zero all persistent conv states, recurrent DeltaNet states, and KV caches."""
         for la in self.layers:
             if isinstance(la, _LinearAttnAddr):
-                for cc in la.conv_chunks_dram:
-                    self.backend.write_dram(cc + self.conv_chunk * self.conv_k * 2, bytes(self.conv_chunk * (self.conv_k - 1) * 2))
+                for cc, c_len in zip(la.conv_chunks_dram, la.conv_chunk_lens):
+                    self.backend.write_dram(cc + c_len * self.conv_k * 2, bytes(c_len * (self.conv_k - 1) * 2))
                 self.backend.write_dram(la.rec_state_dram, bytes(self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes))
             else:
                 kv_b = self.n_kv * self.max_ctx * self.hd * 2
@@ -601,7 +609,8 @@ class CompiledHybridModel(_ModelCompilerMixin):
 
     def build_decode_graph(self, pos: int, *, compute_logits: bool | None = None) -> tuple[IRGraph, dict[str, int]]:
         """Build the canonical SSA IRGraph and external DRAM address map for hybrid decode step `pos`."""
-        assert 0 <= pos < self.max_ctx
+        if not (0 <= pos < self.max_ctx):
+            raise ValueError(f"pos={pos} out of range [0, {self.max_ctx})")
         g = IRGraph(f"hybrid_decode_pos{pos}")
         ext: dict[str, int] = {}
         eps = 10.0 ** (-self.eps_pow)
@@ -662,18 +671,18 @@ class CompiledHybridModel(_ModelCompilerMixin):
 
                 # 2. Causal depthwise short-conv + SiLU
                 conv_outs: list[str] = []
-                for ci, cc_dram in enumerate(la.conv_chunks_dram):
+                c0 = 0
+                for ci, (cc_dram, c_len) in enumerate(zip(la.conv_chunks_dram, la.conv_chunk_lens)):
                     c_st = g.state(
-                        f"l{li}.conv_{ci}", (self.conv_chunk, 2 * self.conv_k - 1),
+                        f"l{li}.conv_{ci}", (c_len, 2 * self.conv_k - 1),
                         dtype="bf16", layout="dram", external=True,
                     )
                     ext[c_st] = cc_dram
-                    x_ch = mixed_qkv if len(la.conv_chunks_dram) == 1 else g.slice(
-                        mixed_qkv, 1, ci * self.conv_chunk, (ci + 1) * self.conv_chunk
-                    )
+                    x_ch = mixed_qkv if len(la.conv_chunks_dram) == 1 else g.slice(mixed_qkv, 1, c0, c0 + c_len)
                     conv_outs.append(g.silu(g.conv_step(x_ch, c_st, k=self.conv_k)))
+                    c0 += c_len
 
-                if len(conv_outs) == 3 and self.conv_chunk == lin_d:
+                if len(conv_outs) == 3 and self.conv_chunk == lin_d and all(cl == lin_d for cl in la.conv_chunk_lens):
                     q_lin = g.view(conv_outs[0], (nh, kd))
                     k_lin = g.view(conv_outs[1], (nh, kd))
                     v_lin = g.view(conv_outs[2], (nh, vd))
@@ -827,6 +836,8 @@ class CompiledHybridModel(_ModelCompilerMixin):
 
     def decode_step(self, token_id: int, pos: int, *, compute_logits: bool | None = None) -> tuple[np.ndarray, ExecResult]:
         """Run one full hybrid decode step and return (logits or final_hidden, ExecResult)."""
+        if isinstance(token_id, bool) or not (0 <= token_id < self.embed_table.shape[0]):
+            raise ValueError(f"token_id={token_id} out of range [0, {self.embed_table.shape[0]})")
         self.backend.write_bf16(self.x_dram, self.embed_table[token_id : token_id + 1])
         run_head = self.include_lm_head if compute_logits is None else (self.include_lm_head and compute_logits)
         prog = self.build_step_program(pos, compute_logits=run_head)

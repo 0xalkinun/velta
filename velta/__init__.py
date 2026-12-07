@@ -25,7 +25,6 @@ from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig
 from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_kernel, verify_target
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 
-import velta.compile as _compile_compat  # noqa: F401  (keep velta.compile callable if submodule is imported later)
 
 __version__ = "0.1.0"
 

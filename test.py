@@ -33,6 +33,9 @@ _ORDER = (
     "test_velta_kernel_dsl", "test_composable_custom_kernel_in_irgraph",
     "test_native_libvelta_runtime", "test_profiler_sanitizer_and_verify_cli",
     "test_docs_snippets_runnable",
+    "test_vel28_slice1_compiler_and_model_regressions",
+    "test_vel28_slice1_torch_regressions",
+    "test_vel28_slice1_kernel_regressions",
 )
 
 

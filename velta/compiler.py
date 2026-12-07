@@ -78,7 +78,7 @@ def _weight_inputs(node: IRNode) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
-# A. Compile-Time 0-Bank-Conflict & Bounds Verifier (Sound for velta_sram.sv)
+# A. Compile-Time 0-Bank-Conflict & Bounds Verifier (Sound for 8-Bank Hardware SRAM)
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -194,6 +194,9 @@ def verify_program_zero_bank_conflicts(program: bytes | list[Inst], cfg: TileCon
                     live_comp.clear()
                 continue
             if op == Op.LOOP:
+                if inst.dim0 == 0:
+                    record(pc, op.name, "invalid_loop", (), f"LOOP count dim0=0 is invalid at pc={pc}")
+                    continue
                 if inst.dim0 > 1:
                     if not (0 <= inst.dst < pc):
                         record(pc, op.name, "invalid_loop", (), f"LOOP target dst={inst.dst} invalid for pc={pc}")
@@ -202,13 +205,20 @@ def verify_program_zero_bank_conflicts(program: bytes | list[Inst], cfg: TileCon
                         record(pc, op.name, "invalid_loop", (), f"LOOP nesting depth {loop_depth + 1} exceeds 4")
                         continue
                     seen_st = {snap(live_dma, live_comp)}
+                    converged = False
                     for _ in range(8):
                         if check_slice(inst.dst, pc, live_dma, live_comp, loop_depth + 1):
                             return True
                         st = snap(live_dma, live_comp)
                         if st in seen_st:
+                            converged = True
                             break
                         seen_st.add(st)
+                    if not converged:
+                        record(
+                            pc, op.name, "loop_non_convergent", (),
+                            f"LOOP at pc={pc} (dst={inst.dst}) did not reach bank-state fixpoint within 8 iterations",
+                        )
                 continue
             if op == Op.VEC_ELEMWISE and inst.dim0 * max(inst.dim1, 1) > 65535:
                 record(pc, op.name, "invalid_dim", (), f"VEC_ELEMWISE total_elem {inst.dim0}*{max(inst.dim1, 1)} exceeds 16-bit limit 65535")
@@ -223,7 +233,7 @@ def verify_program_zero_bank_conflicts(program: bytes | list[Inst], cfg: TileCon
                     max_sram_byte = max(max_sram_byte, addr + nbytes)
                     b_lo, b_hi = addr // bank_bytes, (addr + nbytes - 1) // bank_bytes
                     touched.update(range(b_lo, b_hi + 1))
-                    # velta_sram.sv 256-bit compute reads look 16B ahead into the next bank on the last 16B
+                    # Hardware 256-bit compute reads look 16B ahead into the next bank on the last 16B
                     if (not is_dma) and role in ("src0", "src1") and ((addr + nbytes - 1) % bank_bytes) >= bank_bytes - 16:
                         touched.add((b_hi + 1) % cfg.sram_banks)
 
@@ -407,24 +417,32 @@ def pass_fuse_and_quantize(
     for dt in dead_tensors:
         new_tensors.pop(dt, None)
 
+    def _in_place_liveness(cur_nodes: list[IRNode]) -> tuple[set[str], dict[str, int]]:
+        v_aliased = {
+            t for nd in cur_nodes
+            if nd.op == "copy" and nd.attrs.get("mode") == "view"
+            for t in (*nd.inputs, *nd.outputs)
+        }
+        reusable = {
+            st for st, lay in graph.states.items()
+            if lay == "dram"
+            and st in graph.state_updates
+            and graph.state_updates[st] != st
+            and st not in graph.outputs
+            and st not in v_aliased
+            and not any(u == st for ost, u in graph.state_updates.items() if ost != st)
+        }
+        prot = set(graph.inputs) | graph_outs | (set(graph.states.keys()) - reusable) | v_aliased
+        luse: dict[str, int] = {out: len(cur_nodes) for out in graph_outs}
+        for idx_n, nd in enumerate(cur_nodes):
+            for inp in nd.inputs:
+                luse[inp] = max(luse.get(inp, -1), idx_n)
+        return prot, luse
+
     # 4. FP32 matmul + add -> in-place MM_ACCUMULATE fusion (eliminates outer-product buffer & ADD)
-    view_aliased_s2 = {t for nd in nodes_s2 if nd.op == "copy" and nd.attrs.get("mode") == "view" for t in (*nd.inputs, *nd.outputs)}
-    reusable_dram_states = {
-        st for st, lay in graph.states.items()
-        if lay == "dram"
-        and st in graph.state_updates
-        and graph.state_updates[st] != st
-        and st not in graph.outputs
-        and st not in view_aliased_s2
-        and not any(u == st for ost, u in graph.state_updates.items() if ost != st)
-    }
-    protected_s2 = set(graph.inputs) | graph_outs | (set(graph.states.keys()) - reusable_dram_states) | view_aliased_s2
+    protected_s2, last_use_s2 = _in_place_liveness(nodes_s2)
     uses3 = _uses_map(nodes_s2)
     def_by3 = {n.outputs[0]: i for i, n in enumerate(nodes_s2) if n.outputs}
-    last_use_s2: dict[str, int] = {out: len(nodes_s2) for out in graph_outs}
-    for i, node in enumerate(nodes_s2):
-        for inp in node.inputs:
-            last_use_s2[inp] = max(last_use_s2.get(inp, -1), i)
     consumed3: set[int] = set()
     repl3: dict[int, IRNode] = {}
     dead_s3: set[str] = set()
@@ -485,21 +503,7 @@ def pass_fuse_and_quantize(
         new_tensors.pop(dt, None)
 
     # 5. RMSNorm prefetch_next hint & dead-operand elementwise in_place_dst hint
-    view_aliased = {t for nd in nodes_s3 if nd.op == "copy" and nd.attrs.get("mode") == "view" for t in (*nd.inputs, *nd.outputs)}
-    reusable_states = {
-        st for st, lay in graph.states.items()
-        if lay == "dram"
-        and st in graph.state_updates
-        and graph.state_updates[st] != st
-        and st not in graph.outputs
-        and st not in view_aliased
-        and not any(u == st for ost, u in graph.state_updates.items() if ost != st)
-    }
-    protected = set(graph.inputs) | graph_outs | (set(graph.states.keys()) - reusable_states) | view_aliased
-    last_use: dict[str, int] = {out: len(nodes_s3) for out in graph_outs}
-    for i, node in enumerate(nodes_s3):
-        for inp in node.inputs:
-            last_use[inp] = max(last_use.get(inp, -1), i)
+    protected, last_use = _in_place_liveness(nodes_s3)
 
     _IP_EW_OPS = ("add", "sub", "mul", "scale", "silu", "gelu", "relu", "sigmoid", "exp")
     final_nodes: list[IRNode] = []
@@ -687,6 +691,17 @@ def _decode_k_tile(k: int, fmt: str, sram_plan: SRAMPlan) -> int:
     return min(k, 4095, max_slot_k)
 
 
+def _clamp_tiled2d_mk(
+    m: int, k: int, fmt: str, sram_plan: SRAMPlan, m_tile: int, k_tile: int,
+) -> tuple[int, int]:
+    """Clamp 2D tiled GEMM (m_tile, k_tile) consistently to ISA limits and weight slot capacity."""
+    kt = min(k, k_tile, _decode_k_tile(k, fmt, sram_plan))
+    if fmt in ("mx4", "int4", "mx8", "int8") and k > kt and kt % GROUP_SIZE != 0:
+        raise ValueError(f"k_tile={k_tile} must be a multiple of GROUP_SIZE={GROUP_SIZE} for quantized fmt={fmt!r}")
+    mt = min(m, m_tile, 65535)
+    return mt, kt
+
+
 def _clamp_decode_nt(
     m: int, n: int, kt: int, fmt: str, sram_plan: SRAMPlan, n_tile: int, bank: int, act_limit: int,
     *, k_chunked: bool, out_is_dram: bool,
@@ -778,9 +793,7 @@ def _tiled_scratch_reqs(
                 reqs.append(("a_tile", m * kt * 2))
             return reqs
         return [("out_tile", m * nt * 2)] if out_is_dram else []
-    if fmt in ("mx4", "int4", "mx8", "int8") and k > kt0 and kt0 % GROUP_SIZE != 0:
-        raise ValueError(f"k_tile={kt0} must be a multiple of GROUP_SIZE={GROUP_SIZE} for quantized fmt={fmt!r}")
-    mt, kt = min(m, mt0), min(k, kt0)
+    mt, kt = _clamp_tiled2d_mk(m, k, fmt, sram_plan, mt0, kt0)
     nt = min(n, nt0, max(1, min(4095, sram_plan.w_slot_bytes // _row_bytes(kt, fmt))))
     if k > kt:
         return [("a_tile", mt * kt * 2), ("acc", mt * nt * 4)]
@@ -799,8 +812,13 @@ def _node_scratch_reqs(
         y_is_dram = node.outputs[0] in dram_only
         reqs = [("gate", m * inter * 2), ("up", m * inter * 2)]
         if m > 4:
-            mt, kt, nt = min(m, m_t), min(max(d, inter), k_t), min(max(d, inter, out_dim), n_t)
-            reqs.extend([("a_tile", mt * kt * 2), ("acc", mt * nt * 4)])
+            mt = min(m, m_t, 65535)
+            max_kt = max(
+                _clamp_tiled2d_mk(m, graph.tensors[wn].shape[1], node.attrs.get(fk) or graph.tensors[wn].fmt or graph.tensors[wn].dtype, sp, m_t, k_t)[1]
+                for wn, fk in ((node.inputs[1], "fmt_gate"), (node.inputs[2], "fmt_up"), (node.inputs[3], "fmt_down"))
+            )
+            nt = min(max(d, inter, out_dim), n_t, 4095)
+            reqs.extend([("a_tile", mt * max_kt * 2), ("acc", mt * nt * 4)])
         else:
             max_acc, max_a, out_tile_sz = 0, 0, 0
             for w_name, fmt_k in (
@@ -880,7 +898,7 @@ def _node_scratch_reqs(
         bc = node.attrs["bcast"]
         if bc["kind"] in ("row_scalar", "scalar"):
             small_sp = graph.tensors[node.inputs[0 if bc.get("swap") else 1]]
-            n_sc = int(bc["n"]) if bc["kind"] == "row_scalar" else min(graph.tensors[node.outputs[0]].numel, 4096)
+            n_sc = min(int(bc["n"]), 4096) if bc["kind"] == "row_scalar" else min(graph.tensors[node.outputs[0]].numel, 4096)
             return [("bcast_ones", n_sc * 2), ("bcast_tmp", n_sc * _elem_bytes(small_sp.dtype))]
     return []
 
@@ -1877,7 +1895,7 @@ def _emit_ew(prog: list[Inst], subop: VecOp, *, dst: int, src0: int, src1: int =
     off = 0
     while off < n_elem:
         rem = n_elem - off
-        # Keep d0 * d1 <= 65535 (velta_vec.sv 16-bit total_elem) and d1 <= 4095 (12-bit ISA field)
+        # Keep d0 * d1 <= 65535 (hardware 16-bit vector total_elem) and d1 <= 4095 (12-bit ISA field)
         d0, d1 = (1, rem) if rem <= 4095 else (min(63, rem // 1024), 1024)
         s1_a = src1 if subop == VecOp.SCALE else (src1 + off * b1)
         prog.append(Inst(op=Op.VEC_ELEMWISE, flags=flags, subop=int(subop), dst=dst + off * bd, src0=src0 + off * b0, src1=s1_a, dim0=d0, dim1=d1))
@@ -1989,7 +2007,7 @@ class _Pass3Lowerer:
     def _tiled_first_chunk(self, w_name: str) -> tuple[int, int, str]:
         ws = self.fused.tensors[w_name]
         n, k, fmt = ws.shape[0], ws.shape[1], (ws.fmt or ws.dtype)
-        kt_e = min(k, self.k_tile)
+        _, kt_e = _clamp_tiled2d_mk(1, k, fmt, self.sram_alloc.sram_plan, self.m_tile, self.k_tile)
         nt_e = self.sched._clamp_n_tile(n, kt_e, fmt, self.n_tile)
         return (*self._get_w_tiled(w_name, nt_e, kt_e)[(0, 0)], fmt)
 
@@ -2081,6 +2099,8 @@ class _Pass3Lowerer:
                 self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
 
         max_ones_n = 0
+        max_conv_zero = 0
+        self.conv_zero_dram = 0
         for node in fused.nodes:
             if node.op in _LIN_LIKE_OPS and _tensor_m_k(fused.tensors[node.inputs[0]])[0] <= 4:
                 for wn in _weight_inputs(node):
@@ -2091,14 +2111,25 @@ class _Pass3Lowerer:
             elif node.op == "gather_linear":
                 for wn in _weight_inputs(node):
                     self._get_w_row(wn)
+            elif node.op == "conv2d":
+                y_c = fused.tensors[node.outputs[0]]
+                kh_c, kw_c, cin_c = int(node.attrs["kh"]), int(node.attrs["kw"]), int(node.attrs["cin"])
+                ph_c, pw_c = int(node.attrs.get("pad_h", 0)), int(node.attrs.get("pad_w", 0))
+                k_raw_c = int(node.attrs.get("k_raw", kh_c * kw_c * cin_c))
+                k_pad_c = int(node.attrs.get("k_pad", fused.tensors[node.inputs[1]].shape[1]))
+                if k_pad_c > k_raw_c or ph_c > 0 or pw_c > 0:
+                    _, _, mc_c = _conv2d_spatial_tile(y_c.shape[0], y_c.shape[1], k_pad_c, self.cfg.sram_bank_bytes, self._act_limit())
+                    max_conv_zero = max(max_conv_zero, mc_c * k_pad_c * 2)
             elif node.op in ("add", "sub") and "bcast" in node.attrs:
                 bc = node.attrs["bcast"]
                 if bc["kind"] == "row_scalar":
-                    max_ones_n = max(max_ones_n, int(bc["n"]))
+                    max_ones_n = max(max_ones_n, min(int(bc["n"]), 4096))
                 elif bc["kind"] == "scalar":
                     max_ones_n = max(max_ones_n, min(fused.tensors[node.outputs[0]].numel, 4096))
         if max_ones_n > 0:
             self.bcast_ones_dram = self._dalloc(max_ones_n * 2, _encode_typed(np.ones(max_ones_n, dtype=np.float32), "bf16"))
+        if max_conv_zero > 0:
+            self.conv_zero_dram = self._dalloc(max_conv_zero, bytes(max_conv_zero))
         for name in sorted(self.sram_alloc.spill_tensors):
             self.spill_dram[name] = self._dalloc(fused.tensors[name].nbytes)
         if self.fa is not None:
@@ -2136,8 +2167,11 @@ class _Pass3Lowerer:
                 _, gk = _tensor_m_k(self.fused.tensors[gx])
                 gn_out = int(nj.attrs["n_out"])
                 gwd, gfmt, _, _ = self._get_w_row(gw_tab)
+                grb = _row_bytes(gk, gfmt)
+                if not (1 <= gk <= 4095 and 1 <= grb <= 4095):
+                    return None
                 gnt = self.sched._clamp_n_tile(gn_out, gk, gfmt, self.n_tile)
-                return (gwd, int(FMT_TO_CODE[gfmt]), min(gnt, gn_out), _row_bytes(gk, gfmt), self.offsets[gidx])
+                return (gwd, int(FMT_TO_CODE[gfmt]), min(gnt, gn_out), grb, self.offsets[gidx])
             if nj.op not in _LIN_LIKE_OPS:
                 return None
             m, w0 = _tensor_m_k(self.fused.tensors[nj.inputs[0]])[0], _weight_inputs(nj)[0]
@@ -2297,8 +2331,13 @@ class _Pass3Lowerer:
             wd, _, _, _ = self._get_w_row(w_name)
             rbytes = _row_bytes(k, fmt)
             if sched._prefetched is not None:
-                cur_slot, cur_buf = sched._prefetched
+                cur_slot, cur_buf, pf_dram, pf_tn, pf_k, pf_fmt = sched._prefetched
                 sched._prefetched = None
+                exp_pf = (wd + n_tiles[0][0] * rbytes, n_tiles[0][1], k, fmt)
+                if (pf_dram, pf_tn, pf_k, pf_fmt) != exp_pf:
+                    raise ValueError(
+                        f"Prefetched tile mismatch in decode stream: got {(pf_dram, pf_tn, pf_k, pf_fmt)}, expected {exp_pf}"
+                    )
             else:
                 cur_slot, cur_buf = sched._issue_load(wd + n_tiles[0][0] * rbytes, n_tiles[0][1] * rbytes, fmt)
             for ti, (n0, tn) in enumerate(n_tiles):
@@ -2309,7 +2348,8 @@ class _Pass3Lowerer:
                 elif next_prefetch is not None:
                     nd, nn, nk, nf, nnt = next_prefetch
                     t0 = sched._clamp_n_tile(nn, nk, nf, nnt)
-                    sched._prefetched = sched._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
+                    pslot, pbuf = sched._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
+                    sched._prefetched = (pslot, pbuf, nd, t0, nk, nf)
                     nxt_slot, nxt_buf = -1, -1
                 else:
                     nxt_slot, nxt_buf = -1, -1
@@ -2324,19 +2364,7 @@ class _Pass3Lowerer:
                 if act_op is not None:
                     _emit_ew(prog, act_op, dst=s_out, src0=s_out, n_elem=m * tn)
                     prog.append(wait_comp())
-                if m == 1:
-                    prog.append(
-                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=s_out, dram_addr=dst_dram + n0 * 2, size=tn * 2)
-                    )
-                else:
-                    for r in range(m):
-                        prog.append(
-                            Inst(
-                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
-                                sram_addr=s_out + r * tn * 2, dram_addr=dst_dram + (r * n + n0) * 2, size=tn * 2,
-                            )
-                        )
-                prog.append(wait_dma(1 << 2))
+                self._emit_dram_store_2d(sram_addr=s_out, dram_addr=dst_dram, tm=m, tn=tn, n_full=n, n0=n0)
                 cur_slot, cur_buf = nxt_slot, nxt_buf
             return
 
@@ -2372,19 +2400,7 @@ class _Pass3Lowerer:
                 _emit_ew(prog, act_op, dst=s_acc, src0=s_acc, n_elem=m * tn)
                 prog.append(wait_comp())
             if dst_dram is not None:
-                if m == 1:
-                    prog.append(
-                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=s_acc, dram_addr=dst_dram + n0 * 2, size=tn * 2)
-                    )
-                else:
-                    for r in range(m):
-                        prog.append(
-                            Inst(
-                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
-                                sram_addr=s_acc + r * tn * 2, dram_addr=dst_dram + (r * n + n0) * 2, size=tn * 2,
-                            )
-                        )
-                prog.append(wait_dma(1 << 2))
+                self._emit_dram_store_2d(sram_addr=s_acc, dram_addr=dst_dram, tm=m, tn=tn, n_full=n, n0=n0)
             else:
                 assert dst_sram is not None
                 if m == 1:
@@ -2394,6 +2410,26 @@ class _Pass3Lowerer:
                         _emit_ew(prog, VecOp.COPY, dst=dst_sram + (r * n + n0) * 2, src0=s_acc + r * tn * 2, n_elem=tn)
                 prog.append(wait_comp())
 
+    def _emit_dram_store_2d(
+        self, *, sram_addr: int, dram_addr: int, tm: int, tn: int, n_full: int, m0: int = 0, n0: int = 0,
+    ) -> None:
+        if tm == 1 or n_full == tn:
+            self.prog.append(
+                Inst(
+                    op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
+                    sram_addr=sram_addr, dram_addr=dram_addr + (m0 * n_full + n0) * 2, size=tm * tn * 2,
+                )
+            )
+        else:
+            for r in range(tm):
+                self.prog.append(
+                    Inst(
+                        op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
+                        sram_addr=sram_addr + r * tn * 2, dram_addr=dram_addr + ((m0 + r) * n_full + n0) * 2, size=tn * 2,
+                    )
+                )
+        self.prog.append(wait_dma(1 << 2))
+
     def _emit_tiled_2d(
         self, *, dst_sram: int | None, src_sram: int, tile_w_dram: dict[tuple[int, int], tuple[int, int]],
         m: int, n: int, k: int, fmt: str, nt: int, kt: int,
@@ -2402,12 +2438,13 @@ class _Pass3Lowerer:
     ) -> None:
         op, base_flags = _matmul_op_and_flags(fmt)
         prog, sched = self.prog, self.sched
-        mt, k_steps = min(m, self.m_tile), list(range(0, k, kt))
+        mt, _ = _clamp_tiled2d_mk(m, k, fmt, self.sram_alloc.sram_plan, self.m_tile, kt)
+        k_steps = list(range(0, k, kt))
         act_op = _EW_MAP[act] if act is not None else None
         direct_dst = (dst_dram is None) and (len(k_steps) == 1) and (n == nt) and (m == mt)
         mn_tiles = [(m0, min(mt, m - m0), n0, min(nt, n - n0)) for m0 in range(0, m, mt) for n0 in range(0, n, nt)]
         if sched._prefetched is not None:
-            cur_slot, cur_buf = sched._prefetched
+            cur_slot, cur_buf = sched._prefetched[:2]
             sched._prefetched = None
         else:
             cur_slot, cur_buf = sched._issue_load(*tile_w_dram[(mn_tiles[0][2], k_steps[0])], fmt)
@@ -2430,7 +2467,7 @@ class _Pass3Lowerer:
                     nxt_slot, nxt_buf = sched._issue_load(*tile_w_dram[(mn_tiles[ti + 1][2], k_steps[0])], fmt)
                 elif next_prefetch is not None:
                     nxt_slot, nxt_buf = sched._issue_load(*next_prefetch)
-                    sched._prefetched = (nxt_slot, nxt_buf)
+                    sched._prefetched = (nxt_slot, nxt_buf, next_prefetch[0], next_prefetch[1], 0, next_prefetch[2])
                 else:
                     nxt_slot, nxt_buf = -1, -1
                 flags = base_flags | (MM_ACCUMULATE if ki > 0 else 0) | (MM_OUT_FP32 if ki < len(k_steps) - 1 else 0)
@@ -2445,19 +2482,7 @@ class _Pass3Lowerer:
                 _emit_ew(prog, act_op, dst=out_buf, src0=out_buf, n_elem=tm * tn)
                 prog.append(wait_comp())
             if dst_dram is not None:
-                if n == tn:
-                    prog.append(
-                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=out_buf, dram_addr=dst_dram + m0 * n * 2, size=tm * tn * 2)
-                    )
-                else:
-                    for r in range(tm):
-                        prog.append(
-                            Inst(
-                                op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt,
-                                sram_addr=out_buf + r * tn * 2, dram_addr=dst_dram + ((m0 + r) * n + n0) * 2, size=tn * 2,
-                            )
-                        )
-                prog.append(wait_dma(1 << 2))
+                self._emit_dram_store_2d(sram_addr=out_buf, dram_addr=dst_dram, tm=tm, tn=tn, n_full=n, m0=m0, n0=n0)
             elif not direct_dst:
                 assert dst_sram is not None
                 if n == tn:
@@ -2507,9 +2532,7 @@ class _Pass3Lowerer:
         else:
             if self.prefetch_kind != "tiled2d":
                 self._flush_prefetch()
-            if fmt in ("mx4", "int4", "mx8", "int8") and k > self.k_tile and self.k_tile % GROUP_SIZE != 0:
-                raise ValueError(f"k_tile={self.k_tile} must be a multiple of GROUP_SIZE={GROUP_SIZE} for quantized fmt={fmt!r}")
-            kt_e = min(k, self.k_tile)
+            _, kt_e = _clamp_tiled2d_mk(m, k, fmt, self.sram_alloc.sram_plan, self.m_tile, self.k_tile)
             nt_e = self.sched._clamp_n_tile(n, kt_e, fmt, self.n_tile)
             self._emit_tiled_2d(
                 dst_sram=dst_s, src_sram=src_s, tile_w_dram=self._get_w_tiled(w_name, nt_e, kt_e),
@@ -2518,9 +2541,24 @@ class _Pass3Lowerer:
             )
             self.prefetch_kind = "tiled2d" if self.sched._prefetched is not None else None
 
-    def _emit_rmsnorm_inst(self, dst_s: int, x_s: int, w_s: int, rows: int, cols: int, eps: float) -> None:
+    def _emit_rmsnorm_inst(
+        self, dst_s: int, x_s: int, w_s: int, rows: int, cols: int, eps: float,
+        *, x_dtype: str = "bf16", w_dtype: str = "bf16", y_dtype: str = "bf16",
+    ) -> None:
+        if x_dtype != "bf16" or w_dtype != "bf16" or y_dtype != "bf16":
+            raise ValueError(
+                f"VEC_REDUCE (rmsnorm) requires bf16 operands (got x={x_dtype!r}, w={w_dtype!r}, y={y_dtype!r})"
+            )
+        if not (1 <= cols <= 4095):
+            raise ValueError(f"VEC_REDUCE (rmsnorm) reduction width cols={cols} exceeds 12-bit ISA limit [1, 4095]")
         eps_pow = max(1, min(8, round(-math.log10(max(float(eps), 1e-12)))))
-        self.prog.extend([Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=dst_s, src0=x_s, src1=w_s, dim0=rows, dim1=cols, dim2=eps_pow), wait_comp()])
+        for r0 in range(0, rows, 65535):
+            tr = min(65535, rows - r0)
+            off = r0 * cols * 2
+            self.prog.extend([
+                Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=dst_s + off, src0=x_s + off, src1=w_s, dim0=tr, dim1=cols, dim2=eps_pow),
+                wait_comp(),
+            ])
 
     # --- Op-family ISA emitters ---
 
@@ -2584,9 +2622,14 @@ class _Pass3Lowerer:
                         self.sched.prefetch_first_tile(wd_r, nr, kr, fmt_r, self.n_tile)
                         self.prefetch_kind = "decode"
                 else:
-                    self.sched._prefetched = self.sched._issue_load(*self._tiled_first_chunk(w))
+                    fc_d, fc_nb, fc_fmt = self._tiled_first_chunk(w)
+                    psl, pbf = self.sched._issue_load(fc_d, fc_nb, fc_fmt)
+                    self.sched._prefetched = (psl, pbf, fc_d, fc_nb, 0, fc_fmt)
                     self.prefetch_kind = "tiled2d"
-            self._emit_rmsnorm_inst(s_norm, addr(x), addr(nw), m, k, float(node.attrs.get("eps", 1e-5)))
+            self._emit_rmsnorm_inst(
+                s_norm, addr(x), addr(nw), m, k, float(node.attrs.get("eps", 1e-5)),
+                x_dtype=self.fused.tensors[x].dtype, w_dtype=self.fused.tensors[nw].dtype,
+            )
             self._lower_lin(
                 s_norm, y_sram, w, m,
                 lookahead=self._next_prefetch(i, "decode") if m <= 4 else None,
@@ -2865,7 +2908,7 @@ class _Pass3Lowerer:
                 x_dram = self._dalloc(self.fused.tensors[x].nbytes)
                 prog.extend([Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=self._addr(i, x), dram_addr=x_dram, size=self.fused.tensors[x].nbytes), wait_dma(1 << 2)])
             need_zero = k_pad > k_raw or ph > 0 or pw > 0
-            z_dram = self._dalloc(m_chunk * k_pad * 2, bytes(m_chunk * k_pad * 2)) if need_zero else 0
+            z_dram = self.conv_zero_dram if need_zero else 0
             y_in_dram = y in self.sram_alloc.dram_only
             y_dram = self._dram_addr_of(y) if y_in_dram else 0
             s_y_full = 0 if y_in_dram else self._addr(i, y)
@@ -2942,10 +2985,16 @@ class _Pass3Lowerer:
         x, w_tab, idx_t = node.inputs
         y = node.outputs[0]
         m, k = _tensor_m_k(self.fused.tensors[x])
+        if not (1 <= k <= 4095):
+            raise ValueError(f"gather_linear K={k} exceeds 12-bit ISA matmul dim2 limit [1, 4095]")
         n_out = int(node.attrs["n_out"])
         w_dram, fmt, _, _ = self._get_w_row(w_tab)
         mm_op, mm_fl = _matmul_op_and_flags(fmt)
         row_b, fmt_c, s_idx = _row_bytes(k, fmt), int(FMT_TO_CODE[fmt]), self._addr(i, idx_t)
+        if not (1 <= row_b <= 4095):
+            raise ValueError(
+                f"gather_linear row size {row_b}B (K={k}, fmt={fmt!r}) exceeds 12-bit DMA_GATHER row-byte limit [1, 4095]"
+            )
         nt_e = self.sched._clamp_n_tile(n_out, k, fmt, self.n_tile)
         tiles = [(n0, min(nt_e, n_out - n0)) for n0 in range(0, n_out, nt_e)]
 
@@ -2957,7 +3006,7 @@ class _Pass3Lowerer:
             return sl, buf
 
         if self.sched._prefetched is not None:
-            cur_sl, cur_buf = self.sched._prefetched
+            cur_sl, cur_buf = self.sched._prefetched[:2]
             self.sched._prefetched, self.prefetch_kind = None, None
         else:
             cur_sl, cur_buf = _gather_raw(w_dram, fmt_c, tiles[0][1], row_b, s_idx + tiles[0][0] * 4)
@@ -2968,7 +3017,7 @@ class _Pass3Lowerer:
                 nxt_sl, nxt_buf = _gather_raw(w_dram, fmt_c, tiles[ti + 1][1], row_b, s_idx + tiles[ti + 1][0] * 4)
             elif ngp is not None:
                 nxt_sl, nxt_buf = _gather_raw(*ngp)
-                self.sched._prefetched, self.prefetch_kind = (nxt_sl, nxt_buf), "gather"
+                self.sched._prefetched, self.prefetch_kind = (nxt_sl, nxt_buf, ngp[0], ngp[2], 0, "gather"), "gather"
             else:
                 nxt_sl, nxt_buf = -1, -1
             for r in range(m):
@@ -3074,7 +3123,8 @@ class _Pass3Lowerer:
 
         s_ones, s_tmp = self._sc(i, "bcast_ones"), self._sc(i, "bcast_tmp")
         assert s_ones is not None and s_tmp is not None
-        chunk = int(bc["n"]) if kind == "row_scalar" else min(spy.numel, 4096)
+        row_n = int(bc["n"]) if kind == "row_scalar" else spy.numel
+        chunk = min(row_n, 4096)
         self.prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_ones, dram_addr=self.bcast_ones_dram, size=chunk * 2), wait_dma(1 << 2)])
         exp_fl = _vec_fp32_flags("bf16", dt_sm, dt_sm)
 
@@ -3085,7 +3135,9 @@ class _Pass3Lowerer:
             for r in range(int(bc["m"])):
                 _emit_ew(self.prog, VecOp.SCALE, dst=s_tmp, src0=s_ones, src1=a_sm + r * b_sm, n_elem=chunk, flags=exp_fl)
                 self.prog.append(wait_comp())
-                _ew_swapped(ad + r * chunk * bd, a_big + r * chunk * b_big, chunk)
+                base_d, base_big = ad + r * row_n * bd, a_big + r * row_n * b_big
+                for off in range(0, row_n, chunk):
+                    _ew_swapped(base_d + off * bd, base_big + off * b_big, min(chunk, row_n - off))
                 self.prog.append(wait_comp())
         else:
             _emit_ew(self.prog, VecOp.SCALE, dst=s_tmp, src0=s_ones, src1=a_sm, n_elem=chunk, flags=exp_fl)
@@ -3107,11 +3159,27 @@ class _Pass3Lowerer:
                 elif rows > 4:
                     npf2 = self._next_prefetch(i, "tiled2d")
                     if npf2 is not None:
-                        self.sched._prefetched = self.sched._issue_load(*npf2)
+                        psl, pbf = self.sched._issue_load(*npf2)
+                        self.sched._prefetched = (psl, pbf, npf2[0], npf2[1], 0, npf2[2])
                         self.prefetch_kind = "tiled2d"
-            self._emit_rmsnorm_inst(self._addr(i, y), self._addr(i, x), self._addr(i, node.inputs[1]), rows, cols, float(node.attrs.get("eps", 1e-5)))
+            self._emit_rmsnorm_inst(
+                self._addr(i, y), self._addr(i, x), self._addr(i, node.inputs[1]), rows, cols, float(node.attrs.get("eps", 1e-5)),
+                x_dtype=self.fused.tensors[x].dtype, w_dtype=self.fused.tensors[node.inputs[1]].dtype, y_dtype=self.fused.tensors[y].dtype,
+            )
         else:
-            self.prog.extend([Inst(op=Op.VEC_REDUCE, subop=_RED_MAP[op], dst=self._addr(i, y), src0=self._addr(i, x), dim0=rows, dim1=cols), wait_comp()])
+            x_dt, y_dt = self.fused.tensors[x].dtype, self.fused.tensors[y].dtype
+            if x_dt != "bf16" or y_dt != "bf16":
+                raise ValueError(f"VEC_REDUCE ({op}) requires bf16 operands (got x={x_dt!r}, y={y_dt!r})")
+            if not (1 <= cols <= 4095):
+                raise ValueError(f"VEC_REDUCE ({op}) reduction width cols={cols} exceeds 12-bit ISA limit [1, 4095]")
+            dst_row_b = cols * 2 if op == "softmax" else 2
+            src_a, dst_a = self._addr(i, x), self._addr(i, y)
+            for r0 in range(0, rows, 65535):
+                tr = min(65535, rows - r0)
+                self.prog.extend([
+                    Inst(op=Op.VEC_REDUCE, subop=_RED_MAP[op], dst=dst_a + r0 * dst_row_b, src0=src_a + r0 * cols * 2, dim0=tr, dim1=cols),
+                    wait_comp(),
+                ])
 
     def _emit_attn(self, i: int, node: IRNode) -> None:
         s_sc = self._sc(i, "scale")
@@ -3181,6 +3249,7 @@ class _Pass3Lowerer:
                 pos=int(node.attrs["pos"]), max_ctx=int(node.attrs["max_ctx"]), store_kv=bool(node.attrs.get("store_kv", True)),
             )
         else:  # paged_attn
+            self._flush_prefetch()
             self.prog.extend([Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_sc, dram_addr=sc_d, size=2), wait_dma(1 << 2)])
             q, kp, vp, pidx = node.inputs
             hd, sl = int(node.attrs["hd"]), int(node.attrs["seq_len"])
@@ -3191,8 +3260,10 @@ class _Pass3Lowerer:
                 Inst(op=Op.DMA_GATHER, slot=3, fmt=self.bf16_fmt, sram_addr=s_v, dram_addr=self.tensor_dram[vp], size=_pack_dma_2d_size(sl, hd * 2, "paged_attn DMA_GATHER"), stride=self._addr(i, pidx)),
                 wait_dma((1 << 2) | (1 << 3)),
                 Inst(op=Op.MATMUL_BF16, dst=s_scv, src0=self._addr(i, q), src1=s_k, dim0=1, dim1=sl, dim2=hd),
+                wait_comp(),
                 Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=s_scv, src0=s_scv, src1=s_sc, dim0=1, dim1=sl),
                 Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=s_scv, src0=s_scv, dim0=1, dim1=sl),
+                wait_comp(),
                 Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=self._addr(i, node.outputs[0]), src0=s_scv, src1=s_v, dim0=1, dim1=hd, dim2=sl),
                 wait_comp(),
             ])

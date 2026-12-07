@@ -9,7 +9,6 @@ from typing import Any
 import numpy as np
 
 from velta.quant import BLOCK_NBYTES, GROUP_SIZE, QuantTensor
-from .weights import GGUFStore, SafetensorsStore, resolve_model_path  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -115,11 +114,6 @@ def _resolve_broadcast(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[in
                     "n": int(math.prod(out[hi + 1 :])),
                     "swap": swap,
                 }
-    else:
-        if len(a) == len(b) + 1 and a[:-1] == b:
-            return a, {"kind": "row_scalar", "m": nb, "n": a[-1], "swap": False}
-        if len(b) == len(a) + 1 and b[:-1] == a:
-            return b, {"kind": "row_scalar", "m": na, "n": b[-1], "swap": True}
     raise ValueError(f"Unsupported broadcast shapes: {a} vs {b}")
 
 
@@ -296,7 +290,11 @@ class IRGraph:
         xs, ws, idx_s = self._spec(x), self._spec(w_table), self._spec(indices)
         if len(ws.shape) != 2 or xs.shape[-1] != ws.shape[1] or len(idx_s.shape) != 1:
             raise ValueError(f"gather_linear shape mismatch: x={xs.shape}, w={ws.shape}, idx={idx_s.shape}")
+        if idx_s.dtype != "u32":
+            raise ValueError(f"gather_linear requires u32 indices, got {idx_s.dtype!r}")
         nout = idx_s.shape[0] if n_out is None else n_out
+        if nout <= 0 or nout > idx_s.shape[0]:
+            raise ValueError(f"gather_linear requires 0 < n_out <= idx.shape[0] ({idx_s.shape[0]}), got n_out={nout}")
         attrs: dict[str, Any] = {"n_out": nout}
         if fmt is not None:
             attrs["fmt"] = fmt
@@ -439,16 +437,22 @@ class IRGraph:
         xs, ws = self._spec(x), self._spec(weight)
         if len(ws.shape) != 1 or xs.shape[-1] != ws.shape[0]:
             raise ValueError(f"rmsnorm shape mismatch: x={xs.shape}, weight={ws.shape}")
+        if xs.dtype != "bf16" or ws.dtype != "bf16":
+            raise ValueError(f"rmsnorm requires bf16 x and weight (got x={xs.dtype!r}, weight={ws.dtype!r})")
         return self._emit("rmsnorm", (x, weight), xs.shape, dtype="bf16", attrs={"eps": float(eps)}, out_name=out_name)
 
     def softmax(self, x: str, *, out_name: str | None = None) -> str:
         xs = self._spec(x)
+        if xs.dtype != "bf16":
+            raise ValueError(f"softmax requires bf16 input (got {xs.dtype!r})")
         return self._emit("softmax", (x,), xs.shape, dtype="bf16", out_name=out_name)
 
     def reduce(self, op: str, x: str, *, keepdim: bool = False, out_name: str | None = None) -> str:
         if op not in ("sum", "max", "mean"):
             raise ValueError(f"reduce op must be 'sum', 'max', or 'mean' (got {op!r})")
         xs = self._spec(x)
+        if xs.dtype != "bf16":
+            raise ValueError(f"reduce({op}) requires bf16 input (got {xs.dtype!r})")
         out_shape = (*xs.shape[:-1], 1) if keepdim else ((1,) if len(xs.shape) == 1 else xs.shape[:-1])
         return self._emit(op, (x,), out_shape, dtype="bf16", out_name=out_name)
 
@@ -456,8 +460,8 @@ class IRGraph:
 
     def rope(self, x: str, cos_sin: str, *, out_name: str | None = None) -> str:
         xs, cs = self._spec(x), self._spec(cos_sin)
-        if len(xs.shape) != 2 or cs.shape != (2, xs.shape[1] // 2):
-            raise ValueError(f"rope shape mismatch: x={xs.shape}, cos_sin={cs.shape}")
+        if len(xs.shape) != 2 or xs.shape[1] % 2 != 0 or cs.shape != (2, xs.shape[1] // 2):
+            raise ValueError(f"rope requires 2D x with even head_dim and cos_sin=[2, hd//2]: x={xs.shape}, cos_sin={cs.shape}")
         return self._emit("rope", (x, cos_sin), xs.shape, dtype="bf16", out_name=out_name)
 
     def conv_step(self, x: str, weight_and_state: str, *, k: int | None = None, out_name: str | None = None) -> str:
@@ -481,9 +485,30 @@ class IRGraph:
         n_heads: int, n_kv_heads: int, head_dim: int, pos: int, max_ctx: int,
         scale: float | None = None, store_kv: bool = True, out_name: str | None = None,
     ) -> str:
-        qs = self._spec(q)
+        qs, kns, vns = self._spec(q), self._spec(k_new), self._spec(v_new)
+        kcs, vcs = self._spec(k_cache), self._spec(v_cache)
+        if n_heads <= 0 or n_kv_heads <= 0 or n_heads % n_kv_heads != 0 or head_dim <= 0:
+            raise ValueError(
+                f"flash_attn invalid head geometry: n_heads={n_heads}, n_kv_heads={n_kv_heads}, head_dim={head_dim}"
+            )
+        if max_ctx <= 0 or not (0 <= pos < max_ctx):
+            raise ValueError(f"flash_attn pos={pos} out of range [0, {max_ctx})")
         if qs.shape != (n_heads, head_dim):
             raise ValueError(f"flash_attn q shape {qs.shape} != ({n_heads}, {head_dim})")
+        if kns.shape != (n_kv_heads, head_dim) or vns.shape != (n_kv_heads, head_dim):
+            raise ValueError(
+                f"flash_attn k_new/v_new shapes ({kns.shape}, {vns.shape}) != ({n_kv_heads}, {head_dim})"
+            )
+        if kcs.shape != (n_kv_heads, max_ctx, head_dim) or vcs.shape not in (
+            (n_kv_heads, max_ctx, head_dim), (n_kv_heads, head_dim, max_ctx)
+        ):
+            raise ValueError(
+                f"flash_attn cache shapes ({kcs.shape}, {vcs.shape}) incompatible with ({n_kv_heads}, {max_ctx}, {head_dim})"
+            )
+        if any(s.dtype != "bf16" for s in (qs, kns, vns, kcs, vcs)):
+            raise ValueError(
+                f"flash_attn requires bf16 tensors (got {qs.dtype}, {kns.dtype}, {vns.dtype}, {kcs.dtype}, {vcs.dtype})"
+            )
         attrs = {
             "n_heads": n_heads, "n_kv_heads": n_kv_heads, "head_dim": head_dim,
             "pos": pos, "max_ctx": max_ctx,
@@ -526,9 +551,15 @@ class IRGraph:
         self, q: str, k_pool: str, v_pool: str, page_indices: str, *,
         scale: float | None = None, out_name: str | None = None,
     ) -> str:
-        qs, idx_s = self._spec(q), self._spec(page_indices)
+        qs, kps, vps, idx_s = self._spec(q), self._spec(k_pool), self._spec(v_pool), self._spec(page_indices)
         if len(qs.shape) != 2 or qs.shape[0] != 1 or len(idx_s.shape) != 1:
             raise ValueError(f"paged_attn expects q=[1,hd], page_indices=[seq]: got {qs.shape}, {idx_s.shape}")
+        if len(kps.shape) != 2 or kps.shape != vps.shape or kps.shape[1] != qs.shape[1]:
+            raise ValueError(f"paged_attn expects k_pool/v_pool=[pages,{qs.shape[1]}]: got {kps.shape}, {vps.shape}")
+        if idx_s.dtype != "u32":
+            raise ValueError(f"paged_attn requires u32 page_indices, got {idx_s.dtype!r}")
+        if qs.dtype != "bf16" or kps.dtype != "bf16" or vps.dtype != "bf16":
+            raise ValueError(f"paged_attn requires bf16 q/k_pool/v_pool (got {qs.dtype}, {kps.dtype}, {vps.dtype})")
         hd = qs.shape[1]
         attrs = {"hd": hd, "seq_len": idx_s.shape[0], "scale": (1.0 / math.sqrt(hd)) if scale is None else float(scale)}
         return self._emit("paged_attn", (q, k_pool, v_pool, page_indices), (1, hd),
@@ -543,6 +574,8 @@ class IRGraph:
         if len(xs.shape) != 2:
             raise ValueError(f"pool expects 2D [H, W] tensor, got {xs.shape}")
         h, w = xs.shape
+        if mode != "bilinear" and (h < k or w < k):
+            raise ValueError(f"pool({mode}) requires h >= k and w >= k (got shape={xs.shape}, k={k})")
         out_shape = (h * k, w * k) if mode == "bilinear" else (h // k, w // k)
         return self._emit("pool", (x,), out_shape, dtype="bf16", attrs={"mode": mode, "k": k}, out_name=out_name)
 

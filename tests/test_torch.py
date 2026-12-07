@@ -1379,9 +1379,199 @@ def test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc() -> None:
     assert cos_r5 > 0.9999, f"NHWC 5D rank promotion cos={cos_r5:.6f} <= 0.9999"
 
 
+def test_vel28_slice1_torch_regressions() -> None:
+    """VEL-28 Slice 1: Shared-backend DRAM isolation, RNG const-fold guard, int64 output, SDPA batch-broadcast."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from velta.runtime import SimBackend
+    from velta.sim import RTL_EXACT_CFG
+
+    torch.manual_seed(2801)
+
+    # 1. Shared VeltaBackend across two VeltaModules (zero weight clobbering)
+    shared_be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    m1 = nn.Sequential(nn.Linear(32, 32, bias=False), nn.ReLU()).eval()
+    m2 = nn.Sequential(nn.Linear(32, 32, bias=False), nn.SiLU()).eval()
+    x_sh = torch.randn(1, 32)
+    vm1 = velta.compile(m1, (x_sh,), backend=shared_be, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    vm2 = velta.compile(m2, (x_sh,), backend=shared_be, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    with torch.no_grad():
+        r1 = m1(x_sh)
+        r2 = m2(x_sh)
+    for _ in range(2):
+        y1 = vm1(x_sh)
+        y2 = vm2(x_sh)
+        assert float(F.cosine_similarity(y1.float().reshape(1, -1), r1.float().reshape(1, -1)).item()) > 0.9999
+        assert float(F.cosine_similarity(y2.float().reshape(1, -1), r2.float().reshape(1, -1)).item()) > 0.9999
+
+    # 1b. Stateful VeltaModule re-uploads static weights on external DRAM write without overwriting state
+    class _CounterAdd(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(16, 16, bias=False)
+            self.register_buffer("acc", torch.zeros(1, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.acc.add_(self.lin(x))
+            return self.acc.clone()
+
+    st_be = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    m_st = _CounterAdd().eval()
+    m_st_ref = _CounterAdd().eval()
+    m_st_ref.load_state_dict(m_st.state_dict())
+    x_st = torch.randn(1, 16) * 0.25
+    vm_st = velta.compile(m_st, (x_st,), backend=st_be, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    with torch.no_grad():
+        ref_s0 = m_st_ref(x_st)
+        ref_s1 = m_st_ref(x_st)
+    out_s0 = vm_st(x_st)
+    assert float(F.cosine_similarity(out_s0.float().reshape(1, -1), ref_s0.float().reshape(1, -1)).item()) > 0.999
+    # Clobber only static weight image in DRAM (not the state buffer!)
+    for addr, blob in vm_st._static_dram_images:
+        st_be.write_dram(addr, bytes(len(blob)))
+    out_s1 = vm_st(x_st)
+    assert float(F.cosine_similarity(out_s1.float().reshape(1, -1), ref_s1.float().reshape(1, -1)).item()) > 0.999
+
+    # 1c. torch.compile with explicit graph_break on a shared VeltaBackend allocates disjoint arenas
+    class _GraphBreakMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(32, 32, bias=False)
+            self.fc2 = nn.Linear(32, 32, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.silu(self.fc1(x))
+            torch._dynamo.graph_break()
+            return self.fc2(h)
+
+    gb_be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    m_gb = _GraphBreakMLP().eval()
+    tb_gb = velta.torch_backend(backend=gb_be, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    cm_gb = torch.compile(m_gb, backend=tb_gb)
+    x_gb = torch.randn(1, 32)
+    with torch.no_grad():
+        y_gb_ref = m_gb(x_gb)
+        y_gb_1 = cm_gb(x_gb)
+        y_gb_2 = cm_gb(x_gb)
+    assert len(tb_gb.compiled_modules) == 2
+    a0_end = tb_gb.compiled_modules[0].compiled.dram_used
+    a1_addrs = [addr for addr, _ in tb_gb.compiled_modules[1].compiled.dram_images]
+    assert a1_addrs and min(a1_addrs) >= a0_end, f"Subgraph arenas overlapped: min={min(a1_addrs)} < {a0_end}"
+    assert float(F.cosine_similarity(y_gb_1.float().reshape(1, -1), y_gb_ref.float().reshape(1, -1)).item()) > 0.9999
+    assert float(F.cosine_similarity(y_gb_2.float().reshape(1, -1), y_gb_ref.float().reshape(1, -1)).item()) > 0.9999
+
+    # 2. _const_fold rejects nondeterministic RNG ops (torch.randn)
+    class _RandConstMod(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + torch.randn(1, 16)
+
+    try:
+        velta.compile(_RandConstMod().eval(), (torch.randn(1, 16),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for torch.randn in _const_fold")
+    except NotImplementedError:
+        pass
+
+    # 3. VeltaModule preserves non-float (torch.int64) output dtype and enforces u32 upper bound
+    class _IntEcho(nn.Module):
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return torch.cat([idx, idx], dim=-1)
+
+    idx_in = torch.tensor([[1, 5, 9, 42]], dtype=torch.int64)
+    vm_int = velta.compile(_IntEcho().eval(), (idx_in,), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    y_int = vm_int(idx_in)
+    assert y_int.dtype == torch.int64, f"Expected torch.int64 output, got {y_int.dtype}"
+    assert torch.equal(y_int, torch.cat([idx_in, idx_in], dim=-1))
+    try:
+        vm_int(torch.tensor([[1, 5, 9, (1 << 33)]], dtype=torch.int64))
+        raise AssertionError("Expected ValueError for u32 input > 0xFFFFFFFF")
+    except ValueError:
+        pass
+
+    # 4. _lower_sdpa batch-broadcasted K/V (b_k=1, b_v=1, b_q=2) in both general and prefill paths
+    class _SDPAMod(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v, is_causal=False)
+
+    sdpa_m = _SDPAMod().eval()
+    q_b = torch.randn(2, 2, 4, 16) * 0.5
+    k_b = torch.randn(1, 2, 6, 16) * 0.5
+    v_b = torch.randn(1, 2, 6, 16) * 0.5
+    vm_sdpa = velta.compile(sdpa_m, (q_b, k_b, v_b), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    with torch.no_grad():
+        y_sdpa_ref = sdpa_m(q_b, k_b, v_b)
+    y_sdpa_v = vm_sdpa(q_b, k_b, v_b)
+    assert tuple(y_sdpa_v.shape) == (2, 2, 4, 16)
+    assert float(F.cosine_similarity(y_sdpa_v.float().reshape(1, -1), y_sdpa_ref.float().reshape(1, -1)).item()) > 0.999
+
+    q_pf = torch.randn(2, 2, 32, 16) * 0.4
+    k_pf = torch.randn(1, 2, 32, 16) * 0.4
+    v_pf = torch.randn(1, 2, 32, 16) * 0.4
+    vm_pf = velta.compile(sdpa_m, (q_pf, k_pf, v_pf), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    with torch.no_grad():
+        y_pf_ref = sdpa_m(q_pf, k_pf, v_pf)
+    y_pf_v = vm_pf(q_pf, k_pf, v_pf)
+    assert tuple(y_pf_v.shape) == (2, 2, 32, 16)
+    assert vm_pf.bank_proof.verified and vm_pf.last_result is not None and vm_pf.last_result.bank_conflicts == 0
+    assert float(F.cosine_similarity(y_pf_v.float().reshape(1, -1), y_pf_ref.float().reshape(1, -1)).item()) > 0.999
+
+    # 5. Partial-slice idx_bounds + echoed non-gather output enforces full-tensor u32 domain [0, 0xFFFFFFFF]
+    class _PartialIdxAndEcho(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(8, 16)
+
+        def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.emb(ids[:, :2]), ids[:, 2:]
+
+    vm_pe = velta.compile(_PartialIdxAndEcho().eval(), (torch.tensor([[1, 2, 3, 4]], dtype=torch.int64),), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    emb_ok, tail_ok = vm_pe(torch.tensor([[1, 2, 3, 4]], dtype=torch.int64))
+    assert tail_ok.dtype == torch.int64 and torch.equal(tail_ok, torch.tensor([[3, 4]], dtype=torch.int64))
+    for bad_unindexed in (torch.tensor([[1, 2, -5, 4]], dtype=torch.int64), torch.tensor([[1, 2, (1 << 33), 4]], dtype=torch.int64)):
+        try:
+            vm_pe(bad_unindexed)
+            raise AssertionError(f"Expected ValueError for out-of-u32 echoed slice: {bad_unindexed}")
+        except ValueError:
+            pass
+    try:
+        vm_pe(torch.tensor([[1, 9, 3, 4]], dtype=torch.int64))
+        raise AssertionError("Expected IndexError for OOB embedding index in _PartialIdxAndEcho")
+    except IndexError:
+        pass
+
+    # 6. Additional impure ops (new_empty, normal_functional, poisson, dropout) rejected in _const_fold
+    from velta.torch_frontend import _is_impure_op
+    for imp_op in (
+        torch.ops.aten.new_empty.default,
+        torch.ops.aten.new_empty_strided.default,
+        torch.ops.aten.poisson.default,
+        torch.ops.aten.random.default,
+        torch.ops.aten.native_dropout.default,
+        torch.ops.aten.normal_functional.default,
+        torch.ops.aten.uniform.default,
+        torch.ops.aten.rrelu_with_noise.default,
+    ):
+        assert _is_impure_op(imp_op), f"Expected _is_impure_op({imp_op}) to be True"
+
+    class _NewEmptyConst(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("seed", torch.zeros(1, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.seed.new_empty(1, 16)
+
+    try:
+        velta.compile(_NewEmptyConst().eval(), (torch.randn(1, 16),), linear_fmt="bf16")
+        raise AssertionError("Expected NotImplementedError for new_empty in _const_fold")
+    except NotImplementedError:
+        pass
+
+
 TESTS = (
     test_torch_frontend_compile_and_backend,
     test_torch_frontend_architectures_and_quant,
     test_torch_frontend_dynamic_gather_norms_and_core_ops,
     test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc,
+    test_vel28_slice1_torch_regressions,
 )

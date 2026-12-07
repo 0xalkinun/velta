@@ -20,17 +20,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from velta.compile import (
-    DoubleBufferScheduler,
-    SRAMPlan,
-    _align,
-    compile_vision_mlp_and_pool,
-    wait_comp,
-    wait_dma,
-)
-from velta.hybrid import CompiledHybridModel
+from tests.helpers import compile_vision_mlp_and_pool
+from velta.models import CompiledHybridModel
+from velta.schedule import DoubleBufferScheduler, SRAMPlan, _align
 from velta.weights import SafetensorsStore
-from velta.isa import FMT_TO_CODE, Inst, Op, encode_program
+from velta.isa import FMT_TO_CODE, Inst, Op, encode_program, wait_comp, wait_dma
 from velta.quant import bf16_round, pack_blocks, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
 

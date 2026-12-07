@@ -12,13 +12,12 @@ import numpy as np
 import velta
 from bench.roofline import DEVICES, MODELS, eval_decode, eval_tile_sram_budget
 from tests import ROOT
-from velta.compile import (
-    CompiledTransformer,
+from tests.helpers import compile_dit_adaln_mlp_block, compile_tiled_gemm
+from velta.models import CompiledTransformer
+from velta.schedule import (
     SRAMPlan,
     alloc_flash_attn_sram,
     build_flash_attn_consts,
-    compile_dit_adaln_mlp_block,
-    compile_tiled_gemm,
     emit_tiled_flash_attention,
     flash_attn_tile_size,
 )
@@ -774,7 +773,7 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
     # 2b. Real-weight Qwen/Qwen3.5-2B CompiledHybridModel at max_ctx=4096, pos=512 (seq_len=513) on 1 MB FPGA
     qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
     if qwen_hub.exists() and list(qwen_hub.iterdir()):
-        from velta.hybrid import CompiledHybridModel, _FullAttnAddr
+        from velta.models import CompiledHybridModel, _FullAttnAddr
 
         store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
         pos_test = 512
@@ -797,7 +796,7 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
         assert res_q.bank_conflicts == 0, f"Qwen3.5-2B 4K bank_conflicts={res_q.bank_conflicts}"
 
         # Compare against single-pass full-context attention (seq_len=513 in 1 tile on larger test SRAM)
-        wide_cfg = TileConfig(name="wide-ref", sram_kb=8192, sram_banks=8)
+        wide_cfg = TileConfig(name="wide-ref", sram_kb=16384, sram_banks=8)
         mh_ref = CompiledHybridModel(
             store_q, cfg=wide_cfg, n_layers=4, linear_fmt="mx4", gate_fmt="mx8",
             include_lm_head=False, max_ctx=4096,
@@ -994,7 +993,7 @@ def test_fp32_deltanet_state_and_pytorch_parity() -> None:
     # 3. Real-weight Qwen/Qwen3.5-2B multi-token CompiledHybridModel(..., state_dtype="fp32") on 1 MB FPGA
     qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
     if qwen_hub.exists() and list(qwen_hub.iterdir()):
-        from velta.hybrid import CompiledHybridModel
+        from velta.models import CompiledHybridModel
 
         store_q = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
         try:
@@ -1125,7 +1124,7 @@ def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
     from contextlib import redirect_stderr
     import io
     from velta.__main__ import build_parser
-    from velta.hybrid import CompiledHybridModel
+    from velta.models import CompiledHybridModel
 
     # 0. TileConfig write-BW fallback & RTL_EXACT_CFG parameters
     assert EDGE_LPDDR5X_CFG.dram_wr_bytes_per_cyc == EDGE_LPDDR5X_CFG.dram_bytes_per_cyc

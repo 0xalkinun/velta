@@ -4,7 +4,7 @@ Implements Megatron-style tensor-parallel sharding across T independent Velta ti
 (each with its own commodity DRAM channel + 16-opcode TileSim), synchronized via a
 minimal bidirectional Ring AllReduce(SUM) NoC:
   - SwiGLU MLP: gate/up column-sharded (inter/T), down row-sharded -> 1 Ring AllReduce([1, d])
-  - Zero new tile compute opcodes required; near-linear scaling across DRAM channels [sim].
+  - Zero new tile compute opcodes required, near-linear scaling across DRAM channels [sim].
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ from dataclasses import dataclass
 import math
 import numpy as np
 
-from velta.schedule import DoubleBufferScheduler, SRAMPlan, _align
-from velta.isa import FMT_TO_CODE, Inst, Op, VecOp, encode_program, wait_comp, wait_dma
-from velta.quant import GROUP_SIZE, bf16_round, pack_blocks, quantize
+from velta.compiler import compile_graph
+from velta.ir import IRGraph
+from velta.quant import GROUP_SIZE, bf16_round, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim
 
 
@@ -84,9 +84,20 @@ def run_sharded_swiglu_mlp(
       - 1 Ring AllReduce(SUM) combines partial_t[1, d] across tiles into final y[1, d]
     """
     t = mesh_cfg.n_tiles
+    if t < 1:
+        raise ValueError(f"mesh_cfg.n_tiles must be >= 1 (got {t})")
+    if x.ndim != 2 or x.shape[0] != 1:
+        raise ValueError(f"Expected x shape [1, d], got {x.shape}")
     m, d = x.shape
     inter = w_gate.shape[0]
-    assert m == 1 and inter % (t * GROUP_SIZE) == 0, f"inter={inter} must be divisible by T*32={t*GROUP_SIZE}"
+    if w_gate.shape != (inter, d) or w_up.shape != (inter, d) or w_down.shape != (d, inter):
+        raise ValueError(
+            f"SwiGLU weight shapes mismatch: x={x.shape}, gate={w_gate.shape}, up={w_up.shape}, down={w_down.shape}"
+        )
+    if inter % (t * GROUP_SIZE) != 0:
+        raise ValueError(f"inter={inter} must be divisible by T*{GROUP_SIZE}={t * GROUP_SIZE}")
+    if fmt != "bf16" and d % GROUP_SIZE != 0:
+        raise ValueError(f"d={d} must be divisible by {GROUP_SIZE} for quantized fmt={fmt!r}")
     shard = inter // t
 
     partials: list[np.ndarray] = []
@@ -97,78 +108,29 @@ def run_sharded_swiglu_mlp(
 
     for tid in range(t):
         s0, s1 = tid * shard, (tid + 1) * shard
-        q_g = quantize(w_gate[s0:s1, :], fmt)
-        q_u = quantize(w_up[s0:s1, :], fmt)
-        # Split down_proj along K into chunks <= 2048 so dim2 always fits 12-bit ISA field!
-        k_chunk = 2048
-        d_slices = [(k0, min(k_chunk, shard - k0)) for k0 in range(0, shard, k_chunk)]
+        g = IRGraph(f"mesh_swiglu_t{tid}")
+        x_t = g.input("x", (m, d), dtype="bf16")
+        g.data[x_t] = x
+        wg_t = g.weight("w_gate", quantize(w_gate[s0:s1, :], fmt))
+        wu_t = g.weight("w_up", quantize(w_up[s0:s1, :], fmt))
+        wd_t = g.weight("w_down", quantize(w_down[:, s0:s1], fmt))
+        mid = g.mul(g.silu(g.linear(x_t, wg_t, fmt=fmt)), g.linear(x_t, wu_t, fmt=fmt))
+        y_t = g.linear(mid, wd_t, fmt=fmt, out_name="y")
+        g.mark_output(y_t)
 
-        sim = TileSim(dram_mb=32, cfg=mesh_cfg.tile_cfg)
-        dp = 0
-        def dalloc(n: int) -> int:
-            nonlocal dp
-            a = dp
-            dp = _align(dp + n, 64)
-            return a
-
-        x_dram = dalloc(d * 2); sim.dram_write_bf16(x_dram, x)
-        g_raw = pack_blocks(q_g); g_dram = dalloc(len(g_raw)); sim.dram_write(g_dram, g_raw)
-        u_raw = pack_blocks(q_u); u_dram = dalloc(len(u_raw)); sim.dram_write(u_dram, u_raw)
-        d_drams: list[tuple[int, int, int]] = []
-        for k0, tk in d_slices:
-            raw_dc = pack_blocks(quantize(w_down[:, s0 + k0 : s0 + k0 + tk], fmt))
-            da = dalloc(len(raw_dc))
-            sim.dram_write(da, raw_dc)
-            d_drams.append((k0, tk, da))
-        y_dram = dalloc(d * 2)
-
-        sram = SRAMPlan.for_cfg(mesh_cfg.tile_cfg)
-        s_x = sram.alloc(d * 2)
-        s_g = sram.alloc(shard * 2)
-        s_u = sram.alloc(shard * 2)
-        s_o = sram.alloc(d * 2)
-        s_tmp = sram.alloc(d * 2)
-
-        sched = DoubleBufferScheduler(sram)
-        prog = sched.prog
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_x, dram_addr=x_dram, size=d * 2))
-        sched.prefetch_first_tile(g_dram, shard, d, fmt, n_tile)
-        prog.append(wait_dma(1 << 2))
-
-        sched.emit_linear_decode(
-            dst_sram=s_g, src_sram=s_x, w_dram=g_dram, m=1, n=shard, k=d, fmt=fmt, n_tile=n_tile,
-            next_prefetch=(u_dram, shard, d, fmt, n_tile),
-        )
-        sched.emit_linear_decode(
-            dst_sram=s_u, src_sram=s_x, w_dram=u_dram, m=1, n=shard, k=d, fmt=fmt, n_tile=n_tile,
-            next_prefetch=(d_drams[0][2], d, d_drams[0][1], fmt, n_tile),
-        )
-        prog.append(wait_comp())
-        # Chunk SiLU & MUL if shard > 2048 so dim1 always stays <= 4095
-        for k0, tk in d_slices:
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SILU, dst=s_g + k0 * 2, src0=s_g + k0 * 2, dim0=1, dim1=tk))
-            prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, dst=s_g + k0 * 2, src0=s_g + k0 * 2, src1=s_u + k0 * 2, dim0=1, dim1=tk))
-        prog.append(wait_comp())
-        for ci, (k0, tk, da) in enumerate(d_drams):
-            nxt = (d_drams[ci + 1][2], d, d_drams[ci + 1][1], fmt, n_tile) if ci + 1 < len(d_drams) else None
-            dst_buf = s_o if ci == 0 else s_tmp
-            sched.emit_linear_decode(dst_sram=dst_buf, src_sram=s_g + k0 * 2, w_dram=da, m=1, n=d, k=tk, fmt=fmt, n_tile=n_tile, next_prefetch=nxt)
-            prog.append(wait_comp())
-            if ci > 0:
-                prog.append(Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=s_o, src0=s_o, src1=s_tmp, dim0=1, dim1=d))
-                prog.append(wait_comp())
-        prog.append(Inst(op=Op.DMA_STORE, slot=2, fmt=int(FMT_TO_CODE["bf16"]), sram_addr=s_o, dram_addr=y_dram, size=d * 2))
-        prog.append(wait_dma(1 << 2))
-        prog.append(Inst(op=Op.HALT))
-
-        st = sim.run(encode_program(prog))
-        partials.append(sim.dram_read_bf16(y_dram, (1, d)))
+        cg = compile_graph(g, cfg=mesh_cfg.tile_cfg, linear_fmt=fmt, n_tile=n_tile, verify_banks=True)
+        dram_mb = max(4, math.ceil((cg.dram_used + len(cg.program) + 65536) / (1024 * 1024)) + 2)
+        sim = TileSim(dram_mb=dram_mb, cfg=mesh_cfg.tile_cfg)
+        cg.load_into(sim)
+        st = sim.run(cg.program)
+        y_addr, y_shp, _ = cg.output_addrs.get("y", cg.io_addrs["y"])
+        partials.append(sim.dram_read_bf16(y_addr, y_shp))
         max_tile_cyc = max(max_tile_cyc, st.total_cycles)
         total_dram_bytes += st.total_dram_bytes
         total_bc += st.bank_conflicts
         total_energy_pj += st.energy_pj
 
-    # Exact Ring AllReduce(SUM) in FP32 -> BF16 (matching rtl/velta_noc_ring.sv)
+    # Exact Ring AllReduce(SUM) in FP32 -> BF16 (matching hardware Ring NoC reduction)
     acc = np.zeros((1, d), dtype=np.float32)
     for p in partials:
         acc = acc + p
@@ -176,8 +138,8 @@ def run_sharded_swiglu_mlp(
 
     noc_cyc, noc_epj = ring_allreduce_cycles(d * 2, mesh_cfg)
     total_cyc = max_tile_cyc + noc_cyc
-    agg_bw = (total_dram_bytes / total_cyc) * mesh_cfg.tile_cfg.clock_ghz
-    bw_util = 100.0 * agg_bw / mesh_cfg.agg_dram_bw_gbs
+    agg_bw = (total_dram_bytes / total_cyc) * mesh_cfg.tile_cfg.clock_ghz if total_cyc > 0 else 0.0
+    bw_util = (100.0 * agg_bw / mesh_cfg.agg_dram_bw_gbs) if mesh_cfg.agg_dram_bw_gbs > 0 else 0.0
 
     return y_out, MeshStats(
         n_tiles=t,
@@ -187,7 +149,7 @@ def run_sharded_swiglu_mlp(
         total_dram_bytes=total_dram_bytes,
         agg_dram_bw_gbs=agg_bw,
         dram_bw_util_pct=bw_util,
-        noc_overhead_pct=100.0 * noc_cyc / total_cyc if total_cyc else 0.0,
+        noc_overhead_pct=100.0 * noc_cyc / total_cyc if total_cyc > 0 else 0.0,
         bank_conflicts=total_bc,
         energy_mj=(total_energy_pj + noc_epj) / 1e9,
     )

@@ -573,6 +573,10 @@ def test_velta_kernel_dsl() -> None:
             self.cfg = inner.cfg
             self.writes: list[tuple[int, int]] = []
 
+        @property
+        def _dram_write_seq(self) -> int:
+            return self._inner._dram_write_seq
+
         def write_dram(self, addr: int, data: bytes) -> None:
             self.writes.append((addr, len(data)))
             self._inner.write_dram(addr, data)
@@ -1230,7 +1234,78 @@ def test_composable_custom_kernel_in_irgraph() -> None:
     ), "Oversized updated state read zeros instead of live state!"
 
 
+def test_vel28_slice1_kernel_regressions() -> None:
+    """VEL-28 Slice 1: Custom backend without _dram_write_seq, integer ctx.const u32 inference."""
+    c_bias = bf16_round(np.full((32,), 3.5, dtype=np.float32))
+
+    @velta.kernel
+    def add_const_k(k: velta.KernelCtx) -> None:
+        x_d = k.arg("x", (32,), "bf16")
+        b_d = k.const(c_bias, "bf16")
+        y_d = k.arg("y", (32,), "bf16", output=True)
+        sx = k.sram((32,), "bf16", bank=0)
+        sb = k.sram((32,), "bf16", bank=1)
+        sy = k.sram((32,), "bf16", bank=2)
+        k.load(sx, x_d, slot=0)
+        k.load(sb, b_d, slot=1)
+        k.wait_dma()
+        k.add(sx, sb, sy)
+        k.wait_comp()
+        k.store(y_d, sy, slot=0)
+        k.wait_dma()
+
+    ck = add_const_k.compile(cfg=EDGE_LPDDR5X_CFG)
+    const_addr = ck.dram_images[0][0]
+
+    class _NoSeqBackend:
+        def __init__(self, inner: SimBackend) -> None:
+            self._inner = inner
+            self.cfg = inner.cfg
+
+        def write_dram(self, addr: int, data: bytes) -> None:
+            self._inner.write_dram(addr, data)
+
+        def read_dram(self, addr: int, size: int) -> bytes:
+            return self._inner.read_dram(addr, size)
+
+        def execute(self, program: bytes, dram_used: int):
+            return self._inner.execute(program, dram_used)
+
+    be = _NoSeqBackend(SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG))
+    x1 = bf16_round(np.ones((32,), dtype=np.float32))
+    x2 = bf16_round(np.full((32,), 2.0, dtype=np.float32))
+    out1, _ = ck.run(be, x=x1)
+    assert np.array_equal(out1["y"], bf16_round(x1 + c_bias))
+    # Externally clobber constant DRAM on a backend without _dram_write_seq
+    be.write_dram(const_addr, bytes(len(ck.dram_images[0][1])))
+    out2, _ = ck.run(be, x=x2)
+    assert np.array_equal(out2["y"], bf16_round(x2 + c_bias)), "Stale constant cache on backend without _dram_write_seq!"
+
+    # Integer array passed to ctx.const without explicit dtype infers u32
+    @velta.kernel
+    def int_const_k(k: velta.KernelCtx) -> None:
+        tab = k.arg("tab", (8, 32), "bf16")
+        idx_d = k.const(np.array([5, 2, 0, 7], dtype=np.int32))
+        assert idx_d.dtype == "u32"
+        out_d = k.arg("out", (4, 32), "bf16", output=True)
+        s_idx = k.sram((4,), "u32", bank=0)
+        s_out = k.sram((4, 32), "bf16", bank=1)
+        k.load(s_idx, idx_d, slot=0)
+        k.wait_dma()
+        k.gather(s_out, tab, s_idx, 64, slot=1)
+        k.wait_dma()
+        k.store(out_d, s_out, slot=0)
+        k.wait_dma()
+
+    ck_int = int_const_k.compile(cfg=EDGE_LPDDR5X_CFG)
+    tab_np = bf16_round(np.arange(8 * 32, dtype=np.float32).reshape(8, 32))
+    out_int, res_int = ck_int.run(SimBackend(dram_mb=1, cfg=EDGE_LPDDR5X_CFG), tab=tab_np)
+    assert res_int.bank_conflicts == 0
+    assert np.array_equal(out_int["out"], tab_np[[5, 2, 0, 7]])
+
+
 TESTS = (
     test_velta_kernel_dsl,
     test_composable_custom_kernel_in_irgraph,
+    test_vel28_slice1_kernel_regressions,
 )

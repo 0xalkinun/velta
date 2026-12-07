@@ -31,7 +31,11 @@ def _align(x: int, a: int = 64) -> int:
 
 def _row_bytes(k: int, fmt: str) -> int:
     if fmt == "bf16":
+        if k < 0:
+            raise ValueError(f"k must be non-negative (got K={k})")
         return k * 2
+    if k < 0 or k % GROUP_SIZE != 0:
+        raise ValueError(f"Quantized format {fmt!r} requires non-negative K divisible by {GROUP_SIZE} (got K={k})")
     return (k // GROUP_SIZE) * BLOCK_NBYTES[fmt]
 
 
@@ -95,8 +99,8 @@ class DoubleBufferScheduler:
         self.prog: list[Inst] = []
         self._bufs = (sram.w_ping, sram.w_pong)
         self._toggle = 0  # 0 -> PING (slot 0), 1 -> PONG (slot 1)
-        # Pending prefetched tile: (slot, sram_addr) or None
-        self._prefetched: tuple[int, int] | None = None
+        # Pending prefetched tile: (slot, sram_addr, dram_addr, tn, k, fmt) or None
+        self._prefetched: tuple[int, int, int, int, int, str] | None = None
         self._loop_depth = 0
 
     def _clamp_n_tile(self, n: int, k: int, fmt: str, n_tile: int) -> int:
@@ -136,7 +140,8 @@ class DoubleBufferScheduler:
             raise ValueError("Cannot prefetch while another prefetched tile is pending")
         nt = self._clamp_n_tile(n, k, fmt, n_tile)
         nb = nt * _row_bytes(k, fmt)
-        self._prefetched = self._issue_load(dram_addr, nb, fmt)
+        slot, buf = self._issue_load(dram_addr, nb, fmt)
+        self._prefetched = (slot, buf, dram_addr, nt, k, fmt)
         return nt
 
     def emit_loop(self, count: int, body_fn: Callable[[], None]) -> None:
@@ -187,17 +192,27 @@ class DoubleBufferScheduler:
         next_prefetch: tuple[int, int, int, str, int] | None = None,
     ) -> None:
         """Emit double-buffered skinny GEMV (M=1..4) streaming output channels N."""
+        if not (1 <= m <= 65535):
+            raise ValueError(f"emit_linear_decode requires 1 <= m <= 65535 (got m={m})")
+        if not (1 <= k <= 4095):
+            raise ValueError(f"emit_linear_decode requires 1 <= k <= 4095 (got k={k})")
         op, base_flags = _matmul_op_and_flags(fmt)
         rbytes = _row_bytes(k, fmt)
         nt = self._clamp_n_tile(n, k, fmt, n_tile)
         tiles = [(n0, min(nt, n - n0)) for n0 in range(0, n, nt)]
 
+        n0_first, tn_first = tiles[0]
         if self._prefetched is not None:
-            cur_slot, cur_buf = self._prefetched
+            cur_slot, cur_buf, pf_dram, pf_tn, pf_k, pf_fmt = self._prefetched
             self._prefetched = None
+            exp_pf = (w_dram + n0_first * rbytes, tn_first, k, fmt)
+            if (pf_dram, pf_tn, pf_k, pf_fmt) != exp_pf:
+                raise ValueError(
+                    f"Prefetched tile mismatch: got (dram=0x{pf_dram:x}, tn={pf_tn}, k={pf_k}, fmt={pf_fmt!r}), "
+                    f"expected (dram=0x{exp_pf[0]:x}, tn={exp_pf[1]}, k={exp_pf[2]}, fmt={exp_pf[3]!r})"
+                )
         else:
-            n0, tn = tiles[0]
-            cur_slot, cur_buf = self._issue_load(w_dram + n0 * rbytes, tn * rbytes, fmt)
+            cur_slot, cur_buf = self._issue_load(w_dram + n0_first * rbytes, tn_first * rbytes, fmt)
 
         for idx, (n0, tn) in enumerate(tiles):
             # Wait for current tile's DMA slot + ensure previous MAC finished reading the opposite bank
@@ -211,7 +226,8 @@ class DoubleBufferScheduler:
             elif next_prefetch is not None:
                 nd, nn, nk, nf, nnt = next_prefetch
                 t0 = self._clamp_n_tile(nn, nk, nf, nnt)
-                self._prefetched = self._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
+                pslot, pbuf = self._issue_load(nd, t0 * _row_bytes(nk, nf), nf)
+                self._prefetched = (pslot, pbuf, nd, t0, nk, nf)
                 nxt_slot, nxt_buf = -1, -1
             else:
                 nxt_slot, nxt_buf = -1, -1
@@ -264,14 +280,16 @@ class FlashAttnSRAM:
 
 
 def flash_attn_tile_size(cfg: TileConfig, hd: int) -> int:
-    """Pick KV tile length B_kv so one (K_t, V_t) tile fits strictly inside a single SRAM bank."""
+    """Pick KV tile length B_kv so one (K_t, V_t) tile fits inside a single SRAM bank minus 64B guard tail."""
     if hd <= 0:
         raise ValueError(f"head_dim must be positive (got {hd})")
-    bank = cfg.sram_bank_bytes
-    b_kv = min(64, max(16, bank // (4 * hd)))
-    if 2 * b_kv * hd * 2 > bank:
+    eff_bank = cfg.sram_bank_bytes - 64
+    b_kv = min(64, max(1, eff_bank // (4 * hd)))
+    while b_kv > 1 and 2 * b_kv * hd * 2 > eff_bank:
+        b_kv = max(1, b_kv // 2)
+    if 2 * b_kv * hd * 2 > eff_bank:
         raise MemoryError(
-            f"Single FlashAttention KV tile (B_kv={b_kv}, hd={hd}, {2 * b_kv * hd * 2}B) exceeds SRAM bank {bank}B"
+            f"Single FlashAttention KV tile (B_kv={b_kv}, hd={hd}, {2 * b_kv * hd * 2}B) exceeds SRAM bank guard {eff_bank}B"
         )
     return b_kv
 
@@ -331,18 +349,18 @@ def alloc_flash_attn_sram(
     # Pack scalar/small scratch in one 64B-aligned Bank 0 block (all 4B-aligned)
     s_scalar = sram.alloc(64)
     s_ssm_o = sram.alloc(4 * hd * 2)
-    if sram._cursor > bank:
-        raise MemoryError(f"FlashAttention Bank 0 overflow: {sram._cursor} > {bank}")
+    if sram._cursor > bank - 64:
+        raise MemoryError(f"FlashAttention Bank 0 overflow: {sram._cursor} > {bank - 64}")
 
     tile_bytes = b_kv_eff * hd * 2
     kc_ping = bank
     vc_ping_aligned = _align(kc_ping + tile_bytes, 64)
-    vc_ping = vc_ping_aligned if vc_ping_aligned + tile_bytes <= 2 * bank else (kc_ping + tile_bytes)
+    vc_ping = vc_ping_aligned if vc_ping_aligned + tile_bytes <= 2 * bank - 64 else (kc_ping + tile_bytes)
     kc_pong = 2 * bank
     vc_pong_aligned = _align(kc_pong + tile_bytes, 64)
-    vc_pong = vc_pong_aligned if vc_pong_aligned + tile_bytes <= 3 * bank else (kc_pong + tile_bytes)
-    if vc_ping + tile_bytes > 2 * bank or vc_pong + tile_bytes > 3 * bank:
-        raise MemoryError(f"FlashAttention KV tile ({tile_bytes}B x 2) overflows single SRAM bank ({bank}B)")
+    vc_pong = vc_pong_aligned if vc_pong_aligned + tile_bytes <= 3 * bank - 64 else (kc_pong + tile_bytes)
+    if vc_ping + tile_bytes > 2 * bank - 64 or vc_pong + tile_bytes > 3 * bank - 64:
+        raise MemoryError(f"FlashAttention KV tile ({tile_bytes}B x 2) overflows single SRAM bank guard ({bank - 64}B)")
 
     return FlashAttnSRAM(
         b_kv=b_kv_eff,

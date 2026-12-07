@@ -278,7 +278,14 @@ class KernelCtx:
         return buf
 
     def const(self, arr: Any, dtype: str | None = None) -> DramBuf:
-        dt = (arr.fmt if isinstance(arr, QuantTensor) else "bf16") if dtype is None else dtype
+        if dtype is None:
+            if isinstance(arr, QuantTensor):
+                dt = arr.fmt
+            else:
+                arr_np = np.asarray(arr)
+                dt = "u32" if np.issubdtype(arr_np.dtype, np.integer) else "bf16"
+        else:
+            dt = dtype
         sh, raw = _pack_io_value(arr, dt, None, "const")
         addr = self._alloc_dram(len(raw))
         self._dram_images.append((addr, raw))
@@ -482,6 +489,8 @@ class KernelCtx:
         if self._loop_depth >= 4:
             raise ValueError(f"Hardware LOOP nesting depth {self._loop_depth + 1} exceeds limit of 4")
         start_pc = len(self._prog)
+        if start_pc > 0xFFFFFF:
+            raise ValueError(f"Loop target PC {start_pc} exceeds 24-bit ISA dst field")
         self._loop_depth += 1
         try:
             yield
@@ -773,7 +782,13 @@ class CompiledKernel:
         _clear_const_owner(backend)
         skip_upload = (
             (upload_constants is False)
-            or (upload_constants is None and owner is self and cur_seq == saved_seq)
+            or (
+                upload_constants is None
+                and owner is self
+                and cur_seq is not None
+                and saved_seq is not None
+                and cur_seq == saved_seq
+            )
         )
         if self.dram_images and not skip_upload:
             for addr, blob in self.dram_images:

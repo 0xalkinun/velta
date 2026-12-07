@@ -1,9 +1,4 @@
-"""Backwards-compatible re-exports and thin IRGraph block compiler wrappers.
-
-Low-level SRAM/DMA/FlashAttention scheduling lives in `velta.schedule`, and
-full-model compilers (`CompiledTransformer`, `CompiledHybridModel`) live in
-`velta.models`.
-"""
+"""Thin IRGraph block-compiler helpers used by tests, benchmarks, and RTL co-sim."""
 
 from __future__ import annotations
 
@@ -11,47 +6,9 @@ import numpy as np
 
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
-from velta.isa import wait_comp, wait_dma
-from velta.models import CompiledLayerAddr, CompiledTransformer, _ModelCompilerMixin
 from velta.quant import GROUP_SIZE, QuantTensor
-from velta.schedule import (
-    DoubleBufferScheduler,
-    FlashAttnSRAM,
-    SRAMPlan,
-    _align,
-    _matmul_op_and_flags,
-    _row_bytes,
-    alloc_flash_attn_sram,
-    build_flash_attn_consts,
-    emit_tiled_flash_attention,
-    flash_attn_tile_size,
-)
+from velta.schedule import SRAMPlan, _row_bytes
 from velta.sim import TileSim
-
-__all__ = [
-    "SRAMPlan",
-    "DoubleBufferScheduler",
-    "FlashAttnSRAM",
-    "flash_attn_tile_size",
-    "build_flash_attn_consts",
-    "alloc_flash_attn_sram",
-    "emit_tiled_flash_attention",
-    "CompiledLayerAddr",
-    "CompiledTransformer",
-    "compile_tiled_gemm",
-    "compile_paged_kv_attention",
-    "compile_vision_mlp_and_pool",
-    "compile_hybrid_shortconv_block",
-    "compile_conv2d_im2col",
-    "compile_dit_adaln_mlp_block",
-    "compile_sparse_moe_block",
-    "_ModelCompilerMixin",
-    "_align",
-    "_row_bytes",
-    "_matmul_op_and_flags",
-    "wait_comp",
-    "wait_dma",
-]
 
 
 def _stack_quant_rows(qs: list[QuantTensor]) -> QuantTensor:

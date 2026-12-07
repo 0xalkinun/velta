@@ -7,10 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from tests import ROOT
-from velta.compile import (
-    CompiledTransformer,
-    DoubleBufferScheduler,
-    SRAMPlan,
+from tests.helpers import (
     compile_conv2d_im2col,
     compile_dit_adaln_mlp_block,
     compile_hybrid_shortconv_block,
@@ -19,6 +16,8 @@ from velta.compile import (
     compile_tiled_gemm,
     compile_vision_mlp_and_pool,
 )
+from velta.models import CompiledTransformer
+from velta.schedule import DoubleBufferScheduler, SRAMPlan
 from velta.compiler import (
     compile_graph,
     pass_allocate_sram,
@@ -554,7 +553,7 @@ def test_compile_sparse_moe_top2_of_8_bit_exact() -> None:
 
 def test_compile_hybrid_qwen35_multilayer() -> None:
     """Real multi-layer Qwen3.5-2B hybrid (3x Gated DeltaNet + 1x Full GQA) decode on frozen 16-op ISA."""
-    from velta.hybrid import CompiledHybridModel
+    from velta.models import CompiledHybridModel
 
     qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
     if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
@@ -681,7 +680,7 @@ def test_fpga_1mb_qwen35_and_scheduler_clamping() -> None:
     qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
     if not qwen_hub.exists() or not list(qwen_hub.iterdir()):
         return
-    from velta.hybrid import CompiledHybridModel
+    from velta.models import CompiledHybridModel
 
     store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
     # Case A: hidden states (include_lm_head=False), default n_tile=256
@@ -829,7 +828,7 @@ def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
 
 def test_three_pass_compiler_and_static_bank_proof() -> None:
     """VEL-18 Slice 1: Canonical 26-op SSA IR, 3-pass tile compiler, and compile-time 0-bank-conflict proof."""
-    from velta.hybrid import CompiledHybridModel
+    from velta.models import CompiledHybridModel
 
     assert len(CANONICAL_OPS) == 27
     assert FUSED_OPS == frozenset({"fused_linear_act", "fused_swiglu", "fused_rmsnorm_linear"})
@@ -2145,6 +2144,240 @@ def test_external_dram_arena_and_vel27_regressions() -> None:
         prof = profile_compiled(cm.last_compiled)
         assert prof.cycles > 0 and prof.insts > 0 and prof.bank_conflicts == 0
 
+def test_vel28_slice1_compiler_and_model_regressions() -> None:
+    """VEL-28 Slice 1: Decode FlashAttention 64B guard, mesh d=4096, hybrid conv tail, transformer q_dim!=d, IR/ISA guards."""
+    import json
+    import tempfile
+    from velta.models import CompiledHybridModel
+    from velta.schedule import flash_attn_tile_size
+
+    rng = np.random.default_rng(2802)
+
+    # 1. Decode FlashAttention 64B guard tail on RTL_EXACT_CFG (hd=512) and 512KB SRAM (hd=256)
+    cfg_512k = TileConfig(name="sram-512k", sram_kb=512, sram_banks=8)
+    for cfg_fa, hd_fa in ((RTL_EXACT_CFG, 512), (cfg_512k, 256)):
+        b_kv = flash_attn_tile_size(cfg_fa, hd_fa)
+        assert 2 * b_kv * hd_fa * 2 <= cfg_fa.sram_bank_bytes - 64
+        n_h_fa, n_kv_fa, max_ctx_fa, pos_fa = 2, 1, 70, 68
+        g_fa = IRGraph(f"fa_guard_{hd_fa}")
+        q_i = g_fa.input("q", (n_h_fa, hd_fa), "bf16")
+        k_i = g_fa.input("k", (n_kv_fa, hd_fa), "bf16")
+        v_i = g_fa.input("v", (n_kv_fa, hd_fa), "bf16")
+        kc_init = bf16_round((rng.standard_normal((n_kv_fa, max_ctx_fa, hd_fa)) * 0.1).astype(np.float32))
+        vc_init = bf16_round((rng.standard_normal((n_kv_fa, max_ctx_fa, hd_fa)) * 0.1).astype(np.float32))
+        kc_s = g_fa.state("kc", (n_kv_fa, max_ctx_fa, hd_fa), dtype="bf16", init=kc_init, layout="dram")
+        vc_s = g_fa.state("vc", (n_kv_fa, max_ctx_fa, hd_fa), dtype="bf16", init=vc_init, layout="dram")
+        o_fa = g_fa.flash_attn(q_i, k_i, v_i, kc_s, vc_s, n_heads=n_h_fa, n_kv_heads=n_kv_fa, head_dim=hd_fa, pos=pos_fa, max_ctx=max_ctx_fa, out_name="out")
+        g_fa.mark_output(o_fa)
+        cg_fa = compile_graph(g_fa, cfg=cfg_fa, verify_banks=True)
+        assert cg_fa.bank_proof.verified, cg_fa.bank_proof.conflicts
+        be_fa = SimBackend(dram_mb=4, cfg=cfg_fa)
+        cg_fa.load_into(be_fa)
+        out_fa, res_fa = cg_fa.execute(be_fa, {
+            "q": bf16_round((rng.standard_normal((n_h_fa, hd_fa)) * 0.2).astype(np.float32)),
+            "k": bf16_round((rng.standard_normal((n_kv_fa, hd_fa)) * 0.2).astype(np.float32)),
+            "v": bf16_round((rng.standard_normal((n_kv_fa, hd_fa)) * 0.2).astype(np.float32)),
+        })
+        assert res_fa.bank_conflicts == 0 and np.all(np.isfinite(out_fa["out"]))
+
+    # 2. run_sharded_swiglu_mlp with d=4096 (exceeds 12-bit ISA dim2 without K-chunking)
+    d_big, inter_big = 4096, 512
+    x_big = bf16_round((rng.standard_normal((1, d_big)) * 0.2).astype(np.float32))
+    wg_b = (rng.standard_normal((inter_big, d_big)) * 0.05).astype(np.float32)
+    wu_b = (rng.standard_normal((inter_big, d_big)) * 0.05).astype(np.float32)
+    wd_b = (rng.standard_normal((d_big, inter_big)) * 0.05).astype(np.float32)
+    y_m, st_m = run_sharded_swiglu_mlp(x=x_big, w_gate=wg_b, w_up=wu_b, w_down=wd_b, mesh_cfg=MeshConfig(n_tiles=2), fmt="mx4")
+    assert y_m.shape == (1, d_big) and st_m.bank_conflicts == 0 and np.all(np.isfinite(y_m))
+    g_ref = x_big @ wg_b.T
+    u_ref = x_big @ wu_b.T
+    y_ref = ((g_ref / (1.0 + np.exp(-g_ref))) * u_ref) @ wd_b.T
+    cos_m = float(np.dot(y_m.ravel(), y_ref.ravel()) / (np.linalg.norm(y_m) * np.linalg.norm(y_ref)))
+    assert cos_m > 0.97, f"mesh d=4096 cosine={cos_m:.4f}"
+
+    # 3. Synthetic safetensors helper for CompiledTransformer (q_dim != d) & CompiledHybridModel (conv tail)
+    def _write_st_dir(td: Path, cfg_dict: dict, tensors: dict[str, np.ndarray]) -> SafetensorsStore:
+        import struct
+        (td / "config.json").write_text(json.dumps(cfg_dict))
+        hdr: dict[str, dict] = {}
+        blobs: list[bytes] = []
+        off = 0
+        for name, arr in tensors.items():
+            a32 = np.ascontiguousarray(arr, dtype=np.float32)
+            raw = a32.tobytes()
+            hdr[name] = {"dtype": "F32", "shape": list(a32.shape), "data_offsets": [off, off + len(raw)]}
+            blobs.append(raw)
+            off += len(raw)
+        hb = json.dumps(hdr).encode("utf-8")
+        (td / "model.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb + b"".join(blobs))
+        return SafetensorsStore.open(td)
+
+    with tempfile.TemporaryDirectory() as td_str:
+        td = Path(td_str)
+
+        # 3a. CompiledTransformer with q_dim = n_h * hd = 128 != d = 64
+        tf_dir = td / "tf_qdim"
+        tf_dir.mkdir()
+        d_t, n_h_t, n_kv_t, hd_t, inter_t, vocab_t = 64, 4, 2, 32, 128, 32
+        q_dim_t, kv_dim_t = n_h_t * hd_t, n_kv_t * hd_t
+        tf_cfg = {
+            "hidden_size": d_t, "num_hidden_layers": 1, "num_attention_heads": n_h_t,
+            "num_key_value_heads": n_kv_t, "head_dim": hd_t, "intermediate_size": inter_t,
+            "vocab_size": vocab_t, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+        }
+        tf_w = {
+            "model.embed_tokens.weight": rng.standard_normal((vocab_t, d_t)).astype(np.float32) * 0.2,
+            "model.norm.weight": np.ones((d_t,), dtype=np.float32),
+            "model.layers.0.input_layernorm.weight": np.ones((d_t,), dtype=np.float32),
+            "model.layers.0.post_attention_layernorm.weight": np.ones((d_t,), dtype=np.float32),
+            "model.layers.0.self_attn.q_proj.weight": rng.standard_normal((q_dim_t, d_t)).astype(np.float32) * 0.1,
+            "model.layers.0.self_attn.k_proj.weight": rng.standard_normal((kv_dim_t, d_t)).astype(np.float32) * 0.1,
+            "model.layers.0.self_attn.v_proj.weight": rng.standard_normal((kv_dim_t, d_t)).astype(np.float32) * 0.1,
+            "model.layers.0.self_attn.o_proj.weight": rng.standard_normal((d_t, q_dim_t)).astype(np.float32) * 0.1,
+            "model.layers.0.mlp.gate_proj.weight": rng.standard_normal((inter_t, d_t)).astype(np.float32) * 0.1,
+            "model.layers.0.mlp.up_proj.weight": rng.standard_normal((inter_t, d_t)).astype(np.float32) * 0.1,
+            "model.layers.0.mlp.down_proj.weight": rng.standard_normal((d_t, inter_t)).astype(np.float32) * 0.1,
+        }
+        st_tf = _write_st_dir(tf_dir, tf_cfg, tf_w)
+        mtf = CompiledTransformer(st_tf, cfg=RTL_EXACT_CFG, linear_fmt="bf16", head_fmt="bf16", max_ctx=16)
+        assert mtf.q_dim == 128 and mtf.d == 64
+        logits_t, res_t = mtf.run_token_exec(3, pos=0)
+        assert logits_t.shape == (vocab_t,) and res_t.bank_conflicts == 0 and np.all(np.isfinite(logits_t))
+        for bad_tok in (-1, vocab_t, True):
+            try:
+                mtf.run_token_exec(bad_tok, pos=0)
+                raise AssertionError(f"Expected ValueError for bad token_id={bad_tok!r}")
+            except ValueError:
+                pass
+
+        # 3b. CompiledHybridModel with non-divisible conv_chunk tail (lin_qkv_dim=2106 = 2048 + 58, 58*4*2=464B % 64 != 0)
+        hy_dir = td / "hy_tail"
+        hy_dir.mkdir()
+        d_h, inter_h, vocab_h = 64, 128, 32
+        lin_h, lin_d_hd, conv_k_h = 13, 54, 4
+        qkv_dim_h = 3 * lin_h * lin_d_hd  # 2106 -> chunks [2048, 58]
+        hy_cfg = {
+            "hidden_size": d_h, "intermediate_size": inter_h, "num_hidden_layers": 1,
+            "layer_types": ["linear_attention"], "rms_norm_eps": 1e-6,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
+            "linear_conv_kernel_dim": conv_k_h, "linear_num_key_heads": lin_h,
+            "linear_num_value_heads": lin_h, "linear_key_head_dim": lin_d_hd,
+            "linear_value_head_dim": lin_d_hd, "vocab_size": vocab_h,
+        }
+        lp = "model.layers.0"
+        hy_w = {
+            "model.embed_tokens.weight": rng.standard_normal((vocab_h, d_h)).astype(np.float32) * 0.2,
+            "model.norm.weight": np.zeros((d_h,), dtype=np.float32),
+            f"{lp}.input_layernorm.weight": np.zeros((d_h,), dtype=np.float32),
+            f"{lp}.post_attention_layernorm.weight": np.zeros((d_h,), dtype=np.float32),
+            f"{lp}.mlp.gate_proj.weight": rng.standard_normal((inter_h, d_h)).astype(np.float32) * 0.1,
+            f"{lp}.mlp.up_proj.weight": rng.standard_normal((inter_h, d_h)).astype(np.float32) * 0.1,
+            f"{lp}.mlp.down_proj.weight": rng.standard_normal((d_h, inter_h)).astype(np.float32) * 0.1,
+            f"{lp}.linear_attn.conv1d.weight": rng.standard_normal((qkv_dim_h, 1, conv_k_h)).astype(np.float32) * 0.1,
+            f"{lp}.linear_attn.A_log": np.full((lin_h,), -2.0, dtype=np.float32),
+            f"{lp}.linear_attn.dt_bias": np.zeros((lin_h,), dtype=np.float32),
+            f"{lp}.linear_attn.in_proj_qkv.weight": rng.standard_normal((qkv_dim_h, d_h)).astype(np.float32) * 0.05,
+            f"{lp}.linear_attn.in_proj_z.weight": rng.standard_normal((lin_h * lin_d_hd, d_h)).astype(np.float32) * 0.05,
+            f"{lp}.linear_attn.in_proj_a.weight": rng.standard_normal((lin_h, d_h)).astype(np.float32) * 0.05,
+            f"{lp}.linear_attn.in_proj_b.weight": rng.standard_normal((lin_h, d_h)).astype(np.float32) * 0.05,
+            f"{lp}.linear_attn.norm.weight": np.ones((lin_d_hd,), dtype=np.float32),
+            f"{lp}.linear_attn.out_proj.weight": rng.standard_normal((d_h, lin_h * lin_d_hd)).astype(np.float32) * 0.05,
+        }
+        st_hy = _write_st_dir(hy_dir, hy_cfg, hy_w)
+        mhy = CompiledHybridModel(
+            st_hy, cfg=RTL_EXACT_CFG, linear_fmt="bf16", gate_fmt="bf16", head_fmt="bf16",
+            max_ctx=8, include_lm_head=False,
+        )
+        assert mhy.layers[0].conv_chunk_lens == [2048, 58]
+        out_h0, res_h0 = mhy.decode_step(1, pos=0)
+        out_h1, res_h1 = mhy.decode_step(2, pos=1)
+        assert out_h0.shape == (d_h,) and res_h0.bank_conflicts == 0 and np.all(np.isfinite(out_h0))
+        assert out_h1.shape == (d_h,) and res_h1.bank_conflicts == 0 and np.all(np.isfinite(out_h1))
+        mhy.reset_state()
+        out_h0_r, _ = mhy.decode_step(1, pos=0)
+        assert np.array_equal(out_h0, out_h0_r), "reset_state failed on non-divisible conv tail chunk!"
+        for bad_tok in (-1, vocab_h):
+            try:
+                mhy.decode_step(bad_tok, pos=0)
+                raise AssertionError(f"Expected ValueError for bad hybrid token_id={bad_tok}")
+            except ValueError:
+                pass
+        try:
+            mhy.build_step_program(pos=8)
+            raise AssertionError("Expected ValueError for out-of-range hybrid pos")
+        except ValueError:
+            pass
+
+    # 4. IRGraph strict NumPy broadcast + ISA limit guards (VEC_REDUCE cols>4095, gather_linear row_b>4095, LOOP dim0==0)
+    g_bc = IRGraph("bad_bcast")
+    ta = g_bc.input("a", (4, 8), "bf16")
+    tb = g_bc.input("b", (4,), "bf16")
+    try:
+        g_bc.add(ta, tb)
+        raise AssertionError("Expected ValueError for non-NumPy (4, 8) + (4,) broadcast")
+    except ValueError:
+        pass
+    # Explicit (4, 1) row_scalar still works cleanly!
+    tb1 = g_bc.input("b1", (4, 1), "bf16")
+    g_bc.mark_output(g_bc.add(ta, tb1))
+
+    g_red = IRGraph("bad_reduce_cols")
+    xr = g_red.input("x", (1, 4096), "bf16")
+    g_red.mark_output(g_red.softmax(xr))
+    try:
+        compile_graph(g_red, cfg=RTL_EXACT_CFG)
+        raise AssertionError("Expected ValueError for VEC_REDUCE cols=4096 > 4095")
+    except ValueError:
+        pass
+
+    g_gl = IRGraph("bad_gl_rowb")
+    xgl = g_gl.input("x", (1, 2048), "bf16")
+    wgl = g_gl.weight("w", np.zeros((4, 2048), dtype=np.float32), dtype="bf16")
+    igl = g_gl.input("idx", (2,), "u32")
+    g_gl.mark_output(g_gl.gather_linear(xgl, wgl, igl, fmt="bf16"))
+    try:
+        compile_graph(g_gl, cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+        raise AssertionError("Expected ValueError for gather_linear row_b=4096 > 4095")
+    except ValueError:
+        pass
+
+    bad_loop_proof = verify_program_zero_bank_conflicts([Inst(op=Op.LOOP, dst=0, dim0=0), Inst(op=Op.HALT)], cfg=RTL_EXACT_CFG)
+    assert not bad_loop_proof.verified and any(v.kind == "invalid_loop" for v in bad_loop_proof.conflicts)
+
+    # 5. Non-BF16 inputs rejected for rmsnorm, softmax, and reduce (IR + compiler defensive check)
+    from velta.ir import IRNode, TensorSpec
+    for bad_dt in ("fp32", "u32"):
+        g_dt = IRGraph(f"bad_red_{bad_dt}")
+        xb = g_dt.input("x", (2, 16), bad_dt)
+        wb = g_dt.weight("w", np.ones((16,), dtype=np.float32), dtype="bf16")
+        wb_bad = g_dt.input("w_bad", (16,), bad_dt)
+        xg = g_dt.input("xg", (2, 16), "bf16")
+        for fn in (
+            lambda: g_dt.rmsnorm(xb, wb),
+            lambda: g_dt.rmsnorm(xg, wb_bad),
+            lambda: g_dt.softmax(xb),
+            lambda: g_dt.reduce("sum", xb),
+            lambda: g_dt.reduce("max", xb),
+            lambda: g_dt.reduce("mean", xb),
+        ):
+            try:
+                fn()
+                raise AssertionError(f"Expected ValueError for non-bf16 ({bad_dt}) reduction input")
+            except ValueError:
+                pass
+    # Defensive compiler check if a hand-crafted IRGraph bypasses builder validation
+    g_raw = IRGraph("raw_fp32_softmax")
+    g_raw.tensors["x"] = TensorSpec("x", (1, 16), dtype="fp32", role="input")
+    g_raw.tensors["y"] = TensorSpec("y", (1, 16), dtype="bf16", role="act")
+    g_raw.inputs.append("x")
+    g_raw.nodes.append(IRNode("softmax", ("x",), ("y",), {}))
+    g_raw.outputs.append("y")
+    try:
+        compile_graph(g_raw, cfg=RTL_EXACT_CFG)
+        raise AssertionError("Expected ValueError in compiler for fp32 VEC_REDUCE")
+    except ValueError:
+        pass
+
+
 TESTS = (
     test_real_cached_safetensors_ir,
     test_sim_full_real_transformer_layer_bit_exact,
@@ -2162,4 +2395,5 @@ TESTS = (
     test_dynamic_sram_spilling_dram_states_and_on_demand_consts,
     test_tiled_matmul_conv2d_kn_streaming_and_gather,
     test_external_dram_arena_and_vel27_regressions,
+    test_vel28_slice1_compiler_and_model_regressions,
 )

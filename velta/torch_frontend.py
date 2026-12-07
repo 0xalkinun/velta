@@ -1,7 +1,7 @@
 """Zero-rewrite PyTorch frontend (`velta.compile` & `velta.torch_backend`).
 
 Captures standard PyTorch / HuggingFace `nn.Module`s via `torch.export` into
-Velta's canonical 25-op SSA Tile IR, runs all 3 deterministic compiler passes
+Velta's canonical 27-op SSA Tile IR, runs all 3 deterministic compiler passes
 (fusion + auto G=32 quantization, liveness SRAM allocation, double-buffered ISA
 emission + compile-time 0-bank-conflict proof), and executes on any VeltaBackend.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import operator
 from typing import Any, Callable
+import weakref
 import numpy as np
 import torch
 import torch.nn as nn
@@ -19,7 +20,7 @@ from torch.utils import _pytree as pytree
 
 from velta.compiler import BankConflictProof, CompiledGraph, _decode_typed, _elem_bytes, compile_graph
 from velta.ir import IRGraph
-from velta.runtime import ExecResult, SimBackend, VeltaBackend
+from velta.runtime import SimBackend, VeltaBackend
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig
 
 aten = torch.ops.aten
@@ -112,7 +113,26 @@ def _const_scalar(arg: Any, const_vals: dict[str, Any], *, positive_only: bool =
     return val
 
 
+_IMPURE_ATEN_OPS = frozenset({
+    "rand", "randn", "randint", "randperm", "rand_like", "randn_like", "randint_like",
+    "bernoulli", "normal", "uniform", "multinomial", "exponential", "geometric",
+    "cauchy", "log_normal", "poisson", "random",
+    "dropout", "native_dropout", "feature_dropout", "rrelu_with_noise",
+    "empty", "empty_strided", "empty_like", "new_empty", "new_empty_strided",
+})
+
+
+def _is_impure_op(target: Any) -> bool:
+    pkt = getattr(target, "overloadpacket", None)
+    name = getattr(pkt, "__name__", None) or getattr(target, "__name__", str(target))
+    if name.startswith("aten."):
+        name = name.split(".")[1]
+    base = name.removesuffix("_functional").rstrip("_")
+    return name in _IMPURE_ATEN_OPS or base in _IMPURE_ATEN_OPS
+
+
 def _hw_rmsnorm_eps(eps: float) -> float | None:
+    """Map decimal powers 1e-1..1e-12 to hardware RMSNORM eps (1e-9..1e-12 clamped to 1e-8)."""
     if not (1e-12 <= eps <= 1e-1):
         return None
     lg = -math.log10(eps)
@@ -147,6 +167,10 @@ def _const_fold(ep: torch.export.ExportedProgram, seeds: dict[str, torch.Tensor]
                 continue
             leaves, _ = pytree.tree_flatten((node.args, node.kwargs))
             if not any(isinstance(v, torch.fx.Node) and v.name not in consts for v in leaves):
+                if _is_impure_op(node.target):
+                    raise NotImplementedError(
+                        f"Nondeterministic or uninitialized op {node.target} cannot be constant-folded on Velta"
+                    )
                 args_r, kw_r = pytree.tree_map(lambda v: consts[v.name] if isinstance(v, torch.fx.Node) else v, (node.args, node.kwargs))
                 val = node.target(*args_r, **kw_r)
                 if isinstance(val, (torch.Tensor, tuple, list, int, float, bool)):
@@ -375,6 +399,7 @@ class _TorchLowerer:
         self.param_t: dict[str, torch.Tensor] = {}
         self.seeds: dict[str, torch.Tensor] = {}
         self.state_by_fqn: dict[str, str] = {}
+        self.state_dtypes: dict[str, torch.dtype] = {}
         self.user_in_names: list[str] = []
         self.user_in_shapes: list[tuple[int, ...]] = []
         self.env: dict[str, Any] = {}
@@ -404,6 +429,7 @@ class _TorchLowerer:
                 tb = (ep.state_dict[fqn] if fqn in ep.state_dict else ep.constants[fqn]).detach().cpu()
                 if fqn in mut_fqns:
                     dt, shp = _ir_dtype(tb.dtype), (tuple(int(d) for d in tb.shape) or (1,))
+                    self.state_dtypes[fqn] = tb.dtype
                     self.env[pn] = self.state_by_fqn[fqn] = g.state(pn, shp, dtype=dt, init=_to_np(tb, dt).reshape(shp))
                 else:
                     self.seeds[pn] = tb
@@ -999,30 +1025,38 @@ class _TorchLowerer:
             raise NotImplementedError(f"SDPA dropout_p > 0 is not supported (got {dp})")
         causal = bool(args[5] if len(args) > 5 else kw.get("is_causal", False))
         scale = kw.get("scale", args[6] if len(args) > 6 else None)
-        sq_orig = g.tensors[iq].shape
+        sq_orig, sk_orig, sv_orig = g.tensors[iq].shape, g.tensors[ik].shape, g.tensors[iv].shape
+        if len(sq_orig) not in (3, 4) or len(sk_orig) != len(sq_orig) or len(sv_orig) != len(sq_orig):
+            raise NotImplementedError(f"SDPA expects matching 3D or 4D Q/K/V tensors, got q={sq_orig}, k={sk_orig}, v={sv_orig}")
         if len(sq_orig) == 3:
-            iq, ik, iv = g.view(iq, (1, *sq_orig)), g.view(ik, (1, *g.tensors[ik].shape)), g.view(iv, (1, *g.tensors[iv].shape))
-        b_sz, hq, sq, hd = g.tensors[iq].shape
-        _, hkv, sk, hd_k = g.tensors[ik].shape
-        _, hkv_v, sk_v, hd_v = g.tensors[iv].shape
-        if hd != hd_k or hkv != hkv_v or sk != sk_v or hq % hkv != 0:
+            iq, ik, iv = g.view(iq, (1, *sq_orig)), g.view(ik, (1, *sk_orig)), g.view(iv, (1, *sv_orig))
+        b_q, hq, sq, hd = g.tensors[iq].shape
+        b_k, hkv, sk, hd_k = g.tensors[ik].shape
+        b_v, hkv_v, sk_v, hd_v = g.tensors[iv].shape
+        b_sz = max(b_q, b_k, b_v)
+        if (
+            b_q not in (1, b_sz) or b_k not in (1, b_sz) or b_v not in (1, b_sz)
+            or hd != hd_k or hkv != hkv_v or sk != sk_v or hq % hkv != 0
+        ):
             raise NotImplementedError(f"SDPA shape mismatch: q={g.tensors[iq].shape}, k={g.tensors[ik].shape}, v={g.tensors[iv].shape}")
+        out_fa_shp = (hq, sq, hd) if len(sq_orig) == 3 else (b_sz, hq, sq, hd)
+        out_gen_shp = (hq, sq, hd_v) if len(sq_orig) == 3 else (b_sz, hq, sq, hd_v)
         grp, eff_sc = hq // hkv, ((1.0 / math.sqrt(hd)) if scale is None else float(scale))
         if mask_n is None and hd_v == hd and sq > 1 and (sq >= 32 or sq * sk >= 4096):
             if b_sz == 1:
-                q3 = iq if len(g.tensors[iq].shape) == 3 else g.view(iq, (hq, sq, hd))
-                k3 = ik if len(g.tensors[ik].shape) == 3 else g.view(ik, (hkv, sk, hd))
-                v3 = iv if len(g.tensors[iv].shape) == 3 else g.view(iv, (hkv, sk, hd))
+                q3 = g.view(iq, (hq, sq, hd))
+                k3 = g.view(ik, (hkv, sk, hd))
+                v3 = g.view(iv, (hkv, sk, hd))
                 y3 = g.flash_attn_prefill(q3, k3, v3, n_heads=hq, n_kv_heads=hkv, head_dim=hd, causal=causal, scale=eff_sc)
-                return y3 if len(sq_orig) == 3 else g.view(y3, (*sq_orig[:-1], hd))
+                return y3 if len(sq_orig) == 3 else g.view(y3, out_fa_shp)
             fa_outs: list[str] = []
             for bi in range(b_sz):
-                q3 = self._row(iq, bi, (hq, sq, hd))
-                k3 = self._row(ik, bi, (hkv, sk, hd))
-                v3 = self._row(iv, bi, (hkv, sk, hd))
+                q3 = g.view(iq, (hq, sq, hd)) if b_q == 1 else self._row(iq, bi, (hq, sq, hd))
+                k3 = g.view(ik, (hkv, sk, hd)) if b_k == 1 else self._row(ik, bi, (hkv, sk, hd))
+                v3 = g.view(iv, (hkv, sk, hd)) if b_v == 1 else self._row(iv, bi, (hkv, sk, hd))
                 y3 = g.flash_attn_prefill(q3, k3, v3, n_heads=hq, n_kv_heads=hkv, head_dim=hd, causal=causal, scale=eff_sc)
                 fa_outs.append(g.view(y3, (1, hq, sq, hd)))
-            return g.view(g.cat(fa_outs, dim=0), (*sq_orig[:-1], hd))
+            return g.view(g.cat(fa_outs, dim=0), out_fa_shp)
         sc_c = self._sc(eff_sc) if eff_sc != 1.0 else None
         cm_c = g.const(f"%cm_{node.name}", np.where(np.triu(np.ones((sq, sk), dtype=bool), k=1), -1e4, 0.0).astype(np.float32), dtype="bf16") if causal else None
         mask_ir: str | None = None
@@ -1035,16 +1069,22 @@ class _TorchLowerer:
                     raise NotImplementedError("Dynamic boolean attn_mask is not supported; pass additive float mask or static mask")
                 mask_ir = self._ir(mask_n)
                 self._require_float("sdpa.attn_mask", mask_ir)
-        qf, kf, vf = g.view(iq, (b_sz * hq, sq, hd)), g.view(ik, (b_sz * hkv, sk, hd)), g.view(iv, (b_sz * hkv, sk, hd_v))
-        kv_c: dict[tuple[int, int], tuple[str, str]] = {}
+        qf, kf, vf = g.view(iq, (b_q * hq, sq, hd)), g.view(ik, (b_k * hkv, sk, hd)), g.view(iv, (b_v * hkv, sk, hd_v))
+        k_c: dict[tuple[int, int], str] = {}
+        v_c: dict[tuple[int, int], str] = {}
         outs: list[str] = []
         for bi in range(b_sz):
+            bi_q = 0 if b_q == 1 else bi
+            bi_k = 0 if b_k == 1 else bi
+            bi_v = 0 if b_v == 1 else bi
             for hi in range(hq):
                 kvi = hi // grp
-                if (bi, kvi) not in kv_c:
-                    kv_c[(bi, kvi)] = (self._row(kf, bi * hkv + kvi, (sk, hd)), self._row(vf, bi * hkv + kvi, (sk, hd_v)))
-                k2, v2 = kv_c[(bi, kvi)]
-                sc = g.matmul(self._row(qf, bi * hq + hi, (sq, hd)), k2, transpose_b=False)
+                if (bi_k, kvi) not in k_c:
+                    k_c[(bi_k, kvi)] = self._row(kf, bi_k * hkv + kvi, (sk, hd))
+                if (bi_v, kvi) not in v_c:
+                    v_c[(bi_v, kvi)] = self._row(vf, bi_v * hkv + kvi, (sk, hd_v))
+                k2, v2 = k_c[(bi_k, kvi)], v_c[(bi_v, kvi)]
+                sc = g.matmul(self._row(qf, bi_q * hq + hi, (sq, hd)), k2, transpose_b=False)
                 if sc_c is not None:
                     sc = g.scale(sc, sc_c)
                 if cm_c is not None:
@@ -1066,23 +1106,7 @@ class _TorchLowerer:
                         raise NotImplementedError(f"Unsupported SDPA attn_mask shape {ms}")
                     sc = g.add(sc, m2)
                 outs.append(g.view(g.matmul(g.softmax(sc), v2, transpose_b=True), (1, sq, hd_v)))
-        return g.view(g.cat(outs, dim=0), (*sq_orig[:-1], hd_v))
-
-    def _conv_nchw(
-        self, ix: str, ir_w: str, ir_b: str | None, *,
-        b_sz: int, cin: int, cout: int, h_in: int, w_in: int, stride: tuple[int, int], padding: tuple[int, int],
-    ) -> str:
-        g, b_outs = self.g, []
-        for bi in range(b_sz):
-            xc = self._row(ix, bi, (cin, h_in, w_in)) if b_sz > 1 else g.view(ix, (cin, h_in, w_in))
-            xh = g.view(xc, (h_in, w_in, 1)) if cin == 1 else g.permute(xc, (1, 2, 0))
-            yh = g.conv2d(xh, ir_w, stride=stride, padding=padding)
-            if ir_b is not None:
-                yh = g.add(yh, ir_b)
-            oh, ow, _ = g.tensors[yh].shape
-            yc = g.view(yh, (1, oh, ow)) if cout == 1 else g.permute(yh, (2, 0, 1))
-            b_outs.append(g.view(yc, (1, cout, oh, ow)))
-        return b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
+        return g.view(g.cat(outs, dim=0), out_gen_shp)
 
     def _lower_conv(self, node: torch.fx.Node) -> str:
         g, tgt, a = self.g, node.target, node.args
@@ -1226,7 +1250,18 @@ class _TorchLowerer:
             ckey = (w_n.name, "g1")
             if ckey not in self.w_cache:
                 self.w_cache[ckey] = g.weight(f"{w_n.name}_c1d", np.transpose(_to_np(wt, "bf16"), (0, 2, 1)).reshape(cout, 1, kw, c_in).copy(), dtype="bf16")
-            out4 = self._conv_nchw(g.view(ix, (b_sz, c_in, 1, l_in)), self.w_cache[ckey], ir_b, b_sz=b_sz, cin=c_in, cout=cout, h_in=1, w_in=l_in, stride=(1, s), padding=(0, p))
+            ix4 = g.view(ix, (b_sz, c_in, 1, l_in))
+            b_outs: list[str] = []
+            for bi in range(b_sz):
+                xc = self._row(ix4, bi, (c_in, 1, l_in)) if b_sz > 1 else g.view(ix4, (c_in, 1, l_in))
+                xh = g.view(xc, (1, l_in, 1)) if c_in == 1 else g.permute(xc, (1, 2, 0))
+                yh = g.conv2d(xh, self.w_cache[ckey], stride=(1, s), padding=(0, p))
+                if ir_b is not None:
+                    yh = g.add(yh, ir_b)
+                oh, ow, _ = g.tensors[yh].shape
+                yc = g.view(yh, (1, oh, ow)) if cout == 1 else g.permute(yh, (2, 0, 1))
+                b_outs.append(g.view(yc, (1, cout, oh, ow)))
+            out4 = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
             out = g.view(out4, (b_sz, cout, g.tensors[out4].shape[3]))
         elif groups == c_in and cout == c_in and cin_g == 1:
             l_out = (l_in + 2 * p - kw) // s + 1
@@ -1493,7 +1528,7 @@ class _TorchLowerer:
         aten.scaled_dot_product_attention.default: "_lower_sdpa",
     }
 
-    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str], dict[str, list[tuple[tuple[Any, ...], int]]]]:
+    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]]]:
         g = self.g
         for node in self.ep.graph.nodes:
             if node.op in ("placeholder", "output"):
@@ -1536,6 +1571,7 @@ class _TorchLowerer:
         by_name = {n.name: n for n in self.ep.graph.nodes}
         user_out_names: list[str] = []
         user_out_shapes: list[tuple[int, ...]] = []
+        user_out_dtypes: list[torch.dtype | None] = []
         for spec in self.sig.output_specs:
             if spec.kind == OutputKind.BUFFER_MUTATION:
                 st_ir, new_ir = self.state_by_fqn[spec.target], self._ir(by_name[spec.arg.name])
@@ -1550,18 +1586,56 @@ class _TorchLowerer:
                 user_out_names.append(out_ir)
                 shp = _node_shape(out_nd)
                 user_out_shapes.append(g.tensors[out_ir].shape if shp is None else shp)
+                user_out_dtypes.append(_node_dtype(out_nd))
             else:
                 raise NotImplementedError(f"Unsupported ExportedProgram output kind: {spec.kind}")
 
         g.validate_ssa()
-        return g, self.user_in_names, self.user_in_shapes, user_out_names, user_out_shapes, self.state_by_fqn, self.idx_bounds
+        return (
+            g, self.user_in_names, self.user_in_shapes, user_out_names, user_out_shapes,
+            user_out_dtypes, self.state_by_fqn, self.state_dtypes, self.idx_bounds,
+        )
 
 
 def _lower_exported_to_ir(
     ep: torch.export.ExportedProgram, name: str
-) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], dict[str, str], dict[str, list[tuple[tuple[Any, ...], int]]]]:
+) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]]]:
     """Lower a PyTorch ExportedProgram (ATen FX graph) into a canonical Velta IRGraph."""
     return _TorchLowerer(ep, name).lower()
+
+
+_BACKEND_GRAPH_OWNER: weakref.WeakKeyDictionary[Any, tuple[CompiledGraph, int | None]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_graph_owner(backend: Any) -> tuple[CompiledGraph | None, int | None]:
+    try:
+        return _BACKEND_GRAPH_OWNER.get(backend, (None, None))
+    except TypeError:
+        return (None, None)
+
+
+def _clear_graph_owner(backend: Any) -> None:
+    try:
+        _BACKEND_GRAPH_OWNER.pop(backend, None)
+    except TypeError:
+        pass
+
+
+def _set_graph_owner(backend: Any, compiled: CompiledGraph, seq: int | None) -> None:
+    try:
+        _BACKEND_GRAPH_OWNER[backend] = (compiled, seq)
+    except TypeError:
+        pass
+
+
+def _np_to_torch(arr: np.ndarray, shape: tuple[int, ...], orig_dtype: torch.dtype | None) -> torch.Tensor:
+    a = arr.astype(np.int64, copy=False) if arr.dtype == np.uint32 else arr.copy()
+    t = torch.from_numpy(a).reshape(shape)
+    if orig_dtype is not None and not orig_dtype.is_floating_point:
+        t = t.to(dtype=orig_dtype)
+    return t
 
 
 class VeltaModule:
@@ -1572,6 +1646,8 @@ class VeltaModule:
         backend: VeltaBackend, input_names: list[str], input_shapes: list[tuple[int, ...]],
         output_names: list[str], output_shapes: list[tuple[int, ...]],
         out_spec: Any, state_by_fqn: dict[str, str],
+        output_dtypes: list[torch.dtype | None] | None = None,
+        state_dtypes: dict[str, torch.dtype] | None = None,
         idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] | None = None,
     ) -> None:
         self._source_module, self.compiled, self.ir_graph = source_module, compiled, ir_graph
@@ -1579,8 +1655,49 @@ class VeltaModule:
         self.backend, self.last_result = backend, None
         self._input_names, self._input_shapes = input_names, input_shapes
         self._output_names, self._output_shapes = output_names, output_shapes
+        self._output_dtypes: list[torch.dtype | None] = (
+            list(output_dtypes) if output_dtypes is not None else [None] * len(output_names)
+        )
         self._out_spec, self._state_by_fqn = out_spec, state_by_fqn
+        self._state_dtypes: dict[str, torch.dtype] = dict(state_dtypes) if state_dtypes else {}
         self._idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = dict(idx_bounds) if idx_bounds else {}
+        def_map = {o: nd for nd in ir_graph.nodes for o in nd.outputs}
+
+        def _is_tracked_idx(t_name: str) -> bool:
+            cur = t_name
+            while cur in def_map:
+                d_nd = def_map[cur]
+                if d_nd.op not in ("copy", "slice", "permute", "transpose") or len(d_nd.inputs) != 1:
+                    return False
+                cur = d_nd.inputs[0]
+            return cur in self._idx_bounds
+
+        live_non_idx: set[str] = set(ir_graph.outputs) | set(ir_graph.state_updates.values())
+        for nd in reversed(ir_graph.nodes):
+            if any(o in live_non_idx for o in nd.outputs):
+                if nd.op == "gather" and _is_tracked_idx(nd.inputs[1]):
+                    live_non_idx.add(nd.inputs[0])
+                elif nd.op == "gather_linear" and _is_tracked_idx(nd.inputs[2]):
+                    live_non_idx.update(nd.inputs[:2])
+                elif nd.op == "paged_attn" and _is_tracked_idx(nd.inputs[3]):
+                    live_non_idx.update(nd.inputs[:3])
+                else:
+                    live_non_idx.update(nd.inputs)
+        self._full_u32_inputs: set[str] = {
+            nm for nm in input_names
+            if nm in compiled.io_addrs and compiled.io_addrs[nm][2] == "u32"
+            and (nm not in self._idx_bounds or nm in live_non_idx)
+        }
+        state_ranges = [
+            (addr, addr + int(math.prod(shp)) * _elem_bytes(dt))
+            for st_ir in compiled.fused_graph.states
+            if st_ir in compiled.io_addrs
+            for addr, shp, dt in (compiled.io_addrs[st_ir],)
+        ]
+        self._static_dram_images: tuple[tuple[int, bytes], ...] = tuple(
+            (addr, blob) for addr, blob in compiled.dram_images
+            if not any(addr < hi and lo < addr + len(blob) for lo, hi in state_ranges)
+        )
 
     @staticmethod
     def _apply_idx_steps(ti: torch.Tensor, steps: tuple[Any, ...]) -> torch.Tensor:
@@ -1621,23 +1738,35 @@ class VeltaModule:
                     raise ValueError(f"Input {nm!r} expected integer index tensor, got torch.bool")
                 if t.dtype != torch.bool and t.numel() > 0:
                     ti = t.detach().cpu().to(torch.int64)
+                    if nm in self._full_u32_inputs:
+                        mn, mx = int(ti.min().item()), int(ti.max().item())
+                        if mn < 0:
+                            raise ValueError(f"Input {nm!r} contains negative index {mn}, indices must be >= 0")
+                        if mx > 0xFFFFFFFF:
+                            raise ValueError(f"Input {nm!r} value {mx} exceeds u32 maximum 0xFFFFFFFF")
                     if bounds is not None:
                         for steps, lim in bounds:
                             sub = self._apply_idx_steps(ti, steps) if steps else ti
                             if sub.numel() > 0:
-                                mn, mx = int(sub.min().item()), int(sub.max().item())
-                                if mn < 0:
-                                    raise ValueError(f"Input {nm!r} contains negative index {mn}, indices must be >= 0")
-                                if mx >= lim:
-                                    raise IndexError(f"Input {nm!r} index {mx} out of range [0, {lim})")
-                    else:
-                        mn = int(ti.min().item())
-                        if mn < 0:
-                            raise ValueError(f"Input {nm!r} contains negative index {mn}, indices must be >= 0")
+                                s_mn, s_mx = int(sub.min().item()), int(sub.max().item())
+                                if s_mn < 0:
+                                    raise ValueError(f"Input {nm!r} contains negative index {s_mn}, indices must be >= 0")
+                                if s_mx >= lim:
+                                    raise IndexError(f"Input {nm!r} index {s_mx} out of range [0, {lim})")
             feed[nm] = _to_np(t, dt).reshape(ir_shp)
+        owner, saved_seq = _get_graph_owner(self.backend)
+        cur_seq = getattr(self.backend, "_dram_write_seq", None)
+        _clear_graph_owner(self.backend)
+        if not (owner is self.compiled and cur_seq is not None and saved_seq is not None and cur_seq == saved_seq):
+            for addr, blob in self._static_dram_images:
+                self.backend.write_dram(addr, blob)
         outs_np, res = self.compiled.execute(self.backend, feed)
+        _set_graph_owner(self.backend, self.compiled, getattr(self.backend, "_dram_write_seq", None))
         self.last_result = res
-        out_t = [torch.from_numpy(outs_np[nm].copy()).reshape(oshp) for nm, oshp in zip(self._output_names, self._output_shapes)]
+        out_t = [
+            _np_to_torch(outs_np[nm], oshp, odt)
+            for nm, oshp, odt in zip(self._output_names, self._output_shapes, self._output_dtypes)
+        ]
         return pytree.tree_unflatten(out_t, self._out_spec)
 
     def sync_states_to_module(self) -> None:
@@ -1650,7 +1779,8 @@ class VeltaModule:
                 addr, shape, dt = self.compiled.io_addrs[st_ir]
                 arr = _decode_typed(self.backend.read_dram(addr, int(math.prod(shape)) * _elem_bytes(dt)), shape, dt)
                 buf = bufs[fqn]
-                buf.copy_(torch.from_numpy(arr.copy()).reshape(buf.shape).to(dtype=buf.dtype, device=buf.device))
+                orig_dt = self._state_dtypes.get(fqn, buf.dtype)
+                buf.copy_(_np_to_torch(arr, tuple(buf.shape), orig_dt).to(dtype=buf.dtype, device=buf.device))
 
 
 def compile(
@@ -1658,6 +1788,7 @@ def compile(
     backend: VeltaBackend | None = None, cfg: TileConfig = EDGE_LPDDR5X_CFG, linear_fmt: str = "mx4",
     fmt_overrides: dict[str, str] | None = None, n_tile: int = 256, k_tile: int = 256, m_tile: int = 32,
     verify_banks: bool = True, _strict_export: bool = True, _forbid_mutated_buffers: bool = False,
+    _dram_arena_start: int = 0,
 ) -> VeltaModule:
     """Zero-rewrite compile any supported PyTorch nn.Module to a verified VeltaModule."""
     ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
@@ -1668,20 +1799,26 @@ def compile(
             "torch.compile(..., backend=velta.torch_backend()) does not support in-place buffer mutations; "
             "use velta.compile(model, example_inputs) with sync_states_to_module() for stateful modules"
         )
-    ir_graph, in_names, in_shapes, out_names, out_shapes, state_by_fqn, idx_bounds = _lower_exported_to_ir(ep, type(model).__name__)
+    (
+        ir_graph, in_names, in_shapes, out_names, out_shapes,
+        out_dtypes, state_by_fqn, state_dtypes, idx_bounds,
+    ) = _lower_exported_to_ir(ep, type(model).__name__)
     eff_cfg = backend.cfg if backend is not None else cfg
     compiled = compile_graph(
         ir_graph, cfg=eff_cfg, linear_fmt=linear_fmt, fmt_overrides=fmt_overrides,
         n_tile=n_tile, k_tile=k_tile, m_tile=m_tile, verify_banks=verify_banks,
+        dram_arena_start=_dram_arena_start,
     )
     if backend is None:
         need_mb = max(16, math.ceil((compiled.dram_used + len(compiled.program) + 65536) / (1024 * 1024)) + 4)
         backend = SimBackend(dram_mb=need_mb, cfg=eff_cfg)
     compiled.load_into(backend)
+    _set_graph_owner(backend, compiled, getattr(backend, "_dram_write_seq", None))
     return VeltaModule(
         source_module=model, compiled=compiled, ir_graph=ir_graph, backend=backend,
         input_names=in_names, input_shapes=in_shapes, output_names=out_names, output_shapes=out_shapes,
-        out_spec=ep.call_spec.out_spec, state_by_fqn=state_by_fqn, idx_bounds=idx_bounds,
+        output_dtypes=out_dtypes, out_spec=ep.call_spec.out_spec, state_by_fqn=state_by_fqn,
+        state_dtypes=state_dtypes, idx_bounds=idx_bounds,
     )
 
 
@@ -1756,19 +1893,31 @@ def torch_backend(
 ) -> Callable[[torch.fx.GraphModule, list[torch.Tensor]], Callable[..., Any]]:
     """Drop-in `torch.compile(model, backend=velta.torch_backend(...))` backend."""
     compiled_modules: list[VeltaModule] = []
+    next_arena = 0
 
     def _compiler_fn(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
+        nonlocal next_arena
+        guard_nodes = [n for n in list(gm.graph.nodes) if n.op == "call_module" and str(n.target) == "_guards_fn" and not n.users]
+        if guard_nodes:
+            for gn in guard_nodes:
+                gm.graph.erase_node(gn)
+            gm.graph.lint()
+            gm.recompile()
         phs = [n for n in gm.graph.nodes if n.op == "placeholder"]
         params = {i: t for i, t in enumerate(example_inputs) if isinstance(t, nn.Parameter)}
         bufs = {i: t for i, t in enumerate(example_inputs) if i not in params and i < len(phs) and _is_lifted_const_buf(phs[i])}
         dyn_idxs = [i for i in range(len(example_inputs)) if i not in params and i not in bufs]
         wrapper = _DynamoParamWrapper(gm, params, bufs, dyn_idxs, len(example_inputs)).eval()
+        arena_start = next_arena if backend is not None else 0
         vmod = compile(
             wrapper, tuple(example_inputs[i].detach() for i in dyn_idxs),
             backend=backend, cfg=cfg, linear_fmt=linear_fmt, fmt_overrides=fmt_overrides,
             n_tile=n_tile, k_tile=k_tile, m_tile=m_tile, verify_banks=verify_banks,
             _strict_export=False, _forbid_mutated_buffers=True,
+            _dram_arena_start=arena_start,
         )
+        if backend is not None:
+            next_arena = (vmod.compiled.dram_used + 63) & ~63
         compiled_modules.append(vmod)
 
         def _run(*args: torch.Tensor) -> Any:
