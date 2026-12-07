@@ -229,6 +229,8 @@ class IRGraph:
 
     def linear(self, x: str, w: str, *, fmt: str | None = None, stream_dram: bool = False, out_name: str | None = None) -> str:
         xs, ws = self._spec(x), self._spec(w)
+        if xs.dtype != "bf16":
+            raise ValueError(f"linear requires bf16 input x (got {xs.dtype!r})")
         if len(ws.shape) != 2 or xs.shape[-1] != ws.shape[1]:
             raise ValueError(f"linear shape mismatch: x={xs.shape}, w={ws.shape}")
         out_shape = (*xs.shape[:-1], ws.shape[0])
@@ -240,6 +242,8 @@ class IRGraph:
     def matmul(self, a: str, b: str, *, transpose_b: bool = False, src1_fp32: bool = False,
                out_fp32: bool = False, stream_dram: bool = False, out_name: str | None = None) -> str:
         as_, bs = self._spec(a), self._spec(b)
+        if as_.dtype != "bf16" or bs.dtype not in ("bf16", "fp32"):
+            raise ValueError(f"matmul requires bf16 a and bf16/fp32 b (got a={as_.dtype!r}, b={bs.dtype!r})")
         if len(as_.shape) != 2 or len(bs.shape) != 2:
             raise ValueError(f"matmul requires 2D tensors: a={as_.shape}, b={bs.shape}")
         m, k = as_.shape
@@ -263,6 +267,8 @@ class IRGraph:
         stream_dram: bool = False, out_name: str | None = None,
     ) -> str:
         xs, ws = self._spec(x), self._spec(w)
+        if xs.dtype != "bf16":
+            raise ValueError(f"conv2d requires bf16 input x (got {xs.dtype!r})")
         if len(xs.shape) != 3 or len(ws.shape) != 4:
             raise ValueError(f"conv2d expects x=[H,W,Cin], w=[Cout,Kh,Kw,Cin]: got x={xs.shape}, w={ws.shape}")
         h, w_in, cin = xs.shape
@@ -460,6 +466,8 @@ class IRGraph:
 
     def rope(self, x: str, cos_sin: str, *, out_name: str | None = None) -> str:
         xs, cs = self._spec(x), self._spec(cos_sin)
+        if xs.dtype != "bf16" or cs.dtype != "bf16":
+            raise ValueError(f"rope requires bf16 x and cos_sin (got x={xs.dtype!r}, cos_sin={cs.dtype!r})")
         if len(xs.shape) != 2 or xs.shape[1] % 2 != 0 or cs.shape != (2, xs.shape[1] // 2):
             raise ValueError(f"rope requires 2D x with even head_dim and cos_sin=[2, hd//2]: x={xs.shape}, cos_sin={cs.shape}")
         return self._emit("rope", (x, cos_sin), xs.shape, dtype="bf16", out_name=out_name)
@@ -467,6 +475,10 @@ class IRGraph:
     def conv_step(self, x: str, weight_and_state: str, *, k: int | None = None, out_name: str | None = None) -> str:
         xs, ws = self._spec(x), self._spec(weight_and_state)
         c = xs.shape[-1]
+        if xs.numel != c:
+            raise ValueError(f"conv_step expects single-step x with numel==C ({c}), got shape={xs.shape}")
+        if xs.dtype != "bf16" or ws.dtype != "bf16":
+            raise ValueError(f"conv_step requires bf16 x and weight_and_state (got x={xs.dtype!r}, weight_and_state={ws.dtype!r})")
         if len(ws.shape) != 2 or ws.shape[0] != c:
             raise ValueError(f"conv_step shape mismatch: x={xs.shape}, weight_and_state={ws.shape}")
         kk = ((ws.shape[1] + 1) // 2) if k is None else k
@@ -476,7 +488,7 @@ class IRGraph:
 
     def ssm_step(self, params: str, state: str, *, out_name: str | None = None) -> str:
         ps, ss = self._spec(params), self._spec(state)
-        if len(ps.shape) != 2 or ps.shape[0] != 4 or ss.shape != (ps.shape[1],) or ss.dtype != "fp32":
+        if len(ps.shape) != 2 or ps.shape[0] != 4 or ps.dtype != "bf16" or ss.shape != (ps.shape[1],) or ss.dtype != "fp32":
             raise ValueError(f"ssm_step expects params=[4,D] bf16 and state=[D] fp32: got {ps}, {ss}")
         return self._emit("ssm_step", (params, state), (ps.shape[1],), dtype="bf16", attrs={"d": ps.shape[1]}, out_name=out_name)
 
@@ -571,6 +583,8 @@ class IRGraph:
         if mode not in ("maxpool", "avgpool", "bilinear") or k <= 0:
             raise ValueError(f"pool invalid mode={mode!r} or k={k}")
         xs = self._spec(x)
+        if xs.dtype != "bf16":
+            raise ValueError(f"pool requires bf16 input x (got {xs.dtype!r})")
         if len(xs.shape) != 2:
             raise ValueError(f"pool expects 2D [H, W] tensor, got {xs.shape}")
         h, w = xs.shape

@@ -1519,6 +1519,33 @@ def test_vel28_slice2_core_cli_regressions() -> None:
             assert r_emp.returncode == 2 and "0 tokens" in r_emp.stderr
 
 
+
+def test_flash_attn_prefill_bkv_override_autosizing() -> None:
+    """Verify flash_attn_prefill_tile_sizes and alloc_flash_attn_prefill_sram b_kv override auto-sizing."""
+    from velta.schedule import SRAMPlan, alloc_flash_attn_prefill_sram, flash_attn_prefill_tile_sizes
+
+    cfg = TileConfig(name="fa-prefill-128k", sram_kb=128, sram_banks=8)  # 16 KB/bank
+    bq_small, bkv_small = flash_attn_prefill_tile_sizes(cfg, hd=64, max_sq=64, b_kv=16)
+    bq_large, bkv_large = flash_attn_prefill_tile_sizes(cfg, hd=64, max_sq=64, b_kv=60)
+    assert bkv_small == 16 and bkv_large == 60
+    assert bq_small >= bq_large >= 1
+
+    sram = SRAMPlan.for_cfg(cfg)
+    fa = alloc_flash_attn_prefill_sram(sram, cfg, hd=64, max_sq=64, b_q=None, b_kv=60)
+    assert fa.b_kv == 60 and fa.b_q == bq_large
+    assert sram._cursor <= cfg.sram_bank_bytes - 64
+
+    try:
+        flash_attn_prefill_tile_sizes(cfg, hd=64, max_sq=16, b_kv=0)
+        raise AssertionError("Expected ValueError for b_kv=0")
+    except ValueError:
+        pass
+    try:
+        flash_attn_prefill_tile_sizes(cfg, hd=64, max_sq=16, b_kv=128)
+        raise AssertionError("Expected MemoryError when custom b_kv overflows bank guard")
+    except MemoryError:
+        pass
+
 TESTS = (
     test_package_metadata,
     test_isa_spec_present,
@@ -1539,4 +1566,5 @@ TESTS = (
     test_fp32_deltanet_state_and_pytorch_parity,
     test_rtl_exact_calibration_and_bank_conflict_stalls,
     test_vel28_slice2_core_cli_regressions,
+    test_flash_attn_prefill_bkv_override_autosizing,
 )

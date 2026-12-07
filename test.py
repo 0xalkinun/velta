@@ -39,6 +39,9 @@ _ORDER = (
     "test_vel28_slice2_tools_regressions",
     "test_vel28_slice2_core_cli_regressions",
     "test_vel28_slice2_runtime_regressions",
+    "test_flash_attn_prefill_bkv_override_autosizing",
+    "test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16",
+    "test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold",
 )
 
 

@@ -1159,7 +1159,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
 
     guard_cfg = TileConfig(sram_kb=16, sram_banks=8)  # 8 banks = 16384B, 4 act banks w/ linear = 8192B
     g_guard_8 = IRGraph("guard_tail_overflow_8bank")
-    g_guard_8.mark_output(g_guard_8.input("x", (1, 8192), "bf16"))  # exact 16384B hits 64B guard tail
+    g_guard_8.mark_output(g_guard_8.reduce("sum", g_guard_8.input("x", (1, 8192), "bf16")))  # exact 16384B hits 64B guard tail
     try:
         pass_allocate_sram(g_guard_8, guard_cfg)
         raise AssertionError("Expected MemoryError when 8-bank activation fills 64B guard tail")
@@ -2397,6 +2397,408 @@ def test_vel28_slice1_compiler_and_model_regressions() -> None:
         pass
 
 
+
+def test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16() -> None:
+    """Compiler prefetch, computed gather_idx, prologue placement, IR guards, fusion safety, LOOP cap & mesh BF16."""
+    from velta.mesh import MeshConfig, run_sharded_swiglu_mlp
+    from velta.models import CompiledHybridModel
+    from velta.weights import SafetensorsStore
+
+    rng = np.random.default_rng(2803)
+
+    # 1. Decode lookahead for fused_swiglu with DRAM output (wg writes SRAM scratch, not DRAM)
+    cfg_sw = TileConfig(name="swiglu-dram-out-128k", sram_kb=128, sram_banks=8)
+    d_sw, inter_sw, n_out_sw = 64, 128, 128
+    x_sw = bf16_round((rng.standard_normal((1, d_sw)) * 0.3).astype(np.float32))
+    w_pre = quantize((rng.standard_normal((d_sw, d_sw)) * 0.2).astype(np.float32), "mx8")
+    w_g = quantize((rng.standard_normal((inter_sw, d_sw)) * 0.2).astype(np.float32), "mx4")
+    w_u = quantize((rng.standard_normal((inter_sw, d_sw)) * 0.2).astype(np.float32), "mx4")
+    w_d = quantize((rng.standard_normal((n_out_sw, inter_sw)) * 0.2).astype(np.float32), "mx4")
+    g_sw = IRGraph("swiglu_dram_out_prefetch")
+    tx = g_sw.input("x", (1, d_sw), "bf16")
+    h_sw = g_sw.linear(tx, g_sw.weight("w_pre", w_pre), fmt="mx8")
+    g_sw_mid = g_sw.mul(
+        g_sw.silu(g_sw.linear(h_sw, g_sw.weight("wg", w_g), fmt="mx4")),
+        g_sw.linear(h_sw, g_sw.weight("wu", w_u), fmt="mx4"),
+    )
+    y_sw = g_sw.linear(g_sw_mid, g_sw.weight("wd", w_d), fmt="mx4", stream_dram=True, out_name="y")
+    g_sw.mark_output(y_sw)
+    cg_sw = compile_graph(g_sw, cfg=cfg_sw, n_tile=64, verify_banks=True)
+    assert any(nd.op == "fused_swiglu" for nd in cg_sw.fused_graph.nodes)
+    assert "y" in cg_sw.sram_alloc.dram_only
+    be_sw = SimBackend(dram_mb=4, cfg=cfg_sw)
+    cg_sw.load_into(be_sw)
+    o_sw, r_sw = cg_sw.execute(be_sw, {"x": x_sw})
+    assert r_sw.bank_conflicts == 0
+    h_ref = matmul_golden(x_sw, w_pre)
+    g_ref = matmul_golden(h_ref, w_g)
+    u_ref = matmul_golden(h_ref, w_u)
+    mid_ref = bf16_round(bf16_round(g_ref / (1.0 + np.exp(-g_ref))) * u_ref)
+    y_ref = matmul_golden(mid_ref, w_d)
+    assert np.array_equal(o_sw["y"], y_ref), "fused_swiglu DRAM-output prefetch mismatch"
+
+    # 2a. Computed u32 gather_idx (via slice & view) for paged_attn
+    hd_pa, n_pages, seq_pa = 32, 12, 4
+    q_pa = bf16_round((rng.standard_normal((1, hd_pa)) * 0.3).astype(np.float32))
+    kp_pa = bf16_round((rng.standard_normal((n_pages, hd_pa)) * 0.2).astype(np.float32))
+    vp_pa = bf16_round((rng.standard_normal((n_pages, hd_pa)) * 0.2).astype(np.float32))
+    all_idx_pa = np.array([[9, 2, 7, 1, 5, 3, 10, 0]], dtype=np.uint32)
+    g_pa = IRGraph("computed_paged_attn_idx")
+    tq_pa = g_pa.input("q", (1, hd_pa), "bf16")
+    tkp_pa = g_pa.weight("kp", kp_pa, dtype="bf16")
+    tvp_pa = g_pa.weight("vp", vp_pa, dtype="bf16")
+    t_all = g_pa.input("all_idx", (1, 8), "u32")
+    t_sl = g_pa.view(g_pa.slice(t_all, 1, 2, 6), (seq_pa,))
+    ty_pa = g_pa.paged_attn(tq_pa, tkp_pa, tvp_pa, t_sl, out_name="out")
+    g_pa.mark_output(ty_pa)
+    g_pa.mark_output(t_sl)
+    cg_pa = compile_graph(g_pa, cfg=RTL_EXACT_CFG, verify_banks=True)
+    be_pa = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_pa.load_into(be_pa)
+    o_pa, r_pa = cg_pa.execute(be_pa, {"q": q_pa, "all_idx": all_idx_pa})
+    assert r_pa.bank_conflicts == 0
+    assert np.array_equal(o_pa[t_sl], np.array([7, 1, 5, 3], dtype=np.uint32))
+    k_sel = kp_pa[[7, 1, 5, 3]]
+    v_sel = vp_pa[[7, 1, 5, 3]]
+    sc_ref = (q_pa.astype(np.float32) @ k_sel.astype(np.float32).T) / float(np.sqrt(hd_pa))
+    p_ref = np.exp(sc_ref - sc_ref.max())
+    p_ref = p_ref / p_ref.sum()
+    pa_ref = p_ref @ v_sel.astype(np.float32)
+    pa_cos = float(np.dot(o_pa["out"].ravel(), pa_ref.ravel()) / (np.linalg.norm(o_pa["out"]) * np.linalg.norm(pa_ref)))
+    assert pa_cos > 0.999, f"paged_attn computed idx cos={pa_cos:.6f}"
+
+    # 2b. Back-to-back gather_linear where 2nd gather_linear's idx is computed after 1st gather_linear
+    w_gt = quantize((rng.standard_normal((16, 64)) * 0.2).astype(np.float32), "mx8")
+    x_gl = bf16_round((rng.standard_normal((1, 64)) * 0.3).astype(np.float32))
+    idx_pool = np.array([3, 1, 7, 2, 11, 5, 14, 0], dtype=np.uint32)
+    g_gl = IRGraph("computed_gather_linear_idx")
+    tx_gl = g_gl.input("x", (1, 64), "bf16")
+    tw_gl = g_gl.weight("wt", w_gt)
+    tp_gl = g_gl.input("idx_pool", (8,), "u32")
+    idx1 = g_gl.slice(tp_gl, 0, 0, 4)
+    y1_gl = g_gl.gather_linear(tx_gl, tw_gl, idx1, fmt="mx8", out_name="y1")
+    idx2 = g_gl.slice(tp_gl, 0, 4, 8)
+    y2_gl = g_gl.gather_linear(tx_gl, tw_gl, idx2, fmt="mx8", out_name="y2")
+    g_gl.mark_output(y1_gl)
+    g_gl.mark_output(y2_gl)
+    cg_gl = compile_graph(g_gl, cfg=RTL_EXACT_CFG, verify_banks=True)
+    be_gl = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_gl.load_into(be_gl)
+    o_gl, r_gl = cg_gl.execute(be_gl, {"x": x_gl, "idx_pool": idx_pool})
+    assert r_gl.bank_conflicts == 0
+    w_full_gl = matmul_golden(x_gl, w_gt)
+    assert np.array_equal(o_gl["y1"], w_full_gl[:, [3, 1, 7, 2]])
+    assert np.array_equal(o_gl["y2"], w_full_gl[:, [11, 5, 14, 0]])
+
+    # 2c. Bank 3 64B guard tail overflow raises MemoryError
+    g_b3_cfg = TileConfig(sram_kb=16, sram_banks=8)  # 2048B/bank -> Bank 3 usable = 1984B
+    g_b3 = IRGraph("bank3_guard_tail")
+    g_b3_x = g_b3.input("x", (1, 64), "bf16")
+    g_b3_w = g_b3.weight("wt", quantize(np.zeros((512, 64), dtype=np.float32), "mx8"))
+    g_b3_idx = g_b3.input("idx", (512,), "u32")
+    g_b3.mark_output(g_b3.gather_linear(g_b3_x, g_b3_w, g_b3_idx, fmt="mx8"))
+    try:
+        pass_allocate_sram(g_b3, g_b3_cfg)
+        raise AssertionError("Expected MemoryError when gather_idx fills Bank 3 64B guard tail")
+    except MemoryError:
+        pass
+
+    # 3. Prologue placement skips unused inputs, defers oversized passthrough & never evicts nearer-use inputs
+    cfg_p3 = TileConfig(name="prologue-tiny-16k", sram_kb=16, sram_banks=8)  # 8 banks -> act_limit = 16320B
+    g_un = IRGraph("unused_large_input")
+    g_un.input("unused_huge", (1, 16384), "bf16")
+    tx_un = g_un.input("used_x", (1, 64), "bf16")
+    g_un.mark_output(g_un.relu(tx_un, out_name="y"))
+    al_un = pass_allocate_sram(g_un, cfg_p3)
+    assert "used_x" in al_un.prologue_tensors and "unused_huge" not in al_un.prologue_tensors
+
+    # Oversized epilogue-only passthrough (sz > act_limit) compiles and executes cleanly without eager MemoryError
+    x_pass = bf16_round((rng.standard_normal((1, 8192)) * 0.2).astype(np.float32))
+    g_pass = IRGraph("oversized_passthrough")
+    tx_pass = g_pass.input("x", (1, 8192), "bf16")
+    g_pass.mark_output(tx_pass)
+    cg_pass = compile_graph(g_pass, cfg=cfg_p3, verify_banks=True)
+    be_pass = SimBackend(dram_mb=4, cfg=cfg_p3)
+    cg_pass.load_into(be_pass)
+    o_pass, r_pass = cg_pass.execute(be_pass, {"x": x_pass})
+    assert r_pass.bank_conflicts == 0 and np.array_equal(o_pass["x"], x_pass)
+
+    g_pri = IRGraph("prologue_priority_order")
+    ta = g_pri.input("a_near", (1, 3072), "bf16")
+    tb = g_pri.input("b_mid", (1, 3072), "bf16")
+    tc = g_pri.input("c_far", (1, 3072), "bf16")
+    g_pri.mark_output(g_pri.relu(ta))
+    g_pri.mark_output(g_pri.relu(tb))
+    g_pri.mark_output(g_pri.relu(tc))
+    al_pri = pass_allocate_sram(g_pri, cfg_p3)
+    assert "a_near" in al_pri.prologue_tensors and "b_mid" in al_pri.prologue_tensors
+    assert "c_far" not in al_pri.prologue_tensors, "Farther-use input must defer instead of evicting nearer-use inputs!"
+
+    # 4. IR builder dtype & conv_step single-step shape validation
+    g_chk = IRGraph("ir_dtype_shape_guards")
+    x_bf = g_chk.input("x_bf", (1, 16), "bf16")
+    x_fp = g_chk.input("x_fp", (1, 16), "fp32")
+    x_u32 = g_chk.input("x_u32", (1, 16), "u32")
+    x_bat = g_chk.input("x_bat", (2, 16), "bf16")
+    ws_bf = g_chk.state("ws_bf", (16, 5), dtype="bf16")
+    ws_fp = g_chk.state("ws_fp", (16, 5), dtype="fp32")
+    p_fp = g_chk.input("p_fp", (4, 16), "fp32")
+    st_fp = g_chk.state("st_fp", (16,), dtype="fp32")
+    cs_bf = g_chk.const("cs_bf", np.ones((2, 8), dtype=np.float32), dtype="bf16")
+    cs_fp = g_chk.const("cs_fp", np.ones((2, 8), dtype=np.float32), dtype="fp32")
+    w_lin = g_chk.weight("w_lin", np.zeros((16, 16), dtype=np.float32), dtype="bf16")
+    x_c3_fp = g_chk.input("x_c3_fp", (4, 4, 8), "fp32")
+    w_c4 = g_chk.weight("w_c4", np.zeros((8, 3, 3, 8), dtype=np.float32), dtype="bf16")
+    for bad_fn in (
+        lambda: g_chk.conv_step(x_bat, ws_bf, k=3),
+        lambda: g_chk.conv_step(x_fp, ws_bf, k=3),
+        lambda: g_chk.conv_step(x_bf, ws_fp, k=3),
+        lambda: g_chk.ssm_step(p_fp, st_fp),
+        lambda: g_chk.rope(x_fp, cs_bf),
+        lambda: g_chk.rope(x_bf, cs_fp),
+        lambda: g_chk.pool(x_fp, mode="avgpool", k=2),
+        lambda: g_chk.linear(x_fp, w_lin),
+        lambda: g_chk.conv2d(x_c3_fp, w_c4),
+        lambda: g_chk.matmul(x_fp, x_bf),
+        lambda: g_chk.matmul(x_bf, x_u32),
+    ):
+        try:
+            bad_fn()
+            raise AssertionError("Expected ValueError from IR dtype/shape guard")
+        except ValueError:
+            pass
+
+    # 5. CompiledHybridModel.__init__ zero-initializes rec_state_dram on poisoned backend
+    qwen_hub = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
+    if qwen_hub.exists() and list(qwen_hub.iterdir()):
+        q_store = SafetensorsStore.open(sorted(qwen_hub.iterdir())[0])
+        be_clean = SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG)
+        be_dirty = SimBackend(dram_mb=256, cfg=EDGE_LPDDR5X_CFG)
+        be_dirty.sim.dram[:] = b"\x55" * len(be_dirty.sim.dram)
+        m_clean = CompiledHybridModel(q_store, backend=be_clean, n_layers=1, include_lm_head=False, max_ctx=8)
+        m_dirty = CompiledHybridModel(q_store, backend=be_dirty, n_layers=1, include_lm_head=False, max_ctx=8)
+        h_clean, _ = m_clean.decode_step(1, pos=0)
+        h_dirty, _ = m_dirty.decode_step(1, pos=0)
+        assert np.array_equal(h_clean, h_dirty), "Poisoned DRAM corrupted step-0 DeltaNet rec_state_dram!"
+
+    # 6. Shared weight with multiple explicit formats clones cleanly instead of overwriting fmt
+    w_shared = (rng.standard_normal((32, 64)) * 0.25).astype(np.float32)
+    x_sh = bf16_round((rng.standard_normal((1, 64)) * 0.4).astype(np.float32))
+    g_sh = IRGraph("shared_weight_multi_fmt")
+    tx_sh = g_sh.input("x", (1, 64), "bf16")
+    tw_sh = g_sh.weight("w_shared", w_shared, dtype="bf16")
+    y_mx4 = g_sh.linear(tx_sh, tw_sh, fmt="mx4", out_name="y_mx4")
+    y_mx8 = g_sh.linear(tx_sh, tw_sh, fmt="mx8", out_name="y_mx8")
+    g_sh.mark_output(y_mx4)
+    g_sh.mark_output(y_mx8)
+    cg_sh = compile_graph(g_sh, cfg=RTL_EXACT_CFG, verify_banks=True)
+    fmts_sh = [nd.attrs["fmt"] for nd in cg_sh.fused_graph.nodes if nd.op == "linear"]
+    assert fmts_sh == ["mx4", "mx8"], f"Expected ['mx4', 'mx8'], got {fmts_sh}"
+    be_sh = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_sh.load_into(be_sh)
+    o_sh, _ = cg_sh.execute(be_sh, {"x": x_sh})
+    assert np.array_equal(o_sh["y_mx4"], matmul_golden(x_sh, quantize(w_shared, "mx4")))
+    assert np.array_equal(o_sh["y_mx8"], matmul_golden(x_sh, quantize(w_shared, "mx8")))
+
+    # 7. Pass 1 must not fuse linear+act or SwiGLU across intervening in-place conv_step / flash_attn(store_kv=True)
+    c_cs = 32
+    x_cs = bf16_round((rng.standard_normal((1, c_cs)) * 0.3).astype(np.float32))
+    ws_init = bf16_round((rng.standard_normal((c_cs, 5)) * 0.2).astype(np.float32))
+    w_a = quantize((rng.standard_normal((32, c_cs * 5)) * 0.1).astype(np.float32), "mx8")
+    w_g8 = quantize((rng.standard_normal((32, c_cs * 5)) * 0.1).astype(np.float32), "mx8")
+    w_u8 = quantize((rng.standard_normal((32, c_cs * 5)) * 0.1).astype(np.float32), "mx8")
+    w_d8 = quantize((rng.standard_normal((32, 32)) * 0.1).astype(np.float32), "mx8")
+
+    # 7a. Activation-slot view of ws mutated by intervening conv_step (linear+act)
+    g_la = IRGraph("linear_act_conv_act_hazard")
+    tx_la = g_la.input("x", (1, c_cs), "bf16")
+    tws_la = g_la.state("ws", (c_cs, 5), dtype="bf16", layout="dram")
+    g_la.data[tws_la] = ws_init.copy()
+    ws_flat = g_la.view(tws_la, (1, c_cs * 5))
+    z_la = g_la.linear(ws_flat, g_la.weight("wa", w_a), fmt="mx8")
+    cv_la = g_la.conv_step(tx_la, tws_la, k=3, out_name="cv")
+    y_la = g_la.silu(z_la, out_name="y")
+    g_la.mark_output(cv_la)
+    g_la.mark_output(y_la)
+    cg_la = compile_graph(g_la, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert not any(nd.op == "fused_linear_act" for nd in cg_la.fused_graph.nodes)
+    be_la = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_la.load_into(be_la)
+    o_la, _ = cg_la.execute(be_la, {"x": x_cs})
+    z_pre_ref = matmul_golden(ws_init.reshape(1, -1), w_a)
+    y_pre_ref = bf16_round(z_pre_ref / (1.0 + np.exp(-z_pre_ref)))
+    assert np.array_equal(o_la["y"], y_pre_ref), "linear+act read post-mutation activation state!"
+
+    # 7b. Weight-slot state ws mutated by intervening conv_step (linear(x2, ws, fmt="bf16") -> conv_step -> silu)
+    x2_ws = bf16_round((rng.standard_normal((1, 5)) * 0.3).astype(np.float32))
+    g_lw = IRGraph("linear_act_conv_weight_hazard")
+    tx_lw = g_lw.input("x", (1, c_cs), "bf16")
+    tx2_lw = g_lw.input("x2", (1, 5), "bf16")
+    tws_lw = g_lw.state("ws", (c_cs, 5), dtype="bf16", layout="dram")
+    z_lw = g_lw.linear(tx2_lw, tws_lw, fmt="bf16")
+    cv_lw = g_lw.conv_step(tx_lw, tws_lw, k=3, out_name="cv")
+    y_lw = g_lw.silu(z_lw, out_name="y")
+    g_lw.mark_output(cv_lw)
+    g_lw.mark_output(y_lw)
+    cg_lw = compile_graph(g_lw, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert not any(nd.op == "fused_linear_act" for nd in cg_lw.fused_graph.nodes)
+    be_lw = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_lw.load_into(be_lw)
+    be_lw.write_bf16(cg_lw.io_addrs["ws"][0], ws_init)
+    o_lw, r_lw = cg_lw.execute(be_lw, {"x": x_cs, "x2": x2_ws})
+    assert r_lw.bank_conflicts == 0
+    z_lw_ref = bf16_round(x2_ws.astype(np.float32) @ ws_init.astype(np.float32).T)
+    y_lw_ref = bf16_round(z_lw_ref / (1.0 + np.exp(-z_lw_ref)))
+    assert np.array_equal(o_lw["y"], y_lw_ref), "linear+act read post-mutation weight-slot state!"
+
+    # 7c. KV cache state mutated by intervening flash_attn(store_kv=True)
+    hd_fa, max_ctx_fa = 32, 4
+    q_fa = bf16_round((rng.standard_normal((1, hd_fa)) * 0.3).astype(np.float32))
+    kn_fa = bf16_round((rng.standard_normal((1, hd_fa)) * 0.5 + 1.0).astype(np.float32))
+    vn_fa = bf16_round((rng.standard_normal((1, hd_fa)) * 0.5 - 1.0).astype(np.float32))
+    kc_init = bf16_round((rng.standard_normal((1, max_ctx_fa, hd_fa)) * 0.2).astype(np.float32))
+    vc_init = bf16_round((rng.standard_normal((1, max_ctx_fa, hd_fa)) * 0.2).astype(np.float32))
+    w_kc = quantize((rng.standard_normal((32, max_ctx_fa * hd_fa)) * 0.15).astype(np.float32), "mx8")
+    g_fa = IRGraph("linear_act_flash_attn_kv_hazard")
+    tq_fa = g_fa.input("q", (1, hd_fa), "bf16")
+    tkn_fa = g_fa.input("kn", (1, hd_fa), "bf16")
+    tvn_fa = g_fa.input("vn", (1, hd_fa), "bf16")
+    tkc_fa = g_fa.state("kc", (1, max_ctx_fa, hd_fa), dtype="bf16", layout="dram")
+    tvc_fa = g_fa.state("vc", (1, max_ctx_fa, hd_fa), dtype="bf16", layout="dram")
+    g_fa.data[tkc_fa] = kc_init.copy()
+    g_fa.data[tvc_fa] = vc_init.copy()
+    z_fa = g_fa.linear(g_fa.view(tkc_fa, (1, max_ctx_fa * hd_fa)), g_fa.weight("w_kc", w_kc), fmt="mx8")
+    o_att = g_fa.flash_attn(tq_fa, tkn_fa, tvn_fa, tkc_fa, tvc_fa, n_heads=1, n_kv_heads=1, head_dim=hd_fa, pos=0, max_ctx=max_ctx_fa, store_kv=True, out_name="att")
+    y_fa = g_fa.silu(z_fa, out_name="y")
+    g_fa.mark_output(o_att)
+    g_fa.mark_output(y_fa)
+    cg_fa = compile_graph(g_fa, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert not any(nd.op == "fused_linear_act" for nd in cg_fa.fused_graph.nodes)
+    be_fa = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_fa.load_into(be_fa)
+    o_fa, r_fa = cg_fa.execute(be_fa, {"q": q_fa, "kn": kn_fa, "vn": vn_fa})
+    assert r_fa.bank_conflicts == 0
+    z_fa_ref = matmul_golden(kc_init.reshape(1, -1), w_kc)
+    y_fa_ref = bf16_round(z_fa_ref / (1.0 + np.exp(-z_fa_ref)))
+    assert np.array_equal(o_fa["y"], y_fa_ref), "linear+act read post-flash_attn mutated k_cache!"
+
+    # 7d. SwiGLU with intervening conv_step mutating ws
+    g_sg = IRGraph("swiglu_conv_hazard")
+    tx_sg = g_sg.input("x", (1, c_cs), "bf16")
+    tws_sg = g_sg.state("ws", (c_cs, 5), dtype="bf16", layout="dram")
+    g_sg.data[tws_sg] = ws_init.copy()
+    ws_f2 = g_sg.view(tws_sg, (1, c_cs * 5))
+    gg = g_sg.linear(ws_f2, g_sg.weight("wg", w_g8), fmt="mx8")
+    uu = g_sg.linear(ws_f2, g_sg.weight("wu", w_u8), fmt="mx8")
+    cv_sg = g_sg.conv_step(tx_sg, tws_sg, k=3, out_name="cv")
+    y_sg = g_sg.linear(g_sg.mul(g_sg.silu(gg), uu), g_sg.weight("wd", w_d8), fmt="mx8", out_name="y")
+    g_sg.mark_output(cv_sg)
+    g_sg.mark_output(y_sg)
+    cg_sg = compile_graph(g_sg, cfg=RTL_EXACT_CFG, verify_banks=True)
+    assert not any(nd.op == "fused_swiglu" for nd in cg_sg.fused_graph.nodes)
+    be_sg = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_sg.load_into(be_sg)
+    o_sg, _ = cg_sg.execute(be_sg, {"x": x_cs})
+    g_r8 = matmul_golden(ws_init.reshape(1, -1), w_g8)
+    u_r8 = matmul_golden(ws_init.reshape(1, -1), w_u8)
+    sg_ref = matmul_golden(bf16_round(bf16_round(g_r8 / (1.0 + np.exp(-g_r8))) * u_r8), w_d8)
+    assert np.array_equal(o_sg["y"], sg_ref), "SwiGLU read post-mutation state!"
+
+    # 7e. Default layout="sram" state mutated by conv_step then read as streamed linear weight (bit-exact post-mutation)
+    g_sram_w = IRGraph("sram_state_conv_then_linear_weight")
+    tx_sw2 = g_sram_w.input("x", (1, c_cs), "bf16")
+    tx2_sw2 = g_sram_w.input("x2", (1, 5), "bf16")
+    tws_sw2 = g_sram_w.state("ws", (c_cs, 5), dtype="bf16")  # default layout="sram"
+    cv_sw2 = g_sram_w.conv_step(tx_sw2, tws_sw2, k=3, out_name="cv")
+    y_sw2 = g_sram_w.linear(tx2_sw2, tws_sw2, fmt="bf16", out_name="y")
+    g_sram_w.mark_output(cv_sw2)
+    g_sram_w.mark_output(y_sw2)
+    cg_sw2 = compile_graph(g_sram_w, cfg=RTL_EXACT_CFG, verify_banks=True)
+    be_sw2 = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_sw2.load_into(be_sw2)
+    be_sw2.write_bf16(cg_sw2.io_addrs["ws"][0], ws_init)
+    o_sw2, r_sw2 = cg_sw2.execute(be_sw2, {"x": x_cs, "x2": x2_ws})
+    assert r_sw2.bank_conflicts == 0
+    ws_post = be_sw2.read_bf16(cg_sw2.io_addrs["ws"][0], (c_cs, 5))
+    assert not np.array_equal(ws_post, ws_init), "Expected conv_step to mutate ws"
+    assert np.array_equal(
+        o_sw2["y"], bf16_round(x2_ws.astype(np.float32) @ ws_post.astype(np.float32).T)
+    ), "Streamed linear after conv_step on layout=sram state did not observe post-mutation DRAM!"
+
+    # 7e2. linear -> conv_step(mutates ws) -> linear(h, ws, fmt="bf16"): prefetch must not read pre-mutation ws
+    w0_pf = quantize((rng.standard_normal((5, 32)) * 0.2).astype(np.float32), "mx8")
+    x0_pf = bf16_round((rng.standard_normal((1, 32)) * 0.3).astype(np.float32))
+    g_pf_ws = IRGraph("linear_conv_step_linear_state_prefetch_hazard")
+    tx0_pf = g_pf_ws.input("x0", (1, 32), "bf16")
+    txc_pf = g_pf_ws.input("x_cs", (1, c_cs), "bf16")
+    tws_pf = g_pf_ws.state("ws", (c_cs, 5), dtype="bf16")
+    h_pf = g_pf_ws.linear(tx0_pf, g_pf_ws.weight("w0", w0_pf), fmt="mx8")
+    cv_pf = g_pf_ws.conv_step(txc_pf, tws_pf, k=3, out_name="cv")
+    y_pf = g_pf_ws.linear(h_pf, tws_pf, fmt="bf16", out_name="y")
+    g_pf_ws.mark_output(cv_pf)
+    g_pf_ws.mark_output(y_pf)
+    cg_pf_ws = compile_graph(g_pf_ws, cfg=RTL_EXACT_CFG, verify_banks=True)
+    be_pf_ws = SimBackend(dram_mb=4, cfg=RTL_EXACT_CFG)
+    cg_pf_ws.load_into(be_pf_ws)
+    be_pf_ws.write_bf16(cg_pf_ws.io_addrs["ws"][0], ws_init)
+    o_pf_ws, r_pf_ws = cg_pf_ws.execute(be_pf_ws, {"x0": x0_pf, "x_cs": x_cs})
+    assert r_pf_ws.bank_conflicts == 0
+    ws_pf_post = be_pf_ws.read_bf16(cg_pf_ws.io_addrs["ws"][0], (c_cs, 5))
+    h_pf_ref = matmul_golden(x0_pf, w0_pf)
+    assert np.array_equal(
+        o_pf_ws["y"], bf16_round(h_pf_ref.astype(np.float32) @ ws_pf_post.astype(np.float32).T)
+    ), "Lookahead prefetch read stale pre-conv_step ws into w_pong!"
+
+    # 7f. Dynamic input/state weight guards: conv2d, tiled/K-chunked linear, and mismatched quantized fmt
+    g_dyn_c = IRGraph("dyn_state_conv2d_reject")
+    g_dyn_c.mark_output(g_dyn_c.conv2d(g_dyn_c.input("x", (4, 4, 8), "bf16"), g_dyn_c.state("w", (8, 3, 3, 8), dtype="bf16")))
+    try:
+        compile_graph(g_dyn_c, cfg=RTL_EXACT_CFG)
+        raise AssertionError("Expected NotImplementedError for dynamic state weight in conv2d")
+    except NotImplementedError:
+        pass
+
+    g_dyn_t = IRGraph("dyn_state_tiled_linear_reject")
+    g_dyn_t.mark_output(g_dyn_t.linear(g_dyn_t.input("x", (8, 32), "bf16"), g_dyn_t.state("w", (32, 32), dtype="bf16"), fmt="bf16"))
+    try:
+        compile_graph(g_dyn_t, cfg=RTL_EXACT_CFG)
+        raise AssertionError("Expected NotImplementedError for dynamic state weight in tiled linear (M>4)")
+    except NotImplementedError:
+        pass
+
+    g_dyn_f = IRGraph("dyn_state_quant_fmt_reject")
+    g_dyn_f.mark_output(g_dyn_f.linear(g_dyn_f.input("x", (1, 32), "bf16"), g_dyn_f.state("w", (32, 32), dtype="bf16"), fmt="mx4"))
+    try:
+        compile_graph(g_dyn_f, cfg=RTL_EXACT_CFG)
+        raise AssertionError("Expected ValueError when requesting mx4 on bf16 dynamic state weight")
+    except ValueError:
+        pass
+
+    # 8. LOOP dim0=2 fixpoint cap converges cleanly on 1 extra iteration
+    pr_l2 = verify_program_zero_bank_conflicts([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=64),
+        wait_dma(1 << 0),
+        Inst(op=Op.LOOP, dst=0, dim0=2),
+        Inst(op=Op.HALT),
+    ], EDGE_LPDDR5X_CFG)
+    assert pr_l2.verified, f"Expected LOOP dim0=2 to verify cleanly: {pr_l2.conflicts}"
+
+    # 9. mesh.py BF16 non-32-multiple inter (inter=40, T=2 -> shard=20)
+    d_m, inter_m = 20, 40
+    xm = bf16_round((rng.standard_normal((1, d_m)) * 0.3).astype(np.float32))
+    wgm = bf16_round((rng.standard_normal((inter_m, d_m)) * 0.2).astype(np.float32))
+    wum = bf16_round((rng.standard_normal((inter_m, d_m)) * 0.2).astype(np.float32))
+    wdm = bf16_round((rng.standard_normal((d_m, inter_m)) * 0.2).astype(np.float32))
+    ym, sm = run_sharded_swiglu_mlp(
+        x=xm, w_gate=wgm, w_up=wum, w_down=wdm, mesh_cfg=MeshConfig(n_tiles=2), fmt="bf16",
+    )
+    assert sm.bank_conflicts == 0
+    gm_ref = xm @ wgm.T
+    um_ref = xm @ wum.T
+    ym_ref = ((gm_ref / (1.0 + np.exp(-gm_ref))) * um_ref) @ wdm.T
+    cos_m = float(np.dot(ym.ravel(), ym_ref.ravel()) / (np.linalg.norm(ym) * np.linalg.norm(ym_ref)))
+    assert cos_m > 0.999, f"mesh BF16 non-32-multiple inter cos={cos_m:.6f}"
+
 TESTS = (
     test_real_cached_safetensors_ir,
     test_sim_full_real_transformer_layer_bit_exact,
@@ -2415,4 +2817,5 @@ TESTS = (
     test_tiled_matmul_conv2d_kn_streaming_and_gather,
     test_external_dram_arena_and_vel27_regressions,
     test_vel28_slice1_compiler_and_model_regressions,
+    test_compiler_prefetch_gather_idx_fusion_and_mesh_bf16,
 )

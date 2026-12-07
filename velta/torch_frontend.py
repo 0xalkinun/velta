@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import operator
 from typing import Any, Callable
+import warnings
 import weakref
 import numpy as np
 import torch
@@ -167,11 +168,20 @@ def _const_fold(ep: torch.export.ExportedProgram, seeds: dict[str, torch.Tensor]
                 continue
             leaves, _ = pytree.tree_flatten((node.args, node.kwargs))
             if not any(isinstance(v, torch.fx.Node) and v.name not in consts for v in leaves):
+                args_r, kw_r = pytree.tree_map(lambda v: consts[v.name] if isinstance(v, torch.fx.Node) else v, (node.args, node.kwargs))
+                if node.target in (aten.dropout.default, aten.native_dropout.default):
+                    p = float(args_r[1]) if len(args_r) > 1 else float(kw_r.get("p", 0.0))
+                    training = bool(args_r[2]) if len(args_r) > 2 else bool(kw_r.get("train", kw_r.get("training", False)))
+                    if training and p > 0.0:
+                        raise NotImplementedError("Training-mode dropout is not supported; call model.eval() first")
+                    val = node.target(*args_r, **kw_r)
+                    if isinstance(val, (torch.Tensor, tuple, list, int, float, bool)):
+                        consts[node.name] = val
+                    continue
                 if _is_impure_op(node.target):
                     raise NotImplementedError(
                         f"Nondeterministic or uninitialized op {node.target} cannot be constant-folded on Velta"
                     )
-                args_r, kw_r = pytree.tree_map(lambda v: consts[v.name] if isinstance(v, torch.fx.Node) else v, (node.args, node.kwargs))
                 val = node.target(*args_r, **kw_r)
                 if isinstance(val, (torch.Tensor, tuple, list, int, float, bool)):
                     consts[node.name] = val
@@ -192,7 +202,7 @@ def _match_norm_patterns(
 
     def _unwrap_into(node: Any, acc: set[torch.fx.Node]) -> Any:
         u = _unwrap_float_noop(node)
-        acc |= _chain(node, u)
+        acc.update(_chain(node, u))
         return u
 
     def _match_gemma_weight(w_c: torch.fx.Node, w_shp: tuple[int, ...]) -> tuple[torch.fx.Node, float, set[torch.fx.Node]] | None:
@@ -408,6 +418,7 @@ class _TorchLowerer:
         self.c_cache: dict[str, str] = {}
         self.w_cache: dict[Any, Any] = {}
         self.idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = {}
+        self._tracked_idx_irs: set[str] = set()
         self.nhwc: set[str] = set()
         self._nchw_cache: dict[str, str] = {}
         self._nhwc_cache: dict[str, str] = {}
@@ -595,11 +606,47 @@ class _TorchLowerer:
                 break
         return None
 
-    def _track_idx_bound(self, arg: Any, limit: int) -> None:
-        tracked = self._root_user_input(arg)
-        if tracked is not None:
-            root_in, steps = tracked
-            self.idx_bounds.setdefault(root_in, []).append((steps, limit))
+    def _track_idx_bound(self, arg: Any, limit: int, *ir_names: str) -> bool:
+        def _bind(node_arg: Any) -> bool:
+            tracked = self._root_user_input(node_arg)
+            if tracked is not None:
+                root_in, steps = tracked
+                self.idx_bounds.setdefault(root_in, []).append((steps, limit))
+                return True
+            if isinstance(node_arg, torch.fx.Node):
+                cval = self.const_vals.get(node_arg.name)
+                if isinstance(cval, torch.Tensor):
+                    if cval.numel() > 0:
+                        ci = cval.to(torch.long)
+                        if int(ci.min().item()) < 0 or int(ci.max().item()) >= limit:
+                            raise IndexError(f"Constant gather index out of range [0, {limit})")
+                    return True
+                if node_arg.op == "call_function":
+                    t = node_arg.target
+                    if t in (
+                        _NOOP_OPS
+                        | _CAST_OPS
+                        | _VIEW_OPS
+                        | {
+                            aten.expand.default,
+                            aten.t.default,
+                            aten.transpose.int,
+                            aten.permute.default,
+                            aten.repeat_interleave.self_int,
+                        }
+                    ):
+                        return _bind(node_arg.args[0])
+                    if t == aten.cat.default:
+                        elems = node_arg.args[0]
+                        if isinstance(elems, (list, tuple)) and elems:
+                            results = [_bind(e) for e in elems]
+                            return all(results)
+            return False
+
+        ok = _bind(arg)
+        if ok:
+            self._tracked_idx_irs.update(ir_names)
+        return ok
 
     def _static_tensor(self, arg: Any) -> torch.Tensor | None:
         if not isinstance(arg, torch.fx.Node):
@@ -652,61 +699,30 @@ class _TorchLowerer:
             return _LAZY
         return self._ir_raw(src)
 
-    def _lower_structural(self, node: torch.fx.Node) -> Any:
+    def _lower_transpose_permute(self, node: torch.fx.Node) -> Any:
         g, tgt, a = self.g, node.target, node.args
-        if tgt == operator.getitem:
-            return self.env[a[0].name][a[1]]
-        if tgt in _VIEW_OPS or tgt == aten.expand.default:
-            shp = _node_shape(node)
-            if shp is None:
-                raise NotImplementedError(f"Missing shape metadata on {tgt}")
-            ix, shp = self._ir(a[0]), shp or (1,)
-            if tgt == aten.expand.default:
-                return _expand_to_shape(g, ix, shp)
-            return ix if g.tensors[ix].shape == shp else g.view(ix, shp)
-        if tgt == aten.repeat_interleave.self_int:
-            ix, reps = self._ir(a[0]), int(a[1])
-            if reps < 1:
-                raise NotImplementedError(f"repeat_interleave requires repeats >= 1 (got {reps})")
-            dim_a, shp = (a[2] if len(a) > 2 else node.kwargs.get("dim")), g.tensors[ix].shape
-            if reps == 1:
-                return ix if dim_a is not None else (ix if len(shp) == 1 else g.view(ix, (g.tensors[ix].numel,)))
-            if dim_a is None:
-                n_el = g.tensors[ix].numel
-                return g.view(g.cat([g.view(ix, (n_el, 1))] * reps, dim=1), (n_el * reps,))
-            dim = int(dim_a) % len(shp)
-            u = g.view(ix, (*shp[: dim + 1], 1, *shp[dim + 1 :]))
-            return g.view(g.cat([u] * reps, dim=dim + 1), (*shp[:dim], shp[dim] * reps, *shp[dim + 1 :]))
-        if tgt in (aten.t.default, aten.transpose.int, aten.permute.default):
-            s_shp = _node_shape(a[0])
-            if tgt == aten.t.default:
-                if s_shp is not None and len(s_shp) < 2:
-                    return self._ir(a[0])
-                self.lazy_t[node.name] = a[0]
-                return _LAZY
-            if tgt == aten.transpose.int and s_shp is not None and len(s_shp) == 2 and {int(a[1]) % 2, int(a[2]) % 2} == {0, 1}:
-                self.lazy_t[node.name] = a[0]
-                return _LAZY
-            ix = self._ir(a[0])
-            nd = len(g.tensors[ix].shape)
-            if tgt == aten.permute.default:
-                pm = tuple(int(p) % nd for p in a[1])
-            else:
-                pm_l = list(range(nd))
-                d0, d1 = int(a[1]) % nd, int(a[2]) % nd
-                pm_l[d0], pm_l[d1] = pm_l[d1], pm_l[d0]
-                pm = tuple(pm_l)
-            return _perm_or_view(g, ix, pm)
-        if tgt == aten.cat.default:
-            dim = int(a[1]) if len(a) > 1 else 0
-            if a[0] and all(self._is_nhwc_arg(t) for t in a[0]):
-                xs_nh = [self._ir_raw(t) for t in a[0]]
-                nh_dim = (0, 3, 1, 2)[dim % 4]
-                out = xs_nh[0] if len(xs_nh) == 1 else g.cat(xs_nh, dim=nh_dim)
-                self.nhwc.add(out)
-                return out
-            xs = [self._ir(t) for t in a[0]]
-            return xs[0] if len(xs) == 1 else g.cat(xs, dim=dim)
+        s_shp = _node_shape(a[0])
+        if tgt == aten.t.default:
+            if s_shp is not None and len(s_shp) < 2:
+                return self._ir(a[0])
+            self.lazy_t[node.name] = a[0]
+            return _LAZY
+        if tgt == aten.transpose.int and s_shp is not None and len(s_shp) == 2 and {int(a[1]) % 2, int(a[2]) % 2} == {0, 1}:
+            self.lazy_t[node.name] = a[0]
+            return _LAZY
+        ix = self._ir(a[0])
+        nd = len(g.tensors[ix].shape)
+        if tgt == aten.permute.default:
+            pm = tuple(int(p) % nd for p in a[1])
+        else:
+            pm_l = list(range(nd))
+            d0, d1 = int(a[1]) % nd, int(a[2]) % nd
+            pm_l[d0], pm_l[d1] = pm_l[d1], pm_l[d0]
+            pm = tuple(pm_l)
+        return _perm_or_view(g, ix, pm)
+
+    def _lower_embedding_index_select(self, node: torch.fx.Node) -> str:
+        g, tgt, a = self.g, node.target, node.args
         if tgt == aten.embedding.default:
             scale_grad = bool(a[3]) if len(a) > 3 else bool(node.kwargs.get("scale_grad_by_freq", False))
             sparse = bool(a[4]) if len(a) > 4 else bool(node.kwargs.get("sparse", False))
@@ -739,44 +755,46 @@ class _TorchLowerer:
                 idx_l = idx_t.to(torch.long)
                 if int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= v_rows:
                     raise IndexError(f"aten.embedding constant index out of range [0, {v_rows})")
-            self._track_idx_bound(a[1], v_rows)
             n_idx = g.tensors[idx_ir].numel
             idx_1d = idx_ir if g.tensors[idx_ir].shape == (n_idx,) else g.view(idx_ir, (n_idx,))
+            self._track_idx_bound(a[1], v_rows, idx_ir, idx_1d)
             out_2d = g.gather(w_ir, idx_1d)
             idx_orig = _node_shape(a[1])
             out_shp = (*idx_orig, d_dim) if idx_orig is not None else (*g.tensors[idx_ir].shape, d_dim)
             return out_2d if g.tensors[out_2d].shape == out_shp else g.view(out_2d, out_shp)
-        if tgt == aten.index_select.default:
-            idx_dt = _node_dtype(a[2])
-            if idx_dt is not None and (idx_dt.is_floating_point or idx_dt == torch.bool):
-                raise NotImplementedError(f"aten.index_select requires integer index tensor, got {idx_dt}")
-            ix = self._ir(a[0])
-            self._require_float("index_select", ix)
-            shp = g.tensors[ix].shape
-            d = int(a[1]) % len(shp)
-            dim_len = shp[d]
-            idx_c = self.const_vals.get(a[2].name) if isinstance(a[2], torch.fx.Node) else None
-            if isinstance(idx_c, torch.Tensor) and idx_c.numel() > 0:
-                idx_l = idx_c.to(torch.long)
-                if int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= dim_len:
-                    raise IndexError(f"aten.index_select constant index out of range [0, {dim_len})")
-            idx_ir = self._ir(a[2])
-            if g.tensors[idx_ir].dtype != "u32" or len(g.tensors[idx_ir].shape) != 1:
-                raise NotImplementedError(f"aten.index_select requires 1D u32 index (got {g.tensors[idx_ir].shape}/{g.tensors[idx_ir].dtype})")
-            self._track_idx_bound(a[2], dim_len)
-            n_idx = g.tensors[idx_ir].shape[0]
-            outer = int(math.prod(shp[:d]))
-            inner = int(math.prod(shp[d + 1 :]))
-            out_shp = (*shp[:d], n_idx, *shp[d + 1 :])
-            if outer == 1:
-                t2 = ix if shp == (dim_len, inner) else g.view(ix, (dim_len, inner))
-                y2 = g.gather(t2, idx_ir)
-                return y2 if g.tensors[y2].shape == out_shp else g.view(y2, out_shp)
-            x3 = ix if shp == (outer, dim_len, inner) else g.view(ix, (outer, dim_len, inner))
-            parts = [g.gather(self._row(x3, o, (dim_len, inner)), idx_ir) for o in range(outer)]
-            cat_y = g.cat(parts, dim=0)
-            return cat_y if g.tensors[cat_y].shape == out_shp else g.view(cat_y, out_shp)
-        # Slice / select / unbind / chunk / split
+
+        idx_dt = _node_dtype(a[2])
+        if idx_dt is not None and (idx_dt.is_floating_point or idx_dt == torch.bool):
+            raise NotImplementedError(f"aten.index_select requires integer index tensor, got {idx_dt}")
+        ix = self._ir(a[0])
+        self._require_float("index_select", ix)
+        shp = g.tensors[ix].shape
+        d = int(a[1]) % len(shp)
+        dim_len = shp[d]
+        idx_c = self.const_vals.get(a[2].name) if isinstance(a[2], torch.fx.Node) else None
+        if isinstance(idx_c, torch.Tensor) and idx_c.numel() > 0:
+            idx_l = idx_c.to(torch.long)
+            if int(idx_l.min().item()) < 0 or int(idx_l.max().item()) >= dim_len:
+                raise IndexError(f"aten.index_select constant index out of range [0, {dim_len})")
+        idx_ir = self._ir(a[2])
+        if g.tensors[idx_ir].dtype != "u32" or len(g.tensors[idx_ir].shape) != 1:
+            raise NotImplementedError(f"aten.index_select requires 1D u32 index (got {g.tensors[idx_ir].shape}/{g.tensors[idx_ir].dtype})")
+        self._track_idx_bound(a[2], dim_len, idx_ir)
+        n_idx = g.tensors[idx_ir].shape[0]
+        outer = int(math.prod(shp[:d]))
+        inner = int(math.prod(shp[d + 1 :]))
+        out_shp = (*shp[:d], n_idx, *shp[d + 1 :])
+        if outer == 1:
+            t2 = ix if shp == (dim_len, inner) else g.view(ix, (dim_len, inner))
+            y2 = g.gather(t2, idx_ir)
+            return y2 if g.tensors[y2].shape == out_shp else g.view(y2, out_shp)
+        x3 = ix if shp == (outer, dim_len, inner) else g.view(ix, (outer, dim_len, inner))
+        parts = [g.gather(self._row(x3, o, (dim_len, inner)), idx_ir) for o in range(outer)]
+        cat_y = g.cat(parts, dim=0)
+        return cat_y if g.tensors[cat_y].shape == out_shp else g.view(cat_y, out_shp)
+
+    def _lower_slice_split(self, node: torch.fx.Node) -> Any:
+        g, tgt, a = self.g, node.target, node.args
         ix = self._ir(a[0])
         shp = g.tensors[ix].shape
         if tgt == aten.slice.Tensor:
@@ -809,6 +827,47 @@ class _TorchLowerer:
             parts.append(g.slice(ix, dim, cur, cur + sz))
             cur += sz
         return tuple(parts)
+
+    def _lower_structural(self, node: torch.fx.Node) -> Any:
+        g, tgt, a = self.g, node.target, node.args
+        if tgt == operator.getitem:
+            return self.env[a[0].name][a[1]]
+        if tgt in _VIEW_OPS or tgt == aten.expand.default:
+            shp = _node_shape(node)
+            if shp is None:
+                raise NotImplementedError(f"Missing shape metadata on {tgt}")
+            ix, shp = self._ir(a[0]), shp or (1,)
+            if tgt == aten.expand.default:
+                return _expand_to_shape(g, ix, shp)
+            return ix if g.tensors[ix].shape == shp else g.view(ix, shp)
+        if tgt == aten.repeat_interleave.self_int:
+            ix, reps = self._ir(a[0]), int(a[1])
+            if reps < 1:
+                raise NotImplementedError(f"repeat_interleave requires repeats >= 1 (got {reps})")
+            dim_a, shp = (a[2] if len(a) > 2 else node.kwargs.get("dim")), g.tensors[ix].shape
+            if reps == 1:
+                return ix if dim_a is not None else (ix if len(shp) == 1 else g.view(ix, (g.tensors[ix].numel,)))
+            if dim_a is None:
+                n_el = g.tensors[ix].numel
+                return g.view(g.cat([g.view(ix, (n_el, 1))] * reps, dim=1), (n_el * reps,))
+            dim = int(dim_a) % len(shp)
+            u = g.view(ix, (*shp[: dim + 1], 1, *shp[dim + 1 :]))
+            return g.view(g.cat([u] * reps, dim=dim + 1), (*shp[:dim], shp[dim] * reps, *shp[dim + 1 :]))
+        if tgt in (aten.t.default, aten.transpose.int, aten.permute.default):
+            return self._lower_transpose_permute(node)
+        if tgt == aten.cat.default:
+            dim = int(a[1]) if len(a) > 1 else 0
+            if a[0] and all(self._is_nhwc_arg(t) for t in a[0]):
+                xs_nh = [self._ir_raw(t) for t in a[0]]
+                nh_dim = (0, 3, 1, 2)[dim % 4]
+                out = xs_nh[0] if len(xs_nh) == 1 else g.cat(xs_nh, dim=nh_dim)
+                self.nhwc.add(out)
+                return out
+            xs = [self._ir(t) for t in a[0]]
+            return xs[0] if len(xs) == 1 else g.cat(xs, dim=dim)
+        if tgt in (aten.embedding.default, aten.index_select.default):
+            return self._lower_embedding_index_select(node)
+        return self._lower_slice_split(node)
 
     def _nhwc_bin_operand(self, arg: Any) -> str | None:
         sv = self._static_scalar(arg)
@@ -1108,8 +1167,10 @@ class _TorchLowerer:
                 outs.append(g.view(g.matmul(g.softmax(sc), v2, transpose_b=True), (1, sq, hd_v)))
         return g.view(g.cat(outs, dim=0), out_gen_shp)
 
-    def _lower_conv(self, node: torch.fx.Node) -> str:
-        g, tgt, a = self.g, node.target, node.args
+    def _parse_conv_args(
+        self, node: torch.fx.Node
+    ) -> tuple[bool, Any, torch.fx.Node, torch.Tensor, str | None, int, int, tuple[int, ...], tuple[int, ...], tuple[int, ...], int]:
+        tgt, a = node.target, node.args
         if tgt == aten.convolution.default:
             x_n, w_n, bias_n, st, pad_a, dil, transp, out_pad, groups = a[:9]
             if bool(transp) or any(int(v) != 0 for v in out_pad):
@@ -1149,93 +1210,105 @@ class _TorchLowerer:
         ir_b = self._ir(bias_n) if bias_n is not None else None
         if ir_b is not None:
             self._require_float(f"{op_name}.bias", ir_b)
+        return is_1d, x_n, w_n, wt, ir_b, cout, cin_g, tuple(k_dims), stride, pad, groups
 
-        if not is_1d:
-            xh4 = self._as_nhwc(x_n)
-            self._require_float(op_name, xh4)
-            b_sz, h_in, w_in, c_in = g.tensors[xh4].shape
-            if c_in != cin_g * groups or cout % groups != 0:
-                raise ValueError(f"conv2d channel/group mismatch: Cin={c_in}, Cout={cout}, cin_g={cin_g}, groups={groups}")
-            kh, kw = k_dims[0], k_dims[1]
-            sh, sw, ph, pw = stride[0], stride[1], pad[0], pad[1]
-            oh = (h_in + 2 * ph - kh) // sh + 1
-            ow = (w_in + 2 * pw - kw) // sw + 1
-            if oh < 1 or ow < 1:
-                raise ValueError(f"conv2d output spatial size < 1: in=({h_in},{w_in}), k=({kh},{kw}), s=({sh},{sw}), p=({ph},{pw})")
-            if groups == 1:
-                ckey = (w_n.name, "c2d")
-                if ckey not in self.w_cache:
-                    self.w_cache[ckey] = g.weight(f"{w_n.name}_ohwc", np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy(), dtype="bf16")
-                ir_w = self.w_cache[ckey]
-                b_outs: list[str] = []
-                for bi in range(b_sz):
-                    xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
-                    yh3 = g.conv2d(xh3, ir_w, stride=(sh, sw), padding=(ph, pw))
-                    if ir_b is not None:
-                        yh3 = g.add(yh3, ir_b)
-                    b_outs.append(g.view(yh3, (1, oh, ow, cout)))
-                out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
-            elif groups == c_in and cout == c_in and cin_g == 1:
-                cur = xh4
-                if ph > 0:
-                    zh = g.const(f"%dw2ph_{node.name}", np.zeros((b_sz, ph, w_in, c_in), dtype=np.float32), dtype="bf16")
-                    cur = g.cat([zh, cur, zh], dim=1)
-                h_pad = h_in + 2 * ph
-                if pw > 0:
-                    zw = g.const(f"%dw2pw_{node.name}", np.zeros((b_sz, h_pad, pw, c_in), dtype=np.float32), dtype="bf16")
-                    cur = g.cat([zw, cur, zw], dim=2)
-                w_pad = w_in + 2 * pw
-                ckey = (w_n.name, "dw2_taps")
-                if ckey not in self.w_cache:
-                    w_np = _to_np(wt, "bf16").reshape(c_in, kh, kw)
-                    self.w_cache[ckey] = {
-                        (ky, kx): g.weight(f"{w_n.name}_dw_{ky}_{kx}", w_np[:, ky, kx].copy(), dtype="bf16")
-                        for ky in range(kh)
-                        for kx in range(kw)
-                    }
-                taps, acc = self.w_cache[ckey], None
-                for ky in range(kh):
-                    if sh == 1:
-                        row_sl = cur if (ky == 0 and oh == h_pad) else g.slice(cur, 1, ky, ky + oh)
+    def _lower_conv2d(
+        self, node: torch.fx.Node, x_n: Any, w_n: torch.fx.Node, wt: torch.Tensor, ir_b: str | None,
+        cout: int, cin_g: int, k_dims: tuple[int, ...], stride: tuple[int, ...], pad: tuple[int, ...], groups: int,
+    ) -> str:
+        g = self.g
+        x_raw = self._ir_raw(x_n)
+        if len(g.tensors[x_raw].shape) != 4:
+            raise NotImplementedError(f"conv2d expects 4D NCHW input (got {g.tensors[x_raw].shape})")
+        xh4 = self._as_nhwc(x_n)
+        self._require_float("conv2d", xh4)
+        b_sz, h_in, w_in, c_in = g.tensors[xh4].shape
+        if c_in != cin_g * groups or cout % groups != 0:
+            raise ValueError(f"conv2d channel/group mismatch: Cin={c_in}, Cout={cout}, cin_g={cin_g}, groups={groups}")
+        kh, kw = k_dims[0], k_dims[1]
+        sh, sw, ph, pw = stride[0], stride[1], pad[0], pad[1]
+        oh = (h_in + 2 * ph - kh) // sh + 1
+        ow = (w_in + 2 * pw - kw) // sw + 1
+        if oh < 1 or ow < 1:
+            raise ValueError(f"conv2d output spatial size < 1: in=({h_in},{w_in}), k=({kh},{kw}), s=({sh},{sw}), p=({ph},{pw})")
+        if groups == 1:
+            ckey = (w_n.name, "c2d")
+            if ckey not in self.w_cache:
+                self.w_cache[ckey] = g.weight(f"{w_n.name}_ohwc", np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy(), dtype="bf16")
+            ir_w = self.w_cache[ckey]
+            b_outs: list[str] = []
+            for bi in range(b_sz):
+                xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
+                yh3 = g.conv2d(xh3, ir_w, stride=(sh, sw), padding=(ph, pw))
+                if ir_b is not None:
+                    yh3 = g.add(yh3, ir_b)
+                b_outs.append(g.view(yh3, (1, oh, ow, cout)))
+            out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
+        elif groups == c_in and cout == c_in and cin_g == 1:
+            cur = xh4
+            if ph > 0:
+                zh = g.const(f"%dw2ph_{node.name}", np.zeros((b_sz, ph, w_in, c_in), dtype=np.float32), dtype="bf16")
+                cur = g.cat([zh, cur, zh], dim=1)
+            h_pad = h_in + 2 * ph
+            if pw > 0:
+                zw = g.const(f"%dw2pw_{node.name}", np.zeros((b_sz, h_pad, pw, c_in), dtype=np.float32), dtype="bf16")
+                cur = g.cat([zw, cur, zw], dim=2)
+            w_pad = w_in + 2 * pw
+            ckey = (w_n.name, "dw2_taps")
+            if ckey not in self.w_cache:
+                w_np = _to_np(wt, "bf16").reshape(c_in, kh, kw)
+                self.w_cache[ckey] = {
+                    (ky, kx): g.weight(f"{w_n.name}_dw_{ky}_{kx}", w_np[:, ky, kx].copy(), dtype="bf16")
+                    for ky in range(kh)
+                    for kx in range(kw)
+                }
+            taps, acc = self.w_cache[ckey], None
+            for ky in range(kh):
+                if sh == 1:
+                    row_sl = cur if (ky == 0 and oh == h_pad) else g.slice(cur, 1, ky, ky + oh)
+                else:
+                    row_sl = g.cat([g.slice(cur, 1, ky + oy * sh, ky + oy * sh + 1) for oy in range(oh)], dim=1)
+                for kx in range(kw):
+                    if sw == 1:
+                        tap_x = row_sl if (kx == 0 and ow == w_pad) else g.slice(row_sl, 2, kx, kx + ow)
                     else:
-                        row_sl = g.cat([g.slice(cur, 1, ky + oy * sh, ky + oy * sh + 1) for oy in range(oh)], dim=1)
-                    for kx in range(kw):
-                        if sw == 1:
-                            tap_x = row_sl if (kx == 0 and ow == w_pad) else g.slice(row_sl, 2, kx, kx + ow)
-                        else:
-                            tap_x = g.cat([g.slice(row_sl, 2, kx + ox * sw, kx + ox * sw + 1) for ox in range(ow)], dim=2)
-                        term = g.mul(tap_x, taps[(ky, kx)])
-                        acc = term if acc is None else g.add(acc, term)
-                assert acc is not None
-                out_nh = g.add(acc, ir_b) if ir_b is not None else acc
-            else:
-                cout_g = cout // groups
-                ckey = (w_n.name, "c2d_g", groups)
-                if ckey not in self.w_cache:
-                    w_ohwc = np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy()
-                    self.w_cache[ckey] = [
-                        g.weight(f"{w_n.name}_g{gi}", w_ohwc[gi * cout_g : (gi + 1) * cout_g].copy(), dtype="bf16")
-                        for gi in range(groups)
-                    ]
-                w_groups = self.w_cache[ckey]
-                b_outs = []
-                for bi in range(b_sz):
-                    xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
-                    g_outs = [
-                        g.conv2d(g.slice(xh3, 2, gi * cin_g, (gi + 1) * cin_g), w_groups[gi], stride=(sh, sw), padding=(ph, pw))
-                        for gi in range(groups)
-                    ]
-                    yh3 = g.cat(g_outs, dim=2)
-                    if ir_b is not None:
-                        yh3 = g.add(yh3, ir_b)
-                    b_outs.append(g.view(yh3, (1, oh, ow, cout)))
-                out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
-            self.nhwc.add(out_nh)
-            return out_nh
+                        tap_x = g.cat([g.slice(row_sl, 2, kx + ox * sw, kx + ox * sw + 1) for ox in range(ow)], dim=2)
+                    term = g.mul(tap_x, taps[(ky, kx)])
+                    acc = term if acc is None else g.add(acc, term)
+            assert acc is not None
+            out_nh = g.add(acc, ir_b) if ir_b is not None else acc
+        else:
+            cout_g = cout // groups
+            ckey = (w_n.name, "c2d_g", groups)
+            if ckey not in self.w_cache:
+                w_ohwc = np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy()
+                self.w_cache[ckey] = [
+                    g.weight(f"{w_n.name}_g{gi}", w_ohwc[gi * cout_g : (gi + 1) * cout_g].copy(), dtype="bf16")
+                    for gi in range(groups)
+                ]
+            w_groups = self.w_cache[ckey]
+            b_outs = []
+            for bi in range(b_sz):
+                xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
+                g_outs = [
+                    g.conv2d(g.slice(xh3, 2, gi * cin_g, (gi + 1) * cin_g), w_groups[gi], stride=(sh, sw), padding=(ph, pw))
+                    for gi in range(groups)
+                ]
+                yh3 = g.cat(g_outs, dim=2)
+                if ir_b is not None:
+                    yh3 = g.add(yh3, ir_b)
+                b_outs.append(g.view(yh3, (1, oh, ow, cout)))
+            out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
+        self.nhwc.add(out_nh)
+        return out_nh
 
+    def _lower_conv1d(
+        self, node: torch.fx.Node, x_n: Any, w_n: torch.fx.Node, wt: torch.Tensor, ir_b: str | None,
+        cout: int, cin_g: int, k_dims: tuple[int, ...], stride: tuple[int, ...], pad: tuple[int, ...], groups: int,
+    ) -> str:
+        g = self.g
         ix = self._ir(x_n)
-        self._require_float(op_name, ix)
-
+        self._require_float("conv1d", ix)
         kw, s, p = k_dims[0], stride[0], pad[0]
         shp = g.tensors[ix].shape
         unbatched = len(shp) == 2
@@ -1296,10 +1369,19 @@ class _TorchLowerer:
             raise NotImplementedError(f"conv1d only supports groups=1 or depthwise groups=Cin==Cout (got Cin={c_in}, Cout={cout}, groups={groups})")
         return g.view(out, g.tensors[out].shape[1:]) if unbatched else out
 
+    def _lower_conv(self, node: torch.fx.Node) -> str:
+        is_1d, x_n, w_n, wt, ir_b, cout, cin_g, k_dims, stride, pad, groups = self._parse_conv_args(node)
+        if is_1d:
+            return self._lower_conv1d(node, x_n, w_n, wt, ir_b, cout, cin_g, k_dims, stride, pad, groups)
+        return self._lower_conv2d(node, x_n, w_n, wt, ir_b, cout, cin_g, k_dims, stride, pad, groups)
+
     def _pool2d(self, ix: str, mode: str, k: int) -> str:
         g = self.g
         self._require_float(f"pool2d.{mode}", ix)
-        b_sz, ch, h, w = g.tensors[ix].shape
+        shp = g.tensors[ix].shape
+        if len(shp) != 4:
+            raise NotImplementedError(f"pool2d({mode}) expects 4D NCHW input (got {shp})")
+        b_sz, ch, h, w = shp
         oh, ow = (h * k, w * k) if mode == "bilinear" else (h // k, w // k)
         flat = g.view(ix, (b_sz * ch, h, w))
         planes = [g.view(g.pool(self._row(flat, i, (h, w)), mode=mode, k=k), (1, oh, ow)) for i in range(b_sz * ch)]
@@ -1308,8 +1390,11 @@ class _TorchLowerer:
     def _lower_pool(self, node: torch.fx.Node) -> Any:
         tgt, a = node.target, node.args
         ix = self._ir(a[0])
+        shp = self.g.tensors[ix].shape
+        if len(shp) != 4:
+            raise NotImplementedError(f"{tgt} expects 4D NCHW input (got {shp})")
         if tgt in (aten.upsample_bilinear2d.default, aten.upsample_bilinear2d.vec):
-            _, _, h, w = self.g.tensors[ix].shape
+            _, _, h, w = shp
             if not (bool(a[2]) if len(a) > 2 else False):
                 raise NotImplementedError("upsample_bilinear2d on Velta requires align_corners=True")
             out_sz = a[1]
@@ -1528,7 +1613,7 @@ class _TorchLowerer:
         aten.scaled_dot_product_attention.default: "_lower_sdpa",
     }
 
-    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]]]:
+    def lower(self) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]], set[str]]:
         g = self.g
         for node in self.ep.graph.nodes:
             if node.op in ("placeholder", "output"):
@@ -1593,39 +1678,45 @@ class _TorchLowerer:
         g.validate_ssa()
         return (
             g, self.user_in_names, self.user_in_shapes, user_out_names, user_out_shapes,
-            user_out_dtypes, self.state_by_fqn, self.state_dtypes, self.idx_bounds,
+            user_out_dtypes, self.state_by_fqn, self.state_dtypes, self.idx_bounds, self._tracked_idx_irs,
         )
 
 
 def _lower_exported_to_ir(
     ep: torch.export.ExportedProgram, name: str
-) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]]]:
+) -> tuple[IRGraph, list[str], list[tuple[int, ...]], list[str], list[tuple[int, ...]], list[torch.dtype | None], dict[str, str], dict[str, torch.dtype], dict[str, list[tuple[tuple[Any, ...], int]]], set[str]]:
     """Lower a PyTorch ExportedProgram (ATen FX graph) into a canonical Velta IRGraph."""
     return _TorchLowerer(ep, name).lower()
 
 
-_BACKEND_GRAPH_OWNER: weakref.WeakKeyDictionary[Any, tuple[CompiledGraph, int | None]] = (
+_BACKEND_GRAPH_OWNER: weakref.WeakKeyDictionary[Any, tuple[int | None, list[tuple[CompiledGraph, int, int]]]] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _get_graph_owner(backend: Any) -> tuple[CompiledGraph | None, int | None]:
+def _intervals_overlap(lo0: int, hi0: int, lo1: int, hi1: int) -> bool:
+    return lo0 < hi1 and lo1 < hi0
+
+
+def _get_resident_graphs(backend: Any) -> tuple[int | None, list[tuple[CompiledGraph, int, int]]]:
     try:
-        return _BACKEND_GRAPH_OWNER.get(backend, (None, None))
+        return _BACKEND_GRAPH_OWNER.get(backend, (None, []))
     except TypeError:
-        return (None, None)
+        return (None, [])
 
 
-def _clear_graph_owner(backend: Any) -> None:
+def _clear_resident_graphs(backend: Any) -> None:
     try:
         _BACKEND_GRAPH_OWNER.pop(backend, None)
     except TypeError:
         pass
 
 
-def _set_graph_owner(backend: Any, compiled: CompiledGraph, seq: int | None) -> None:
+def _set_resident_graphs(
+    backend: Any, seq: int | None, entries: list[tuple[CompiledGraph, int, int]]
+) -> None:
     try:
-        _BACKEND_GRAPH_OWNER[backend] = (compiled, seq)
+        _BACKEND_GRAPH_OWNER[backend] = (seq, entries)
     except TypeError:
         pass
 
@@ -1649,8 +1740,11 @@ class VeltaModule:
         output_dtypes: list[torch.dtype | None] | None = None,
         state_dtypes: dict[str, torch.dtype] | None = None,
         idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] | None = None,
+        tracked_idx_irs: set[str] | frozenset[str] | None = None,
+        dram_arena_start: int = 0,
     ) -> None:
         self._source_module, self.compiled, self.ir_graph = source_module, compiled, ir_graph
+        self._dram_span: tuple[int, int] = (dram_arena_start, max(dram_arena_start, compiled.dram_used))
         self.bank_proof: BankConflictProof = compiled.bank_proof
         self.backend, self.last_result = backend, None
         self._input_names, self._input_shapes = input_names, input_shapes
@@ -1661,25 +1755,15 @@ class VeltaModule:
         self._out_spec, self._state_by_fqn = out_spec, state_by_fqn
         self._state_dtypes: dict[str, torch.dtype] = dict(state_dtypes) if state_dtypes else {}
         self._idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = dict(idx_bounds) if idx_bounds else {}
-        def_map = {o: nd for nd in ir_graph.nodes for o in nd.outputs}
-
-        def _is_tracked_idx(t_name: str) -> bool:
-            cur = t_name
-            while cur in def_map:
-                d_nd = def_map[cur]
-                if d_nd.op not in ("copy", "slice", "permute", "transpose") or len(d_nd.inputs) != 1:
-                    return False
-                cur = d_nd.inputs[0]
-            return cur in self._idx_bounds
-
+        self._tracked_idx_irs: frozenset[str] = frozenset(tracked_idx_irs or ())
         live_non_idx: set[str] = set(ir_graph.outputs) | set(ir_graph.state_updates.values())
         for nd in reversed(ir_graph.nodes):
             if any(o in live_non_idx for o in nd.outputs):
-                if nd.op == "gather" and _is_tracked_idx(nd.inputs[1]):
+                if nd.op == "gather" and nd.inputs[1] in self._tracked_idx_irs:
                     live_non_idx.add(nd.inputs[0])
-                elif nd.op == "gather_linear" and _is_tracked_idx(nd.inputs[2]):
+                elif nd.op == "gather_linear" and nd.inputs[2] in self._tracked_idx_irs:
                     live_non_idx.update(nd.inputs[:2])
-                elif nd.op == "paged_attn" and _is_tracked_idx(nd.inputs[3]):
+                elif nd.op == "paged_attn" and nd.inputs[3] in self._tracked_idx_irs:
                     live_non_idx.update(nd.inputs[:3])
                 else:
                     live_non_idx.update(nd.inputs)
@@ -1749,19 +1833,28 @@ class VeltaModule:
                             sub = self._apply_idx_steps(ti, steps) if steps else ti
                             if sub.numel() > 0:
                                 s_mn, s_mx = int(sub.min().item()), int(sub.max().item())
-                                if s_mn < 0:
-                                    raise ValueError(f"Input {nm!r} contains negative index {s_mn}, indices must be >= 0")
                                 if s_mx >= lim:
                                     raise IndexError(f"Input {nm!r} index {s_mx} out of range [0, {lim})")
+                                if s_mn < 0:
+                                    raise ValueError(f"Input {nm!r} contains negative index {s_mn}, indices must be >= 0")
             feed[nm] = _to_np(t, dt).reshape(ir_shp)
-        owner, saved_seq = _get_graph_owner(self.backend)
+        saved_seq, prev_entries = _get_resident_graphs(self.backend)
         cur_seq = getattr(self.backend, "_dram_write_seq", None)
-        _clear_graph_owner(self.backend)
-        if not (owner is self.compiled and cur_seq is not None and saved_seq is not None and cur_seq == saved_seq):
+        _clear_resident_graphs(self.backend)
+        lo, hi = self._dram_span
+        active = prev_entries if (cur_seq is not None and saved_seq is not None and cur_seq == saved_seq) else []
+        is_resident = any(c is self.compiled for c, _, _ in active)
+        kept = [
+            (c, l_a, h_a) for c, l_a, h_a in active
+            if c is not self.compiled and not _intervals_overlap(lo, hi, l_a, h_a)
+        ]
+        if not is_resident:
             for addr, blob in self._static_dram_images:
                 self.backend.write_dram(addr, blob)
         outs_np, res = self.compiled.execute(self.backend, feed)
-        _set_graph_owner(self.backend, self.compiled, getattr(self.backend, "_dram_write_seq", None))
+        _set_resident_graphs(
+            self.backend, getattr(self.backend, "_dram_write_seq", None), [*kept, (self.compiled, lo, hi)]
+        )
         self.last_result = res
         out_t = [
             _np_to_torch(outs_np[nm], oshp, odt)
@@ -1793,7 +1886,10 @@ def compile(
     """Zero-rewrite compile any supported PyTorch nn.Module to a verified VeltaModule."""
     ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     with torch.no_grad():
-        ep = torch.export.export(model, ex, strict=_strict_export).run_decompositions(decomp_table={})
+        exported = torch.export.export(model, ex, strict=_strict_export)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*LeafSpec.*", category=FutureWarning)
+            ep = exported.run_decompositions(decomp_table={})
     if _forbid_mutated_buffers and ep.graph_signature.buffers_to_mutate:
         raise NotImplementedError(
             "torch.compile(..., backend=velta.torch_backend()) does not support in-place buffer mutations; "
@@ -1801,7 +1897,7 @@ def compile(
         )
     (
         ir_graph, in_names, in_shapes, out_names, out_shapes,
-        out_dtypes, state_by_fqn, state_dtypes, idx_bounds,
+        out_dtypes, state_by_fqn, state_dtypes, idx_bounds, tracked_idx_irs,
     ) = _lower_exported_to_ir(ep, type(model).__name__)
     eff_cfg = backend.cfg if backend is not None else cfg
     compiled = compile_graph(
@@ -1812,13 +1908,26 @@ def compile(
     if backend is None:
         need_mb = max(16, math.ceil((compiled.dram_used + len(compiled.program) + 65536) / (1024 * 1024)) + 4)
         backend = SimBackend(dram_mb=need_mb, cfg=eff_cfg)
+    saved_seq, prev_entries = _get_resident_graphs(backend)
+    cur_seq = getattr(backend, "_dram_write_seq", None)
+    _clear_resident_graphs(backend)
+    lo, hi = _dram_arena_start, max(_dram_arena_start, compiled.dram_used)
+    kept = (
+        [
+            (c, l_a, h_a) for c, l_a, h_a in prev_entries
+            if c is not compiled and not _intervals_overlap(lo, hi, l_a, h_a)
+        ]
+        if (cur_seq is not None and saved_seq is not None and cur_seq == saved_seq)
+        else []
+    )
     compiled.load_into(backend)
-    _set_graph_owner(backend, compiled, getattr(backend, "_dram_write_seq", None))
+    _set_resident_graphs(backend, getattr(backend, "_dram_write_seq", None), [*kept, (compiled, lo, hi)])
     return VeltaModule(
         source_module=model, compiled=compiled, ir_graph=ir_graph, backend=backend,
         input_names=in_names, input_shapes=in_shapes, output_names=out_names, output_shapes=out_shapes,
         output_dtypes=out_dtypes, out_spec=ep.call_spec.out_spec, state_by_fqn=state_by_fqn,
-        state_dtypes=state_dtypes, idx_bounds=idx_bounds,
+        state_dtypes=state_dtypes, idx_bounds=idx_bounds, tracked_idx_irs=tracked_idx_irs,
+        dram_arena_start=_dram_arena_start,
     )
 
 
@@ -1849,8 +1958,15 @@ def _is_lifted_const_buf(ph: torch.fx.Node) -> bool:
                 continue
             seen.add(u)
             ts = str(u.target)
-            if (u.op == "call_method" and ts.endswith("_")) or (
-                u.op == "call_function" and (u.target in _MUT_FN_OPS or ts.endswith("_") or ".copy_" in ts)
+            is_schema_mut = bool(getattr(getattr(u.target, "_schema", None), "is_mutable", False))
+            is_inplace_kw = bool(u.kwargs.get("inplace"))
+            has_inplace_part = (
+                any(part.endswith("_") for part in ts.split("."))
+                or getattr(u.target, "__name__", "").endswith("_")
+                or is_inplace_kw
+            )
+            if (u.op == "call_method" and (ts.endswith("_") or is_inplace_kw)) or (
+                u.op == "call_function" and (u.target in _MUT_FN_OPS or is_schema_mut or has_inplace_part)
             ):
                 return False
             if (u.op == "call_method" and ts in _ALIAS_METHODS) or (u.op == "call_function" and u.target in _ALIAS_FNS):

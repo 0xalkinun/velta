@@ -94,8 +94,9 @@ def run_sharded_swiglu_mlp(
         raise ValueError(
             f"SwiGLU weight shapes mismatch: x={x.shape}, gate={w_gate.shape}, up={w_up.shape}, down={w_down.shape}"
         )
-    if inter % (t * GROUP_SIZE) != 0:
-        raise ValueError(f"inter={inter} must be divisible by T*{GROUP_SIZE}={t * GROUP_SIZE}")
+    div = t if fmt == "bf16" else t * GROUP_SIZE
+    if inter % div != 0:
+        raise ValueError(f"inter={inter} must be divisible by {div} for T={t}, fmt={fmt!r}")
     if fmt != "bf16" and d % GROUP_SIZE != 0:
         raise ValueError(f"d={d} must be divisible by {GROUP_SIZE} for quantized fmt={fmt!r}")
     shard = inter // t

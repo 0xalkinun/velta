@@ -1568,10 +1568,154 @@ def test_vel28_slice1_torch_regressions() -> None:
         pass
 
 
+
+def test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold() -> None:
+    """Torch frontend: OpOverload/inplace buffer mutation detection, exact gather index bounds, multi-subgraph resident tracking, LeafSpec suppression, eval dropout const-fold & 3D conv/pool guards."""
+    import warnings
+    import torch
+    import torch.fx as fx
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from velta.runtime import SimBackend
+    from velta.sim import RTL_EXACT_CFG
+    from velta.torch_frontend import _is_lifted_const_buf
+
+    # 1. _is_lifted_const_buf detects mutable ATen OpOverloads, underscore-named functions, and inplace=True kwargs
+    class _BufSource:
+        class _Base:
+            member = "_buffers"
+        base = _Base()
+
+    class _GraphArg:
+        source = _BufSource()
+
+    aten = torch.ops.aten
+    for mut_fn, extra_args, kw in (
+        (aten.add_.Tensor, (1.0,), {}),
+        (aten.zero_.default, (), {}),
+        (aten.fill_.Scalar, (0.0,), {}),
+        (aten.index_put_.default, ([torch.tensor([0])], torch.tensor([1.0])), {}),
+        (F.relu_, (), {}),
+        (F.relu, (), {"inplace": True}),
+    ):
+        g_fx = fx.Graph()
+        ph = g_fx.placeholder("buf")
+        ph.meta["grapharg"] = _GraphArg()
+        g_fx.call_function(mut_fn, args=(ph, *extra_args), kwargs=kw)
+        assert not _is_lifted_const_buf(ph), f"Failed to detect mutable op {mut_fn} (kwargs={kw})"
+
+    g_ro = fx.Graph()
+    ph_ro = g_ro.placeholder("buf_ro")
+    ph_ro.meta["grapharg"] = _GraphArg()
+    g_ro.call_function(aten.add.Tensor, args=(ph_ro, 1.0))
+    assert _is_lifted_const_buf(ph_ro)
+
+    # 2. Exact tracked gather index bounds: slice + cat on the same u32 input rejects OOB & negative indices
+    class _SliceAndCatEmb(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(8, 16)
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.emb(idx[:2]).sum(-1).sum() + self.emb(torch.cat([idx, idx], dim=0)).sum(-1).sum()
+
+    m_sc = _SliceAndCatEmb().eval()
+    vm_sc = velta.compile(m_sc, (torch.tensor([0, 1, 2, 3], dtype=torch.long),), linear_fmt="bf16")
+    y_sc = vm_sc(torch.tensor([0, 1, 2, 3], dtype=torch.long))
+    assert torch.allclose(y_sc, m_sc(torch.tensor([0, 1, 2, 3], dtype=torch.long)), atol=0.1, rtol=0.05)
+    for bad_oob in (torch.tensor([0, 1, 9, 10], dtype=torch.long), torch.tensor([0, 1, -5, 999], dtype=torch.long)):
+        try:
+            vm_sc(bad_oob)
+            raise AssertionError(f"Expected IndexError for OOB slice+cat embedding input {bad_oob.tolist()}")
+        except IndexError:
+            pass
+    try:
+        vm_sc(torch.tensor([0, 1, -5, 2], dtype=torch.long))
+        raise AssertionError("Expected ValueError for negative slice+cat embedding input")
+    except ValueError:
+        pass
+
+    # 3. Multi-subgraph torch_backend zero static-weight re-upload + external write invalidation
+    torch.manual_seed(2803)
+    class _TwoSubgraph(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.l1 = nn.Linear(32, 32)
+            self.l2 = nn.Linear(32, 32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.silu(self.l1(x))
+            torch._dynamo.graph_break()
+            return self.l2(h)
+
+    m_two = _TwoSubgraph().eval()
+    be_two = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+    tb = velta.torch_backend(backend=be_two, linear_fmt="mx8")
+    c_two = torch.compile(m_two, backend=tb)
+    x1 = torch.randn(1, 32)
+    x2 = torch.randn(1, 32)
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always", FutureWarning)
+        y1 = c_two(x1)
+    assert not any("LeafSpec" in str(w.message) for w in wrec), "LeafSpec FutureWarning was not suppressed!"
+    assert len(tb.compiled_modules) == 2
+    assert torch.allclose(y1, m_two(x1), atol=0.1, rtol=0.05)
+
+    # Second forward on shared backend: 2 dynamic inputs -> exactly 2 write_dram calls (0 static re-uploads)
+    seq_before = be_two._dram_write_seq
+    y2 = c_two(x2)
+    seq_delta = be_two._dram_write_seq - seq_before
+    assert seq_delta == 2, f"Expected 2 DRAM writes (inputs only, 0 static re-uploads), got {seq_delta}"
+    assert torch.allclose(y2, m_two(x2), atol=0.1, rtol=0.05)
+
+    # External write clobbers static weights -> next forward detects seq change and reloads cleanly
+    addr0, blob0 = tb.compiled_modules[0]._static_dram_images[0]
+    be_two.write_dram(addr0, bytes(len(blob0)))
+    seq_after_clobber = be_two._dram_write_seq
+    y2_re = c_two(x2)
+    assert be_two._dram_write_seq - seq_after_clobber > 2
+    assert torch.allclose(y2_re, y2, atol=1e-4)
+
+    # 4. _const_fold allows eval-mode dropout on a constant buffer
+    class _ConstEvalDropout(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("c", torch.ones(1, 16) * 2.0)
+            self.drop = nn.Dropout(p=0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.drop(self.c)
+
+    md = _ConstEvalDropout().eval()
+    vm_d = velta.compile(md, (torch.randn(1, 16),), linear_fmt="bf16")
+    xd = torch.randn(1, 16)
+    assert torch.allclose(vm_d(xd), md(xd), atol=0.05)
+
+    # 5. 3D unbatched conv2d / avg_pool2d raise clean NotImplementedError
+    class _Conv2d3D(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c = nn.Conv2d(4, 4, 3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.c(x)
+
+    class _Pool2d3D(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.avg_pool2d(x, 2)
+
+    for mod_3d in (_Conv2d3D().eval(), _Pool2d3D().eval()):
+        try:
+            velta.compile(mod_3d, (torch.randn(4, 8, 8),), linear_fmt="bf16")
+            raise AssertionError(f"Expected NotImplementedError for 3D unbatched input on {type(mod_3d).__name__}")
+        except NotImplementedError:
+            pass
+
 TESTS = (
     test_torch_frontend_compile_and_backend,
     test_torch_frontend_architectures_and_quant,
     test_torch_frontend_dynamic_gather_norms_and_core_ops,
     test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc,
     test_vel28_slice1_torch_regressions,
+    test_torch_frontend_const_buf_mutation_multi_subgraph_and_fold,
 )

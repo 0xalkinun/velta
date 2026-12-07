@@ -625,18 +625,28 @@ class FlashAttnPrefillSRAM:
     vc_pong: int
 
 
-def flash_attn_prefill_tile_sizes(cfg: TileConfig, hd: int, max_sq: int, *, cursor: int = 0) -> tuple[int, int]:
+def flash_attn_prefill_tile_sizes(
+    cfg: TileConfig, hd: int, max_sq: int, *, cursor: int = 0, b_kv: int | None = None,
+) -> tuple[int, int]:
     """Pick (B_q, B_kv) so KV ping/pong fit strictly inside Banks 1..2 and scratch fits in Bank 0."""
     if hd <= 0 or max_sq <= 0:
         raise ValueError(f"hd and max_sq must be positive (got hd={hd}, max_sq={max_sq})")
     bank = cfg.sram_bank_bytes
-    b_kv = min(64, max(16, (bank - 64) // (4 * hd)))
-    while b_kv > 1 and (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
-        b_kv = max(1, b_kv // 2)
-    if (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
-        raise MemoryError(
-            f"Single prefill FlashAttention KV tile (B_kv={b_kv}, hd={hd}) exceeds SRAM bank guard {bank - 64}B"
-        )
+    if b_kv is not None:
+        if b_kv <= 0:
+            raise ValueError(f"b_kv must be positive (got b_kv={b_kv})")
+        if 2 * (b_kv * hd * 2) > bank - 64:
+            raise MemoryError(
+                f"Prefill FlashAttention KV tile (B_kv={b_kv}, hd={hd}) exceeds SRAM bank guard {bank - 64}B"
+            )
+    else:
+        b_kv = min(64, max(16, (bank - 64) // (4 * hd)))
+        while b_kv > 1 and (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
+            b_kv = max(1, b_kv // 2)
+        if (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
+            raise MemoryError(
+                f"Single prefill FlashAttention KV tile (B_kv={b_kv}, hd={hd}) exceeds SRAM bank guard {bank - 64}B"
+            )
     b_q = min(max_sq, 32 if hd <= 128 else 16)
     while b_q >= 1:
         _, meta = build_flash_attn_prefill_consts(b_q, b_kv, hd)
@@ -708,7 +718,7 @@ def alloc_flash_attn_prefill_sram(
     """Allocate Bank 0 prefill FlashAttention scratch/consts and Bank 1/2 KV ping-pong tiles."""
     bank = cfg.sram_bank_bytes
     if b_q is None or b_kv is None:
-        auto_bq, auto_bkv = flash_attn_prefill_tile_sizes(cfg, hd, max_sq, cursor=sram._cursor)
+        auto_bq, auto_bkv = flash_attn_prefill_tile_sizes(cfg, hd, max_sq, cursor=sram._cursor, b_kv=b_kv)
         b_q_eff = auto_bq if b_q is None else b_q
         b_kv_eff = auto_bkv if b_kv is None else b_kv
     else:

@@ -200,7 +200,6 @@ class CompiledTransformer(_ModelCompilerMixin):
         self.final_norm_dram = self._write_bf16(final_norm)
 
         self.rope_dram = self._build_rope_tables(max_ctx, self.hd, self.rope_theta)
-        self.scale_dram = self._write_bf16(np.array([1.0 / math.sqrt(self.hd)], dtype=np.float32))
         self.fa_b_kv = flash_attn_tile_size(self.cfg, self.hd)
         fa_consts_arr, fa_consts_meta = build_flash_attn_consts(self.fa_b_kv, self.hd)
         self.fa_consts_dram = self._write_bf16(fa_consts_arr)
@@ -366,8 +365,11 @@ class CompiledTransformer(_ModelCompilerMixin):
 
     def run_token(self, token_id: int, pos: int) -> tuple[np.ndarray, SimStats]:
         """Run one full autoregressive decode step on SimBackend and return (logits, SimStats)."""
+        if not isinstance(self.backend, SimBackend):
+            raise TypeError("run_token() requires SimBackend; use run_token_exec() for generic VeltaBackend")
         logits, _ = self.run_token_exec(token_id, pos)
-        assert isinstance(self.backend, SimBackend) and self.backend.last_sim_stats is not None
+        if self.backend.last_sim_stats is None:
+            raise RuntimeError("SimBackend did not record SimStats for run_token()")
         return logits, self.backend.last_sim_stats
 
 
@@ -452,7 +454,11 @@ class CompiledHybridModel(_ModelCompilerMixin):
         self.lin_vh = int(tcfg.get("linear_num_value_heads", 16))
         self.lin_kd = int(tcfg.get("linear_key_head_dim", 128))
         self.lin_vd = int(tcfg.get("linear_value_head_dim", 128))
-        assert self.lin_kh == self.lin_vh and self.lin_kd == self.lin_vd
+        if self.lin_kh != self.lin_vh or self.lin_kd != self.lin_vd:
+            raise ValueError(
+                f"Hybrid linear_attention requires equal key/value heads and dims "
+                f"(got kh={self.lin_kh}, vh={self.lin_vh}, kd={self.lin_kd}, vd={self.lin_vd})"
+            )
         self.lin_qkv_dim = self.lin_kh * self.lin_kd * 2 + self.lin_vh * self.lin_vd
         self.conv_chunk = min(2048, self.lin_qkv_dim)
         self.down_chunk = min(2048, self.inter)
@@ -498,7 +504,6 @@ class CompiledHybridModel(_ModelCompilerMixin):
         self.rope_dram = self._build_rope_tables(max_ctx, self.rot_dim, self.rope_theta)
 
         # Constant vectors/scalars in DRAM (all pure-Velta on-chip ops, zero host math)
-        self.attn_scale_dram = self._write_bf16(np.array([1.0 / math.sqrt(self.hd)], dtype=np.float32))
         self.l2_k_w_dram = self._write_bf16(np.full((self.lin_kd,), 1.0 / math.sqrt(self.lin_kd), dtype=np.float32))
         self.l2_q_w_dram = self._write_bf16(np.full((self.lin_kd,), 1.0 / self.lin_kd, dtype=np.float32))
         # Minimax degree-3 poly for log(1+t) on [0,1] (max err < 4e-4) + scalar -2.0
@@ -511,7 +516,6 @@ class CompiledHybridModel(_ModelCompilerMixin):
             np.array([-2.0], dtype=np.float32),
         ])
         self.sp_consts_dram = self._write_bf16(consts)
-        self.sp_consts_bytes = consts.size * 2
         self.fa_b_kv = flash_attn_tile_size(self.cfg, self.hd)
         fa_consts_arr, fa_consts_meta = build_flash_attn_consts(self.fa_b_kv, self.hd)
         self.fa_consts_dram = self._write_bf16(fa_consts_arr)
@@ -550,6 +554,8 @@ class CompiledHybridModel(_ModelCompilerMixin):
                 neg_a = -np.exp(store.load(f"{lp}.linear_attn.A_log").astype(np.float32))
                 dt_b = store.load(f"{lp}.linear_attn.dt_bias")
                 rec_bytes = self.lin_vh * self.lin_kd * self.lin_vd * self.state_elem_bytes
+                rec_addr = self._alloc_dram(rec_bytes)
+                self.backend.write_dram(rec_addr, bytes(rec_bytes))
                 self.layers.append(_LinearAttnAddr(
                     norm1_dram=n1,
                     norm2_dram=n2,
@@ -560,7 +566,7 @@ class CompiledHybridModel(_ModelCompilerMixin):
                     conv_chunks_dram=conv_chunks,
                     neg_a_dram=self._write_bf16(neg_a),
                     dt_bias_dram=self._write_bf16(dt_b),
-                    rec_state_dram=self._alloc_dram(rec_bytes),
+                    rec_state_dram=rec_addr,
                     gnorm_w_dram=self._write_bf16(store.load(f"{lp}.linear_attn.norm.weight")),
                     out_dram=self._write_quant(quantize(store.load(f"{lp}.linear_attn.out_proj.weight"), linear_fmt)),
                     gate_dram=gate_d,
