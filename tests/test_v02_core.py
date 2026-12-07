@@ -715,9 +715,9 @@ def test_public_api_exports() -> None:
 
 
 def test_adversarial_review_regressions() -> None:
-    # P1 #1: pyproject.toml version and no broken [project.scripts] in M6.1
+    # P1 #1: pyproject.toml version and restored [project.scripts] CLI entrypoint in M6.2
     pp = Path("pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.0"' in pp and "[project.scripts]" not in pp
+    assert 'version = "0.2.0"' in pp and "[project.scripts]" in pp and 'velta = "velta.__main__:main"' in pp
 
     # P1 #2 & P3 #9: zero-block pack/unpack and 0D rejection across all formats
     for fmt in FORMATS:

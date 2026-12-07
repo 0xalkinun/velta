@@ -1,15 +1,16 @@
-"""Fast end-to-end pure-NumPy regression suite runner for Velta v0.2."""
+"""Fast end-to-end regression suite runner for Velta v0.2 (pure-NumPy + optional PyTorch)."""
 
 from __future__ import annotations
 
 import sys
 
-from tests import test_v02_core
+from tests import test_v02_compiler, test_v02_core, test_v02_torch
 
 
 def main() -> None:
     selected = set(sys.argv[1:])
-    tests = [fn for fn in test_v02_core.TESTS if not selected or fn.__name__ in selected]
+    all_tests = test_v02_core.TESTS + test_v02_compiler.TESTS + test_v02_torch.TESTS
+    tests = [fn for fn in all_tests if not selected or fn.__name__ in selected]
     if not tests:
         raise SystemExit(f"No matching tests for {sorted(selected)}")
     for fn in tests:

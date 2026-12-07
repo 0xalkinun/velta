@@ -32,7 +32,8 @@ Homepage = "https://github.com/0xalkinun/velta"
 Repository = "https://github.com/0xalkinun/velta"
 Issues = "https://github.com/0xalkinun/velta/issues"
 
-# CLI entrypoint will be restored in M6.2.
+[project.scripts]
+velta = "velta.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["velta*"]
