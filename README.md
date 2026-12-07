@@ -72,7 +72,7 @@ velta run --model HuggingFaceTB/SmolLM-135M --prompt "Hello" --tokens 8
 
 | Workload | Format | Provenance | Result |
 | :--- | :--- | :--- | :--- |
-| `SmolLM-135M` 30L decode (`EDGE_LPDDR5X_CFG`) | `MX4` + `MX8` | `[sim]` | `93.5%` DRAM BW util, `0` bank conflicts, exact next token (`" Paris"`) |
+| `SmolLM-135M` 30L decode (`EDGE_LPDDR5X_CFG`) | `MX4` + `MX8` | `[sim]` | `92.7%` DRAM BW util, `0` bank conflicts, exact next token (`" Paris"`) |
 | `SmolLM-135M` Layer 0 E2E (DDR4-2400) | `MX4` | `[verilator-axi4-ddr4]` | `3.30 GB/s` sustained, `0-ULP` hardware parity, `0` bank conflicts |
 | `Qwen3.5-2B` GatedDeltaNet + GQA (`FP32` state) | `MX4` / `MX8` | `[verilator-axi4]` | `0-ULP` output & `FP32`-state parity; PyTorch DeltaNet `MX8` `cos=0.9994` vs `FP32`, `0` bank conflicts |
 | `SigLIP` vision & `DiT` AdaLN-Zero blocks | `MX8` | `[verilator-axi4]` | `cos=0.99999` / `0.999995`, `0-ULP` parity, `0` bank conflicts |
