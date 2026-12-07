@@ -407,27 +407,120 @@ def pass_fuse_and_quantize(
     for dt in dead_tensors:
         new_tensors.pop(dt, None)
 
-    # 4. RMSNorm prefetch_next hint & dead-operand add in_place_dst hint
-    view_aliased = {t for nd in nodes_s2 if nd.op == "copy" and nd.attrs.get("mode") == "view" for t in (*nd.inputs, *nd.outputs)}
-    protected = set(graph.inputs) | graph_outs | set(graph.states.keys()) | view_aliased
-    last_use: dict[str, int] = {out: len(nodes_s2) for out in graph_outs}
+    # 4. FP32 matmul + add -> in-place MM_ACCUMULATE fusion (eliminates outer-product buffer & ADD)
+    view_aliased_s2 = {t for nd in nodes_s2 if nd.op == "copy" and nd.attrs.get("mode") == "view" for t in (*nd.inputs, *nd.outputs)}
+    reusable_dram_states = {
+        st for st, lay in graph.states.items()
+        if lay == "dram"
+        and st in graph.state_updates
+        and graph.state_updates[st] != st
+        and st not in graph.outputs
+        and st not in view_aliased_s2
+        and not any(u == st for ost, u in graph.state_updates.items() if ost != st)
+    }
+    protected_s2 = set(graph.inputs) | graph_outs | (set(graph.states.keys()) - reusable_dram_states) | view_aliased_s2
+    uses3 = _uses_map(nodes_s2)
+    def_by3 = {n.outputs[0]: i for i, n in enumerate(nodes_s2) if n.outputs}
+    last_use_s2: dict[str, int] = {out: len(nodes_s2) for out in graph_outs}
     for i, node in enumerate(nodes_s2):
+        for inp in node.inputs:
+            last_use_s2[inp] = max(last_use_s2.get(inp, -1), i)
+    consumed3: set[int] = set()
+    repl3: dict[int, IRNode] = {}
+    dead_s3: set[str] = set()
+    for i_ad, ad_n in enumerate(nodes_s2):
+        if (
+            ad_n.op != "add"
+            or "bcast" in ad_n.attrs
+            or i_ad in consumed3
+            or ad_n.attrs.get("stream_dram")
+            or ad_n.attrs.get("dram_output")
+            or ad_n.attrs.get("layout") == "dram"
+        ):
+            continue
+        y_ad = ad_n.outputs[0]
+        if new_tensors[y_ad].dtype != "fp32":
+            continue
+        for mm_cand, acc_cand in ((ad_n.inputs[0], ad_n.inputs[1]), (ad_n.inputs[1], ad_n.inputs[0])):
+            if mm_cand == acc_cand or mm_cand in graph_outs or len(uses3.get(mm_cand, [])) != 1 or mm_cand not in def_by3:
+                continue
+            i_mm = def_by3[mm_cand]
+            if i_mm in consumed3 or i_mm != i_ad - 1:
+                continue
+            mm_n = nodes_s2[i_mm]
+            if (
+                mm_n.op != "matmul"
+                or mm_n.attrs.get("accumulate")
+                or mm_n.attrs.get("stream_dram")
+                or mm_n.attrs.get("dram_output")
+                or mm_n.attrs.get("layout") == "dram"
+            ):
+                continue
+            a_mm, b_mm = mm_n.inputs[:2]
+            a_sp, b_sp, out_sp, acc_sp = new_tensors[a_mm], new_tensors[b_mm], new_tensors[mm_cand], new_tensors[acc_cand]
+            if (
+                out_sp.dtype == "fp32"
+                and acc_sp.dtype == "fp32"
+                and acc_sp.shape == out_sp.shape
+                and a_sp.dtype == "bf16"
+                and b_sp.dtype in ("bf16", "fp32")
+                and a_sp.shape[0] <= 65535
+                and a_sp.shape[1] <= 4095
+                and out_sp.shape[1] <= 4095
+                and acc_cand not in (a_mm, b_mm)
+                and acc_cand not in protected_s2
+                and last_use_s2.get(acc_cand) == i_ad
+            ):
+                consumed3.update((i_mm, i_ad))
+                dead_s3.add(mm_cand)
+                repl3[i_ad] = IRNode(
+                    "matmul",
+                    (a_mm, b_mm, acc_cand),
+                    ad_n.outputs,
+                    {**mm_n.attrs, "out_fp32": True, "accumulate": True, "in_place_dst": acc_cand},
+                )
+                break
+    nodes_s3 = [repl3[i] if i in repl3 else n for i, n in enumerate(nodes_s2) if i in repl3 or i not in consumed3]
+    for dt in dead_s3:
+        new_tensors.pop(dt, None)
+
+    # 5. RMSNorm prefetch_next hint & dead-operand elementwise in_place_dst hint
+    view_aliased = {t for nd in nodes_s3 if nd.op == "copy" and nd.attrs.get("mode") == "view" for t in (*nd.inputs, *nd.outputs)}
+    reusable_states = {
+        st for st, lay in graph.states.items()
+        if lay == "dram"
+        and st in graph.state_updates
+        and graph.state_updates[st] != st
+        and st not in graph.outputs
+        and st not in view_aliased
+        and not any(u == st for ost, u in graph.state_updates.items() if ost != st)
+    }
+    protected = set(graph.inputs) | graph_outs | (set(graph.states.keys()) - reusable_states) | view_aliased
+    last_use: dict[str, int] = {out: len(nodes_s3) for out in graph_outs}
+    for i, node in enumerate(nodes_s3):
         for inp in node.inputs:
             last_use[inp] = max(last_use.get(inp, -1), i)
 
+    _IP_EW_OPS = ("add", "sub", "mul", "scale", "silu", "gelu", "relu", "sigmoid", "exp")
     final_nodes: list[IRNode] = []
-    for i, node in enumerate(nodes_s2):
+    for i, node in enumerate(nodes_s3):
         attrs = dict(node.attrs)
-        if node.op == "rmsnorm" and i + 1 < len(nodes_s2):
-            nxt = nodes_s2[i + 1]
+        if node.op == "rmsnorm" and i + 1 < len(nodes_s3):
+            nxt = nodes_s3[i + 1]
             if nxt.op in ("linear", "fused_linear_act", "fused_swiglu") and nxt.inputs[0] == node.outputs[0]:
                 attrs["prefetch_next"] = True
-        elif node.op == "add":
-            out_b = new_tensors[node.outputs[0]].nbytes
-            for cand in node.inputs:
-                if cand not in protected and last_use.get(cand) == i and out_b <= new_tensors[cand].nbytes:
+        elif node.op in _IP_EW_OPS and "bcast" not in attrs and "in_place_dst" not in attrs:
+            out_sp = new_tensors[node.outputs[0]]
+            cands = (node.inputs[0],) if node.op == "scale" else node.inputs
+            for cand in cands:
+                csp = new_tensors[cand]
+                if cand not in protected and last_use.get(cand) == i and out_sp.dtype == csp.dtype and out_sp.nbytes <= csp.nbytes:
                     attrs["in_place_dst"] = cand
                     break
+        elif node.op == "matmul" and attrs.get("accumulate"):
+            acc_c = node.inputs[2]
+            if acc_c in protected or acc_c in node.inputs[:2] or last_use.get(acc_c) != i:
+                attrs.pop("in_place_dst", None)
         final_nodes.append(IRNode(node.op, node.inputs, node.outputs, attrs))
 
     fused = IRGraph(
@@ -450,6 +543,22 @@ class SpillOp:
     sram_addr: int
     nbytes: int
     dram_key: str = ""
+    dram_offset: int = 0
+
+
+@dataclass(frozen=True)
+class PingPongStatePlan:
+    state: str
+    final_tensor: str
+    members: tuple[str, ...]
+    slot: int
+    sram_addr: int
+    nbytes: int
+    span_start: int
+    span_end: int
+    group_id: int
+    group_pos: int
+    group_len: int
 
 
 @dataclass
@@ -475,6 +584,11 @@ class SRAMAllocation:
     root_of: dict[str, str] = field(default_factory=dict)
     dram_only: frozenset[str] = field(default_factory=frozenset)
     dram_only_outputs: frozenset[str] = field(default_factory=frozenset)
+    fa_consts_clobbered: bool = True
+    pp_plans: tuple[PingPongStatePlan, ...] = ()
+    pp_by_start: dict[int, int] = field(default_factory=dict)
+    pp_by_end: dict[int, int] = field(default_factory=dict)
+    pp_blocked_nodes: frozenset[int] = field(default_factory=frozenset)
 
     def addr_at(self, node_idx: int, tensor: str) -> int:
         return self.node_offsets.get((node_idx, tensor), self.offsets[tensor])
@@ -595,7 +709,9 @@ def _conv2d_spatial_tile(oh: int, ow: int, k_pad: int, bank: int, act_limit: int
 
 
 def _matmul_needs_tiling(node: IRNode, graph: IRGraph, dram_only: set[str] | frozenset[str]) -> bool:
-    a, b = node.inputs
+    if node.attrs.get("accumulate"):
+        return False
+    a, b = node.inputs[:2]
     y = node.outputs[0]
     m, k = graph.tensors[a].shape
     n = graph.tensors[y].shape[1]
@@ -789,6 +905,7 @@ def _subtract_forbid(st: int, avail: int, forbid: tuple[tuple[int, int], ...]) -
 
 def pass_allocate_sram(
     graph: IRGraph, cfg: TileConfig = EDGE_LPDDR5X_CFG, *, m_tile: int = 32, n_tile: int = 256, k_tile: int = 256,
+    fa_b_kv: int | None = None,
 ) -> SRAMAllocation:
     """Pass 2: Dynamic 8-bank partitioning with Belady MIN live-range DRAM spilling."""
     graph.validate_ssa()
@@ -814,7 +931,7 @@ def pass_allocate_sram(
     if fa_decode_nodes:
         max_hd = max(int(n.attrs["head_dim"]) for n in fa_decode_nodes)
         max_grp = max(int(n.attrs["n_heads"]) // int(n.attrs["n_kv_heads"]) for n in fa_decode_nodes)
-        flash_attn = alloc_flash_attn_sram(sram_plan, cfg, hd=max_hd, group=max_grp)
+        flash_attn = alloc_flash_attn_sram(sram_plan, cfg, hd=max_hd, group=max_grp, b_kv=fa_b_kv)
     if fa_prefill_nodes:
         max_hd_p = max(int(n.attrs["head_dim"]) for n in fa_prefill_nodes)
         max_sq_p = max(int(n.attrs["sq"]) for n in fa_prefill_nodes)
@@ -843,8 +960,12 @@ def pass_allocate_sram(
             consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
             consumer_roles.setdefault(vroot[ins_n[1]], set()).add("sram_only")
         elif op_n == "matmul":
-            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
-            consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
+            if nd.attrs.get("accumulate"):
+                for t in ins_n:
+                    consumer_roles.setdefault(vroot[t], set()).add("sram_only")
+            else:
+                consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
+                consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
         elif op_n == "flash_attn":
             if nd.attrs.get("prefill"):
                 for t in ins_n[0:3]:
@@ -878,7 +999,8 @@ def pass_allocate_sram(
 
     for nd in graph.nodes:
         is_fa_prefill = nd.op == "flash_attn" and bool(nd.attrs.get("prefill"))
-        if is_fa_prefill or nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather"):
+        is_mat_acc = nd.op == "matmul" and bool(nd.attrs.get("accumulate"))
+        if is_fa_prefill or (not is_mat_acc and nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather")):
             y_n = nd.outputs[0]
             ys_n = graph.tensors[y_n]
             explicit_dram = bool(nd.attrs.get("stream_dram") or nd.attrs.get("dram_output") or nd.attrs.get("layout") == "dram")
@@ -894,8 +1016,8 @@ def pass_allocate_sram(
             ):
                 dram_only.update(mems_y)
                 dram_only_outputs.update(mems_y)
-        if nd.op == "matmul":
-            a_n, b_n = nd.inputs
+        if nd.op == "matmul" and not nd.attrs.get("accumulate"):
+            a_n, b_n = nd.inputs[:2]
             y_n = nd.outputs[0]
             for t in (a_n, b_n):
                 sp_t = graph.tensors[t]
@@ -945,12 +1067,119 @@ def pass_allocate_sram(
                 r = root_of[inp]
                 last_node_use[r] = max(last_node_use.get(r, -1), i)
 
-    # Identify immediate vs deferred layout="dram" state writebacks (preserving SSA, returned aliases, & state WAR)
+    # Detect non-overlapping layout="dram" state chains eligible for w_ping/w_pong (Banks 4..7) streaming
+    _W_BANK_OPS = frozenset((*_LIN_LIKE_OPS, "conv2d", "gather_linear", "flash_attn", "paged_attn"))
     out_roots = {root_of[out] for out in graph.outputs if out not in dram_only and out not in gather_idx}
+    pp_plans_list: list[PingPongStatePlan] = []
+    pp_member_addr: dict[str, int] = {}
+    pp_states_set: set[str] = set()
+    pp_by_start: dict[int, int] = {}
+    pp_by_end: dict[int, int] = {}
+    pp_blocked_nodes_mut: set[int] = set()
+    if uses_w_pp and dram_states:
+        ip_next: dict[str, tuple[int, str]] = {}
+        first_node_use: dict[str, int] = {}
+        for i, node in enumerate(graph.nodes):
+            ip_s = node.attrs.get("in_place_dst")
+            if ip_s is not None and node.outputs and node.op not in _W_BANK_OPS:
+                ip_next[ip_s] = (i, node.outputs[0])
+            for inp in node.inputs:
+                if inp not in first_node_use:
+                    first_node_use[inp] = i
+        raw_pp_cands: list[tuple[int, int, str, str, tuple[str, ...]]] = []
+        for st in sorted(dram_states):
+            if st not in graph.state_updates or graph.state_updates[st] == st:
+                continue
+            new_t = graph.state_updates[st]
+            st_r = root_of[st]
+            if st_r != st or len(vmembers.get(st, (st,))) != 1 or st in out_roots:
+                continue
+            if graph.tensors[st].nbytes > sram_plan.w_slot_bytes:
+                continue
+            if any(root_of[u] == st_r for ost, u in graph.state_updates.items() if ost != st):
+                continue
+            if st not in first_node_use:
+                continue
+            chain = [st]
+            cur = st
+            ok = True
+            seen_c = {st}
+            while cur != new_t:
+                nxt_info = ip_next.get(cur)
+                if nxt_info is None:
+                    ok = False
+                    break
+                ni_c, nxt_t = nxt_info
+                if (
+                    nxt_t in seen_c
+                    or root_of[nxt_t] != nxt_t
+                    or len(vmembers.get(nxt_t, (nxt_t,))) != 1
+                    or nxt_t in out_roots
+                    or last_node_use.get(cur, -1) != ni_c
+                    or graph.tensors[nxt_t].nbytes > sram_plan.w_slot_bytes
+                ):
+                    ok = False
+                    break
+                chain.append(nxt_t)
+                seen_c.add(nxt_t)
+                cur = nxt_t
+            if not ok or new_t in out_roots or new_t in dram_only:
+                continue
+            other_upd_roots = {root_of[u] for ost, u in graph.state_updates.items() if ost != st}
+            if any(m in other_upd_roots for m in chain):
+                continue
+            s_start = first_node_use[st]
+            s_end = max(def_node[new_t], last_node_use.get(new_t, def_node[new_t]))
+            if s_end < s_start:
+                continue
+            if any(graph.nodes[k].op in _W_BANK_OPS for k in range(s_start, s_end + 1)):
+                continue
+            raw_pp_cands.append((s_start, s_end, st, new_t, tuple(chain)))
+        raw_pp_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+        selected_pp: list[tuple[int, int, str, str, tuple[str, ...]]] = []
+        for cand in raw_pp_cands:
+            if not selected_pp or cand[0] > selected_pp[-1][1]:
+                selected_pp.append(cand)
+        # Partition selected non-overlapping states into contiguous ping-pong groups (split on any _W_BANK_OPS)
+        groups: list[list[tuple[int, int, str, str, tuple[str, ...]]]] = []
+        for cand in selected_pp:
+            if not groups:
+                groups.append([cand])
+            else:
+                prev_end = groups[-1][-1][1]
+                if any(graph.nodes[k].op in _W_BANK_OPS for k in range(prev_end + 1, cand[0])):
+                    groups.append([cand])
+                else:
+                    groups[-1].append(cand)
+        for gid, grp in enumerate(groups):
+            glen = len(grp)
+            g_first, g_last = grp[0][0], grp[-1][1]
+            pp_blocked_nodes_mut.update(range(g_first, g_last + 1))
+            for gpos, (s_start, s_end, st, new_t, members) in enumerate(grp):
+                slot = gpos & 1
+                s_addr = sram_plan.w_ping if slot == 0 else sram_plan.w_pong
+                plan_idx = len(pp_plans_list)
+                pp_plans_list.append(
+                    PingPongStatePlan(
+                        state=st, final_tensor=new_t, members=members, slot=slot,
+                        sram_addr=s_addr, nbytes=graph.tensors[st].nbytes,
+                        span_start=s_start, span_end=s_end,
+                        group_id=gid, group_pos=gpos, group_len=glen,
+                    )
+                )
+                pp_states_set.add(st)
+                pp_by_start[s_start] = plan_idx
+                pp_by_end[s_end] = plan_idx
+                for m_name in members:
+                    pp_member_addr[m_name] = s_addr
+
+    # Identify immediate vs deferred layout="dram" state writebacks (preserving SSA, returned aliases, & state WAR)
     dram_state_wb_at: dict[int, list[tuple[str, str]]] = {}
     inplace_dram_wb_at: dict[int, list[str]] = {}
     deferred_dram_wb: list[tuple[str, str]] = []
     for st in dram_states:
+        if st in pp_states_set:
+            continue
         if st in graph.state_updates:
             new_t = graph.state_updates[st]
             p = def_node[new_t]
@@ -1033,6 +1262,7 @@ def pass_allocate_sram(
     post_ops_mut: dict[int, list[SpillOp]] = {}
     node_offsets: dict[tuple[int, str], int] = {}
     arena_hwm = fa_bank0_end
+    fa_consts_clobbered = False
     total_unreused = 0
     spill_count = 0
     reload_count = 0
@@ -1043,8 +1273,11 @@ def pass_allocate_sram(
         if nbytes > 0:
             touched_banks.setdefault(name, set()).update(range(addr // bank, (addr + nbytes - 1) // bank + 1))
 
+    for m_name, m_addr in pp_member_addr.items():
+        record_placement(m_name, m_addr, graph.tensors[m_name].nbytes)
+
     def try_alloc_blk(sz: int, forbid: tuple[tuple[int, int], ...] = ()) -> int | None:
-        nonlocal arena_hwm
+        nonlocal arena_hwm, fa_consts_clobbered
         for idx, (st, avail) in enumerate(free_list):
             if avail < sz:
                 continue
@@ -1061,6 +1294,8 @@ def pass_allocate_sram(
                     if a_al + sz < end_f:
                         free_list.insert(ins_idx, (a_al + sz, end_f - (a_al + sz)))
                     arena_hwm = max(arena_hwm, a_al + sz)
+                    if fa_bank0_end > 0 and a_al < fa_bank0_end:
+                        fa_consts_clobbered = True
                     return a_al
         return None
 
@@ -1106,7 +1341,9 @@ def pass_allocate_sram(
                 if v not in pinned and _overlaps_forbid(resident[v][0], resident[v][1], forbid):
                     evict_root(v, at_i, emit_spill=emit_spill, ops_dict=ops_dict)
         while True:
-            addr = try_alloc_blk(sz, forbid)
+            addr = try_alloc_blk(sz, fa_forbid) if (fa_forbid and not forbid) else None
+            if addr is None:
+                addr = try_alloc_blk(sz, forbid)
             if addr is not None:
                 return addr, sz
             cands = [v for v in resident if v not in pinned]
@@ -1137,7 +1374,7 @@ def pass_allocate_sram(
     # - inputs & layout="sram" states are preloaded at prologue (deferring farthest-use inputs if > act_limit)
     pro_cands: list[str] = []
     for name, sp in graph.tensors.items():
-        if name in dram_only or name in gather_idx or def_node[name] != -1:
+        if name in dram_only or name in gather_idx or name in pp_member_addr or def_node[name] != -1:
             continue
         if name in dram_states or sp.role in ("const", "weight"):
             dram_backed.add(name)
@@ -1218,7 +1455,7 @@ def pass_allocate_sram(
         inp_roots: list[str] = []
         seen_ir: set[str] = set()
         for inp in node.inputs:
-            if inp in dram_only or inp in gather_idx:
+            if inp in dram_only or inp in gather_idx or inp in pp_member_addr:
                 continue
             r = root_of[inp]
             if r not in seen_ir:
@@ -1245,7 +1482,9 @@ def pass_allocate_sram(
             pinned.add(r)
 
         for inp in node.inputs:
-            if inp not in dram_only and inp not in gather_idx:
+            if inp in pp_member_addr:
+                node_offsets[(i, inp)] = pp_member_addr[inp]
+            elif inp not in dram_only and inp not in gather_idx:
                 node_offsets[(i, inp)] = resident[root_of[inp]][0]
 
         # Allocate node scratch (not evictable while node i runs)
@@ -1256,10 +1495,13 @@ def pass_allocate_sram(
             scratch[(i, tag)] = (sa, sb)
             sc_blks.append((sa, ssz))
 
-        # Allocate node outputs (honoring dead-operand in_place_dst when safe; skip dram_only_outputs)
+        # Allocate node outputs (honoring dead-operand in_place_dst when safe; skip dram_only_outputs & pp_members)
         ip_src = node.attrs.get("in_place_dst")
         for out in node.outputs:
             if out in dram_only:
+                continue
+            if out in pp_member_addr:
+                node_offsets[(i, out)] = pp_member_addr[out]
                 continue
             nb = graph.tensors[out].nbytes
             aligned = _align(max(nb, 1), 64)
@@ -1270,6 +1512,11 @@ def pass_allocate_sram(
                 and last_use_of(ip_src) == i
                 and aligned <= resident[ip_src][1]
                 and not _overlaps_forbid(resident[ip_src][0], resident[ip_src][1], forbid)
+                and not (
+                    node.op == "matmul"
+                    and node.attrs.get("accumulate")
+                    and ip_src in (root_of[node.inputs[0]], root_of[node.inputs[1]])
+                )
             )
             if can_ip:
                 addr, sz = resident.pop(ip_src)
@@ -1297,7 +1544,7 @@ def pass_allocate_sram(
             root_of[st] for st in inplace_dram_wb_at.get(i, ())
         }
         for t_name in node.inputs:
-            if t_name in dram_only or t_name in gather_idx:
+            if t_name in dram_only or t_name in gather_idx or t_name in pp_member_addr:
                 continue
             r = root_of[t_name]
             if r in resident and r not in wb_keep and last_use_of(r) <= i:
@@ -1309,13 +1556,21 @@ def pass_allocate_sram(
         emit_dram_state_wb(i)
         for st in inplace_dram_wb_at.get(i, ()):
             st_r = root_of[st]
-            post_ops_mut.setdefault(i, []).append(
-                SpillOp("store_state", st, resident[st_r][0], graph.tensors[st].nbytes, dram_key=f"state:{st}")
-            )
+            if node.op == "conv_step":
+                c_dim, k_dim = int(node.attrs["c"]), int(node.attrs["k"])
+                w_off = c_dim * k_dim * 2
+                st_nb = c_dim * (k_dim - 1) * 2
+                post_ops_mut.setdefault(i, []).append(
+                    SpillOp("store_state", st, resident[st_r][0] + w_off, st_nb, dram_key=f"state:{st}", dram_offset=w_off)
+                )
+            else:
+                post_ops_mut.setdefault(i, []).append(
+                    SpillOp("store_state", st, resident[st_r][0], graph.tensors[st].nbytes, dram_key=f"state:{st}")
+                )
 
         # Release any remaining inputs or outputs whose last use has now completed
         for t_name in (*node.inputs, *node.outputs):
-            if t_name in dram_only or t_name in gather_idx:
+            if t_name in dram_only or t_name in gather_idx or t_name in pp_member_addr:
                 continue
             r = root_of[t_name]
             if r in resident and last_use_of(r) <= i:
@@ -1443,6 +1698,11 @@ def pass_allocate_sram(
         root_of=root_of,
         dram_only=frozenset(dram_only),
         dram_only_outputs=frozenset(dram_only_outputs),
+        fa_consts_clobbered=fa_consts_clobbered,
+        pp_plans=tuple(pp_plans_list),
+        pp_by_start=pp_by_start,
+        pp_by_end=pp_by_end,
+        pp_blocked_nodes=frozenset(pp_blocked_nodes_mut),
     )
 
 
@@ -1544,10 +1804,21 @@ class _Pass3Lowerer:
     def __init__(
         self, fused: IRGraph, sram_alloc: SRAMAllocation, cfg: TileConfig, *,
         m_tile: int, n_tile: int, k_tile: int, verify_banks: bool,
+        external_dram: dict[str, int] | None = None,
+        external_dram_tiles: dict[tuple[str, int, int], tuple[int, int]] | None = None,
+        dram_arena_start: int = 0,
+        fa_consts_dram: int | None = None,
+        fa_consts_bytes: int | None = None,
     ) -> None:
         self.fused, self.sram_alloc, self.cfg, self.offsets = fused, sram_alloc, cfg, sram_alloc.offsets
         self.m_tile, self.n_tile, self.k_tile, self.verify_banks = m_tile, n_tile, k_tile, verify_banks
-        self.dram_ptr, self.dram_images = 0, []
+        self.external_dram: dict[str, int] = dict(external_dram) if external_dram else {}
+        self.external_dram_tiles = external_dram_tiles
+        self.dram_arena_start = _align(dram_arena_start, 64)
+        self.dram_ptr, self.dram_images = self.dram_arena_start, []
+        self._ext_fa_consts_dram = fa_consts_dram
+        self._ext_fa_consts_bytes = fa_consts_bytes
+        self._scale_dram_cache: dict[bytes, int] = {}
         self.io_addrs: dict[str, tuple[int, tuple[int, ...], str]] = {}
         self.out_dram: dict[str, int] = {}
         self.output_addrs: dict[str, tuple[int, tuple[int, ...], str]] = {}
@@ -1587,13 +1858,35 @@ class _Pass3Lowerer:
 
     def _get_w_row(self, w_name: str) -> tuple[int, str, int, int]:
         if w_name not in self.w_row_dram:
-            raw, fmt, n, k = self._raw_w(w_name)
-            self.w_row_dram[w_name] = (self._dalloc(len(raw), raw), fmt, n, k)
+            if w_name in self.external_dram:
+                ws = self.fused.tensors[w_name]
+                fmt = ws.fmt or ws.dtype
+                self.w_row_dram[w_name] = (self.external_dram[w_name], fmt, ws.shape[0], ws.shape[1])
+            else:
+                raw, fmt, n, k = self._raw_w(w_name)
+                self.w_row_dram[w_name] = (self._dalloc(len(raw), raw), fmt, n, k)
         return self.w_row_dram[w_name]
 
     def _get_w_tiled(self, w_name: str, nt_e: int, kt_e: int) -> dict[tuple[int, int], tuple[int, int]]:
         key = (w_name, nt_e, kt_e)
         if key not in self.w_tiled_dram:
+            if self.external_dram_tiles is not None:
+                ws = self.fused.tensors[w_name]
+                n, k = ws.shape[0], ws.shape[1]
+                ext_tiles: dict[tuple[int, int], tuple[int, int]] = {}
+                all_hit = True
+                for n0 in range(0, n, nt_e):
+                    for k0 in range(0, k, kt_e):
+                        ext = self.external_dram_tiles.get((w_name, n0, k0))
+                        if ext is None:
+                            all_hit = False
+                            break
+                        ext_tiles[(n0, k0)] = ext
+                    if not all_hit:
+                        break
+                if all_hit:
+                    self.w_tiled_dram[key] = ext_tiles
+                    return ext_tiles
             w_full, fmt, n, k = self._raw_w(w_name)
             full_rb = _row_bytes(k, fmt)
             tiles: dict[tuple[int, int], tuple[int, int]] = {}
@@ -1616,38 +1909,45 @@ class _Pass3Lowerer:
 
     def _alloc_dram(self) -> None:
         fused = self.fused
+        ext = self.external_dram
         for name in fused.inputs:
             sp = fused.tensors[name]
-            blob = _encode_typed(np.asarray(fused.data[name]), sp.dtype) if name in fused.data else None
-            self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
+            if name in ext:
+                self.tensor_dram[name] = ext[name]
+            else:
+                blob = _encode_typed(np.asarray(fused.data[name]), sp.dtype) if name in fused.data else None
+                self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
             self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
         for name in fused.outputs:
             sp = fused.tensors[name]
+            r = self.sram_alloc.root_of.get(name, name)
+            ext_addr = ext.get(name, ext.get(r))
             if name in fused.state_updates and fused.state_updates[name] != name:
-                addr = self._dalloc(sp.nbytes)
+                addr = ext[name] if name in ext else self._dalloc(sp.nbytes)
+                self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
+            elif name in self.sram_alloc.dram_only and r in self.out_dram:
+                addr = self.out_dram[r]
                 self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
             else:
-                r = self.sram_alloc.root_of.get(name, name)
-                if name in self.sram_alloc.dram_only and r in self.out_dram:
-                    addr = self.out_dram[r]
-                    self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
-                else:
-                    if name not in self.io_addrs:
+                if name not in self.io_addrs:
+                    if ext_addr is not None:
+                        self.tensor_dram[name] = ext_addr
+                    else:
                         val = fused.data.get(name)
                         blob = _encode_typed(np.asarray(val), sp.dtype) if (val is not None and not isinstance(val, QuantTensor)) else None
                         self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
-                        self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
-                    self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
-                    if name in self.sram_alloc.dram_only and r != name and r not in self.out_dram:
-                        self.out_dram[r] = self.out_dram[name]
-                        self.tensor_dram[r] = self.out_dram[name]
+                    self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
+                self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
+                if name in self.sram_alloc.dram_only and r != name and r not in self.out_dram:
+                    self.out_dram[r] = self.out_dram[name]
+                    self.tensor_dram[r] = self.out_dram[name]
 
         for name in sorted(self.sram_alloc.dram_only_outputs):
             if name not in self.out_dram:
                 r = self.sram_alloc.root_of.get(name, name)
                 if r not in self.out_dram:
                     sp = fused.tensors[r]
-                    addr = self._dalloc(sp.nbytes)
+                    addr = ext[name] if name in ext else (ext[r] if r in ext else self._dalloc(sp.nbytes))
                     self.out_dram[r] = addr
                     self.tensor_dram[r] = addr
                 self.out_dram[name] = self.out_dram[r]
@@ -1678,9 +1978,12 @@ class _Pass3Lowerer:
                 or sp.role not in ("const", "state", "weight", "input")
             ):
                 continue
-            val = fused.data.get(name)
-            raw = pack_blocks(val) if isinstance(val, QuantTensor) else (_encode_typed(np.asarray(val), sp.dtype) if val is not None else bytes(sp.nbytes))
-            self.tensor_dram[name] = self._dalloc(len(raw), raw)
+            if name in ext:
+                self.tensor_dram[name] = ext[name]
+            else:
+                val = fused.data.get(name)
+                raw = pack_blocks(val) if isinstance(val, QuantTensor) else (_encode_typed(np.asarray(val), sp.dtype) if val is not None else bytes(sp.nbytes))
+                self.tensor_dram[name] = self._dalloc(len(raw), raw)
             if sp.role in ("state", "input"):
                 self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
 
@@ -1706,8 +2009,16 @@ class _Pass3Lowerer:
         for name in sorted(self.sram_alloc.spill_tensors):
             self.spill_dram[name] = self._dalloc(fused.tensors[name].nbytes)
         if self.fa is not None:
-            c_arr, meta = build_flash_attn_consts(self.fa.b_kv, self.fa.hd)
-            self.fa_consts_dram, self.fa_consts_bytes = self._dalloc(meta["nbytes"], _encode_typed(c_arr, "bf16")), meta["nbytes"]
+            if self._ext_fa_consts_dram is not None:
+                self.fa_consts_dram = self._ext_fa_consts_dram
+                self.fa_consts_bytes = (
+                    self._ext_fa_consts_bytes
+                    if self._ext_fa_consts_bytes is not None
+                    else int(build_flash_attn_consts(self.fa.b_kv, self.fa.hd)[1]["nbytes"])
+                )
+            else:
+                c_arr, meta = build_flash_attn_consts(self.fa.b_kv, self.fa.hd)
+                self.fa_consts_dram, self.fa_consts_bytes = self._dalloc(meta["nbytes"], _encode_typed(c_arr, "bf16")), meta["nbytes"]
         if self.fa_prefill is not None:
             cp_arr, cp_meta = build_flash_attn_prefill_consts(self.fa_prefill.b_q, self.fa_prefill.b_kv, self.fa_prefill.hd)
             self.fa_prefill_consts_dram = self._dalloc(cp_meta["nbytes"], _encode_typed(cp_arr, "bf16"))
@@ -1716,7 +2027,13 @@ class _Pass3Lowerer:
     # --- Unified barrier-aware prefetch lookahead & dual-regime linear lowering ---
 
     def _next_prefetch(self, after_idx: int, mode: str) -> Any:
-        for nj in self.fused.nodes[after_idx + 1 :]:
+        pp_blocked = self.sram_alloc.pp_blocked_nodes
+        if after_idx in pp_blocked:
+            return None
+        for j in range(after_idx + 1, len(self.fused.nodes)):
+            if j in pp_blocked:
+                return None
+            nj = self.fused.nodes[j]
             if nj.op not in _PREFETCH_BARRIERS:
                 continue
             if mode == "gather":
@@ -1734,11 +2051,16 @@ class _Pass3Lowerer:
             if mode == "decode" and m <= 4:
                 ws0 = self.fused.tensors[w0]
                 wf0 = ws0.fmt or ws0.dtype
-                if ws0.shape[1] > _decode_k_tile(ws0.shape[1], wf0, self.sram_alloc.sram_plan):
-                    return None
-                if nj.outputs[0] in self.sram_alloc.dram_only:
+                kt0 = _decode_k_tile(ws0.shape[1], wf0, self.sram_alloc.sram_plan)
+                if ws0.shape[1] > kt0:
                     return None
                 wd, wf, wn_n, wn_k = self._get_w_row(w0)
+                if nj.outputs[0] in self.sram_alloc.dram_only:
+                    nt0 = _clamp_decode_nt(
+                        m, wn_n, kt0, wf, self.sram_alloc.sram_plan, self.n_tile,
+                        self.cfg.sram_bank_bytes, self._act_limit(), k_chunked=False, out_is_dram=True,
+                    )
+                    return (wd, wn_n, wn_k, wf, nt0)
                 return (wd, wn_n, wn_k, wf, self.n_tile)
             if mode == "tiled2d" and m > 4:
                 return self._tiled_first_chunk(w0)
@@ -1754,18 +2076,20 @@ class _Pass3Lowerer:
     def _resolve_spill_dram(self, op: SpillOp) -> int:
         key = op.dram_key or op.tensor
         if key.startswith("spill:"):
-            return self.spill_dram[key[6:]]
-        if key.startswith("tensor:"):
-            return self.tensor_dram[key[7:]]
-        if key.startswith("out:"):
-            return self.out_dram[key[4:]]
-        if key.startswith("state:"):
-            return self.tensor_dram[key[6:]]
-        if op.kind == "spill":
-            return self.spill_dram[key]
-        if key in self.spill_dram:
-            return self.spill_dram[key]
-        return self.tensor_dram[key]
+            base = self.spill_dram[key[6:]]
+        elif key.startswith("tensor:"):
+            base = self.tensor_dram[key[7:]]
+        elif key.startswith("out:"):
+            base = self.out_dram[key[4:]]
+        elif key.startswith("state:"):
+            base = self.tensor_dram[key[6:]]
+        elif op.kind == "spill":
+            base = self.spill_dram[key]
+        elif key in self.spill_dram:
+            base = self.spill_dram[key]
+        else:
+            base = self.tensor_dram[key]
+        return base + op.dram_offset
 
     def _emit_spill_ops(self, ops: tuple[SpillOp, ...], *, is_epilogue: bool = False) -> None:
         if not ops:
@@ -2406,16 +2730,24 @@ class _Pass3Lowerer:
             if _matmul_needs_tiling(node, self.fused, self.sram_alloc.dram_only):
                 self._emit_tiled_matmul(i, node)
                 return
-            a, b = node.inputs
+            a, b = node.inputs[:2]
             y = node.outputs[0]
             m, k = self.fused.tensors[a].shape
             n = self.fused.tensors[y].shape[1]
+            dst_s = self._addr(i, y)
+            acc_fl = MM_ACCUMULATE if node.attrs.get("accumulate") else 0
+            if acc_fl:
+                acc_s = self._addr(i, node.inputs[2])
+                if dst_s != acc_s:
+                    _emit_ew(prog, VecOp.COPY, dst=dst_s, src0=acc_s, n_elem=m * n, flags=VEC_SRC0_FP32 | VEC_DST_FP32)
+                    prog.append(wait_comp())
             fl = (
                 (MM_TRANSPOSE_B if node.attrs.get("transpose_b") else 0)
                 | (MM_SRC1_FP32 if (node.attrs.get("src1_fp32") or self.fused.tensors[b].dtype == "fp32") else 0)
                 | (MM_OUT_FP32 if (node.attrs.get("out_fp32") or self.fused.tensors[y].dtype == "fp32") else 0)
+                | acc_fl
             )
-            prog.extend([Inst(op=Op.MATMUL_BF16, flags=fl, dst=self._addr(i, y), src0=self._addr(i, a), src1=self._addr(i, b), dim0=m, dim1=n, dim2=k), wait_comp()])
+            prog.extend([Inst(op=Op.MATMUL_BF16, flags=fl, dst=dst_s, src0=self._addr(i, a), src1=self._addr(i, b), dim0=m, dim1=n, dim2=k), wait_comp()])
             return
         if op == "gather":
             self._emit_gather(i, node)
@@ -2691,7 +3023,11 @@ class _Pass3Lowerer:
     def _emit_attn(self, i: int, node: IRNode) -> None:
         s_sc = self._sc(i, "scale")
         assert s_sc is not None
-        sc_d = self._dalloc(64, _encode_typed(np.array([float(node.attrs["scale"])], dtype=np.float32), "bf16"))
+        sc_blob = _encode_typed(np.array([float(node.attrs["scale"])], dtype=np.float32), "bf16")
+        sc_d = self._scale_dram_cache.get(sc_blob)
+        if sc_d is None:
+            sc_d = self._dalloc(64, sc_blob)
+            self._scale_dram_cache[sc_blob] = sc_d
         if node.op == "flash_attn" and node.attrs.get("prefill"):
             assert self.fa_prefill is not None
             self._flush_prefetch()
@@ -2738,11 +3074,12 @@ class _Pass3Lowerer:
         elif node.op == "flash_attn":
             assert self.fa is not None
             self._flush_prefetch()
-            self.prog.extend([
-                Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_sc, dram_addr=sc_d, size=2),
-                Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=self.fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes),
-                wait_dma(1 << 2),
-            ])
+            self.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_sc, dram_addr=sc_d, size=2))
+            if self.sram_alloc.fa_consts_clobbered:
+                self.prog.append(
+                    Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=self.fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes)
+                )
+            self.prog.append(wait_dma(1 << 2))
             q, kn, vn, kc, vc = node.inputs
             emit_tiled_flash_attention(
                 self.prog, fa=self.fa, s_q=self._addr(i, q), s_k=self._addr(i, kn), s_v=self._addr(i, vn),
@@ -2803,15 +3140,50 @@ class _Pass3Lowerer:
                 s_addr = self.sram_alloc.addr_at(-1, name)
                 prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=_dma_fmt_code(sp.dtype), sram_addr=s_addr, dram_addr=self.tensor_dram[name], size=sp.nbytes))
                 loaded_pro = True
+        if self.fa is not None and not self.sram_alloc.fa_consts_clobbered:
+            prog.append(
+                Inst(
+                    op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt,
+                    sram_addr=self.fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes,
+                )
+            )
+            loaded_pro = True
         if loaded_pro:
             prog.append(wait_dma(1 << 2))
 
+        pp_plans = self.sram_alloc.pp_plans
+        pp_by_start = self.sram_alloc.pp_by_start
+        pp_by_end = self.sram_alloc.pp_by_end
         pc_spans: list[tuple[int, int, str]] = []
         for i, node in enumerate(fused.nodes):
             span_start = len(prog)
             pre = self.sram_alloc.pre_ops.get(i, ())
             if pre:
                 self._emit_spill_ops(pre)
+            pp_s_idx = pp_by_start.get(i)
+            if pp_s_idx is not None:
+                pp_s = pp_plans[pp_s_idx]
+                if pp_s.group_pos == 0:
+                    self._flush_prefetch()
+                    prog.append(
+                        Inst(
+                            op=Op.DMA_LOAD, slot=pp_s.slot,
+                            fmt=_dma_fmt_code(fused.tensors[pp_s.state].dtype),
+                            sram_addr=pp_s.sram_addr, dram_addr=self.tensor_dram[pp_s.state], size=pp_s.nbytes,
+                        )
+                    )
+                prog.append(wait_dma(1 << pp_s.slot))
+                if pp_s.group_pos + 1 < pp_s.group_len:
+                    nxt_pp = pp_plans[pp_s_idx + 1]
+                    if pp_s.group_pos >= 1:
+                        prog.append(wait_dma(1 << nxt_pp.slot))
+                    prog.append(
+                        Inst(
+                            op=Op.DMA_LOAD, slot=nxt_pp.slot,
+                            fmt=_dma_fmt_code(fused.tensors[nxt_pp.state].dtype),
+                            sram_addr=nxt_pp.sram_addr, dram_addr=self.tensor_dram[nxt_pp.state], size=nxt_pp.nbytes,
+                        )
+                    )
             emitter = self._OP_EMITTERS.get(node.op)
             if emitter is None:
                 raise ValueError(f"Unsupported IR op in Pass 3 lowering: {node.op!r}")
@@ -2819,6 +3191,18 @@ class _Pass3Lowerer:
             post = self.sram_alloc.post_ops.get(i, ())
             if post:
                 self._emit_spill_ops(post)
+            pp_e_idx = pp_by_end.get(i)
+            if pp_e_idx is not None:
+                pp_e = pp_plans[pp_e_idx]
+                prog.append(
+                    Inst(
+                        op=Op.DMA_STORE, slot=pp_e.slot,
+                        fmt=_dma_fmt_code(fused.tensors[pp_e.state].dtype),
+                        sram_addr=pp_e.sram_addr, dram_addr=self.tensor_dram[pp_e.state], size=pp_e.nbytes,
+                    )
+                )
+                if pp_e.group_pos + 1 == pp_e.group_len:
+                    prog.append(wait_dma((1 << 0) | (1 << 1)))
             if len(prog) > span_start:
                 pc_spans.append((span_start, len(prog), f"{node.op}:{node.outputs[0]}" if node.outputs else node.op))
 
@@ -2843,8 +3227,18 @@ def compile_graph(
     graph: IRGraph, *, cfg: TileConfig = EDGE_LPDDR5X_CFG, linear_fmt: str = "mx4",
     fmt_overrides: dict[str, str] | None = None, n_tile: int = 256, k_tile: int = 256,
     m_tile: int = 32, verify_banks: bool = True,
+    external_dram: dict[str, int] | None = None,
+    external_dram_tiles: dict[tuple[str, int, int], tuple[int, int]] | None = None,
+    dram_arena_start: int = 0,
+    fa_b_kv: int | None = None,
+    fa_consts_dram: int | None = None,
+    fa_consts_bytes: int | None = None,
 ) -> CompiledGraph:
     """Compile a canonical IRGraph through all 3 passes into a verified Velta executable."""
     fused = pass_fuse_and_quantize(graph, linear_fmt=linear_fmt, fmt_overrides=fmt_overrides)
-    sram_alloc = pass_allocate_sram(fused, cfg, m_tile=m_tile, n_tile=n_tile, k_tile=k_tile)
-    return _Pass3Lowerer(fused, sram_alloc, cfg, m_tile=m_tile, n_tile=n_tile, k_tile=k_tile, verify_banks=verify_banks).compile()
+    sram_alloc = pass_allocate_sram(fused, cfg, m_tile=m_tile, n_tile=n_tile, k_tile=k_tile, fa_b_kv=fa_b_kv)
+    return _Pass3Lowerer(
+        fused, sram_alloc, cfg, m_tile=m_tile, n_tile=n_tile, k_tile=k_tile, verify_banks=verify_banks,
+        external_dram=external_dram, external_dram_tiles=external_dram_tiles,
+        dram_arena_start=dram_arena_start, fa_consts_dram=fa_consts_dram, fa_consts_bytes=fa_consts_bytes,
+    ).compile()

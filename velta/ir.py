@@ -202,12 +202,12 @@ class IRGraph:
         return self._reg(TensorSpec(name, tuple(int(d) for d in arr.shape), dtype=dtype, role="const"))
 
     def state(self, name: str, shape: tuple[int, ...], *, dtype: str = "fp32",
-              init: np.ndarray | None = None, layout: str = "sram") -> str:
+              init: np.ndarray | None = None, layout: str = "sram", external: bool = False) -> str:
         shp = tuple(int(d) for d in shape)
         self.states[name] = layout
         if init is not None:
             self.data[name] = np.asarray(init)
-        else:
+        elif not external:
             np_dt = np.uint32 if dtype == "u32" else np.float32
             self.data[name] = np.zeros(shp, dtype=np_dt)
         return self._reg(TensorSpec(name, shp, dtype=dtype, role="state"))

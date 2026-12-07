@@ -1,8 +1,9 @@
 """Full multi-layer model compilers for Velta (`CompiledTransformer` & `CompiledHybridModel`).
 
 Compiles real HuggingFace / GGUF dense Transformers (Llama / SmolLM) and hybrid
-SSM + GQA models (Qwen3.5 Gated DeltaNet + GQA) directly to Velta's frozen
-16-opcode binary ISA with zero host CPU fallback ops and static 0-bank-conflict proofs.
+SSM + GQA models (Qwen3.5 Gated DeltaNet + GQA) through Velta's unified 3-pass
+`IRGraph` -> `compile_graph` compiler with persistent external DRAM arenas,
+zero host CPU fallback ops, and static 0-bank-conflict proofs.
 """
 
 from __future__ import annotations
@@ -11,76 +12,27 @@ from dataclasses import dataclass
 import math
 import numpy as np
 
-from velta.compiler import verify_program_zero_bank_conflicts
-from velta.ir import default_weight_fmt
-from velta.weights import GGUFStore, SafetensorsStore
-from velta.isa import (
-    FMT_TO_CODE,
-    Inst,
-    MM_ACCUMULATE,
-    MM_OUT_FP32,
-    MM_SRC1_FP32,
-    MM_TRANSPOSE_B,
-    Op,
-    ReduceOp,
-    VEC_DST_FP32,
-    VEC_SRC0_FP32,
-    VEC_SRC1_FP32,
-    VecOp,
-    encode_program,
-    wait_comp,
-    wait_dma,
-)
+from velta.compiler import CompiledGraph, compile_graph
+from velta.ir import IRGraph, default_weight_fmt
 from velta.quant import QuantTensor, bf16_round, pack_blocks, quantize
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.schedule import (
-    DoubleBufferScheduler,
-    SRAMPlan,
     _align,
     _row_bytes,
-    alloc_flash_attn_sram,
     build_flash_attn_consts,
-    emit_tiled_flash_attention,
     flash_attn_tile_size,
 )
 from velta.sim import EDGE_LPDDR5X_CFG, SimStats, TileConfig
-
-
-def _vec(
-    subop: VecOp,
-    dst: int,
-    src0: int,
-    dim1: int,
-    src1: int = 0,
-    *,
-    dim0: int = 1,
-    flags: int = 0,
-) -> Inst:
-    return Inst(
-        op=Op.VEC_ELEMWISE,
-        flags=flags,
-        subop=int(subop),
-        dst=dst,
-        src0=src0,
-        src1=src1,
-        dim0=dim0,
-        dim1=dim1,
-    )
+from velta.weights import GGUFStore, SafetensorsStore
 
 
 class _ModelCompilerMixin:
-    """Shared DRAM arena, RoPE table, SwiGLU MLP, and lm_head emitters."""
+    """Shared persistent DRAM arena, RoPE table, SwiGLU IR, and ephemeral upload helpers."""
 
     backend: VeltaBackend
     _dram_ptr: int
     d: int
     inter: int
-    vocab: int
-    head_fmt: str
-    lm_head_dram: int
-    logits_dram: int
-    n_tile: int
-    eps_pow: int
 
     def _alloc_dram(self, nbytes: int) -> int:
         addr = self._dram_ptr
@@ -106,36 +58,18 @@ class _ModelCompilerMixin:
             for pos in range(max_ctx)
         ]
 
-    @staticmethod
-    def _emit_ew_chunked(
-        prog: list[Inst],
-        subop: VecOp,
-        *,
-        dst: int,
-        src0: int,
-        n_elem: int,
-        src1: int = 0,
-    ) -> None:
-        """Emit 1D BF16 VEC_ELEMWISE respecting hardware dim1 <= 4095 limits."""
-        if n_elem <= 4095:
-            prog.append(_vec(subop, dst, src0, n_elem, src1))
-        elif n_elem % 2048 == 0 and n_elem // 2048 <= 4095:
-            prog.append(_vec(subop, dst, src0, 2048, src1, dim0=n_elem // 2048))
-        else:
-            for off in range(0, n_elem, 2048):
-                n = min(2048, n_elem - off)
-                s1 = (src1 + off * 2) if src1 else 0
-                prog.append(_vec(subop, dst + off * 2, src0 + off * 2, n, s1))
+    def _upload_ephemeral(self, compiled: CompiledGraph) -> None:
+        """Write any compiler-emitted ephemeral constants above the persistent DRAM arena."""
+        for addr, blob in compiled.dram_images:
+            self.backend.write_dram(addr, blob)
 
-    def _emit_swiglu_mlp(
+    def _emit_swiglu_ir(
         self,
-        sched: DoubleBufferScheduler,
+        g: IRGraph,
+        ext: dict[str, int],
         *,
-        s_x: int,
-        s_norm: int,
-        s_gate: int,
-        s_up: int,
-        s_o: int,
+        prefix: str,
+        h: str,
         gate_dram: int,
         up_dram: int,
         down_chunks_dram: list[int],
@@ -143,96 +77,29 @@ class _ModelCompilerMixin:
         gate_fmt: str,
         up_fmt: str,
         down_fmt: str,
-        s_tmp: int = 0,
-        norm2_dram: int | None = None,
-        s_norm_w: int = 0,
-        next_prefetch: tuple[int, int, int, str, int] | None = None,
-    ) -> None:
-        d, inter = self.d, self.inter
-        bf16_fmt = int(FMT_TO_CODE["bf16"])
-        if norm2_dram is not None:
-            sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_norm_w, dram_addr=norm2_dram, size=d * 2))
-            sched.prog.append(wait_dma(1 << 2))
-            sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow))
-            sched.prefetch_first_tile(gate_dram, inter, d, gate_fmt, self.n_tile)
-            sched.prog.append(wait_comp())
-
-        sched.emit_linear_decode(
-            dst_sram=s_gate, src_sram=s_norm, w_dram=gate_dram, m=1, n=inter, k=d,
-            fmt=gate_fmt, n_tile=self.n_tile,
-            next_prefetch=(up_dram, inter, d, up_fmt, self.n_tile),
-        )
-        sched.emit_linear_decode(
-            dst_sram=s_up, src_sram=s_norm, w_dram=up_dram, m=1, n=inter, k=d,
-            fmt=up_fmt, n_tile=self.n_tile,
-            next_prefetch=(down_chunks_dram[0], d, down_chunk_k, down_fmt, self.n_tile),
-        )
-        sched.prog.append(wait_comp())
-        self._emit_ew_chunked(sched.prog, VecOp.SILU, dst=s_gate, src0=s_gate, n_elem=inter)
-        self._emit_ew_chunked(sched.prog, VecOp.MUL, dst=s_gate, src0=s_gate, src1=s_up, n_elem=inter)
-        sched.prog.append(wait_comp())
-
+    ) -> str:
+        """Emit SwiGLU MLP (`down(silu(gate(h)) * up(h))`), supporting K-chunked down_proj."""
+        wg = g.weight(f"{prefix}.gate_proj", (self.inter, self.d), dtype=gate_fmt, fmt=gate_fmt)
+        wu = g.weight(f"{prefix}.up_proj", (self.inter, self.d), dtype=up_fmt, fmt=up_fmt)
+        ext[wg] = gate_dram
+        ext[wu] = up_dram
+        gate = g.linear(h, wg, fmt=gate_fmt)
+        up = g.linear(h, wu, fmt=up_fmt)
+        mid = g.mul(g.silu(gate), up)
+        if len(down_chunks_dram) == 1:
+            wd = g.weight(f"{prefix}.down_proj", (self.d, self.inter), dtype=down_fmt, fmt=down_fmt)
+            ext[wd] = down_chunks_dram[0]
+            return g.linear(mid, wd, fmt=down_fmt)
+        acc: str | None = None
         for kc, d_dram in enumerate(down_chunks_dram):
-            nxt = (
-                (down_chunks_dram[kc + 1], d, down_chunk_k, down_fmt, self.n_tile)
-                if kc + 1 < len(down_chunks_dram)
-                else next_prefetch
-            )
-            dst = s_o if kc == 0 else s_tmp
-            sched.emit_linear_decode(
-                dst_sram=dst, src_sram=s_gate + kc * down_chunk_k * 2, w_dram=d_dram, m=1, n=d, k=down_chunk_k,
-                fmt=down_fmt, n_tile=self.n_tile, next_prefetch=nxt,
-            )
-            sched.prog.append(wait_comp())
-            if kc > 0:
-                sched.prog.append(_vec(VecOp.ADD, s_o, s_o, d, s_tmp))
-                sched.prog.append(wait_comp())
-
-        sched.prog.append(_vec(VecOp.ADD, s_x, s_x, d, s_o))
-        sched.prog.append(wait_comp())
-
-    def _emit_lm_head(
-        self,
-        sched: DoubleBufferScheduler,
-        *,
-        s_src: int,
-        s_logits: int,
-        chunk_n: int,
-        prefetch_first: bool = False,
-    ) -> None:
-        """Stream chunked lm_head projection into DRAM logits buffer."""
-        d = self.d
-        row_b = _row_bytes(d, self.head_fmt)
-        bf16_fmt = int(FMT_TO_CODE["bf16"])
-        if prefetch_first:
-            sched.prefetch_first_tile(
-                self.lm_head_dram, min(chunk_n, self.vocab), d, self.head_fmt, self.n_tile
-            )
-        for v0 in range(0, self.vocab, chunk_n):
-            vn = min(chunk_n, self.vocab - v0)
-            nxt = (
-                (
-                    self.lm_head_dram + (v0 + chunk_n) * row_b,
-                    min(chunk_n, self.vocab - v0 - chunk_n),
-                    d,
-                    self.head_fmt,
-                    self.n_tile,
-                )
-                if v0 + chunk_n < self.vocab
-                else None
-            )
-            sched.emit_linear_decode(
-                dst_sram=s_logits, src_sram=s_src, w_dram=self.lm_head_dram + v0 * row_b,
-                m=1, n=vn, k=d, fmt=self.head_fmt, n_tile=self.n_tile, next_prefetch=nxt,
-            )
-            sched.prog.append(wait_comp())
-            sched.prog.append(
-                Inst(
-                    op=Op.DMA_STORE, slot=2, fmt=bf16_fmt,
-                    sram_addr=s_logits, dram_addr=self.logits_dram + v0 * 2, size=vn * 2,
-                )
-            )
-            sched.prog.append(wait_dma(1 << 2))
+            k0 = kc * down_chunk_k
+            k1 = min(self.inter, k0 + down_chunk_k)
+            wd_k = g.weight(f"{prefix}.down_proj_k{kc}", (self.d, k1 - k0), dtype=down_fmt, fmt=down_fmt)
+            ext[wd_k] = d_dram
+            part = g.linear(g.slice(mid, 1, k0, k1), wd_k, fmt=down_fmt)
+            acc = part if acc is None else g.add(acc, part)
+        assert acc is not None
+        return acc
 
 
 @dataclass
@@ -252,7 +119,7 @@ class CompiledLayerAddr:
 
 
 class CompiledTransformer(_ModelCompilerMixin):
-    """Full multi-layer Transformer compiled to Velta's 16-opcode ISA on TileSim."""
+    """Full multi-layer Transformer compiled via Velta's unified IRGraph compiler."""
 
     def __init__(
         self,
@@ -399,137 +266,92 @@ class CompiledTransformer(_ModelCompilerMixin):
             )
             self.quant_weights.append(wdict)
 
+        self._arena_base = self._dram_ptr
         self.dram_used_bytes = self._dram_ptr
+        self.last_compiled: CompiledGraph | None = None
+
+    def build_decode_graph(self, pos: int) -> tuple[IRGraph, dict[str, int]]:
+        """Build the canonical SSA IRGraph and external DRAM address map for decode step `pos`."""
+        if not (0 <= pos < self.max_ctx):
+            raise ValueError(f"pos={pos} out of range [0, {self.max_ctx})")
+        g = IRGraph(f"transformer_decode_pos{pos}")
+        ext: dict[str, int] = {}
+        eps = 10.0 ** (-self.eps_pow)
+        scale = 1.0 / math.sqrt(self.hd)
+
+        x = g.input("x", (1, self.d), dtype="bf16")
+        ext[x] = self.x_dram
+        rope_cs = g.weight("rope_cs", (2, self.hd // 2), dtype="bf16")
+        ext[rope_cs] = self.rope_dram[pos]
+
+        for li, ly in enumerate(self.layers):
+            n1 = g.weight(f"l{li}.norm1", (self.d,), dtype="bf16")
+            n2 = g.weight(f"l{li}.norm2", (self.d,), dtype="bf16")
+            wq = g.weight(f"l{li}.q_proj", (self.d, self.d), dtype=ly.fmts["q_proj"], fmt=ly.fmts["q_proj"])
+            wk = g.weight(f"l{li}.k_proj", (self.kv_dim, self.d), dtype=ly.fmts["k_proj"], fmt=ly.fmts["k_proj"])
+            wv = g.weight(f"l{li}.v_proj", (self.kv_dim, self.d), dtype=ly.fmts["v_proj"], fmt=ly.fmts["v_proj"])
+            wo = g.weight(f"l{li}.o_proj", (self.d, self.d), dtype=ly.fmts["o_proj"], fmt=ly.fmts["o_proj"])
+            ext[n1], ext[n2] = ly.norm1_dram, ly.norm2_dram
+            ext[wq], ext[wk], ext[wv], ext[wo] = ly.q_dram, ly.k_dram, ly.v_dram, ly.o_dram
+
+            kc = g.state(f"l{li}.k_cache", (self.n_kv, self.max_ctx, self.hd), dtype="bf16", layout="dram", external=True)
+            vc = g.state(f"l{li}.v_cache", (self.n_kv, self.max_ctx, self.hd), dtype="bf16", layout="dram", external=True)
+            ext[kc], ext[vc] = ly.k_cache_dram, ly.v_cache_dram
+
+            h = g.rmsnorm(x, n1, eps=eps)
+            q = g.view(g.linear(h, wq, fmt=ly.fmts["q_proj"]), (self.n_h, self.hd))
+            k = g.view(g.linear(h, wk, fmt=ly.fmts["k_proj"]), (self.n_kv, self.hd))
+            v = g.view(g.linear(h, wv, fmt=ly.fmts["v_proj"]), (self.n_kv, self.hd))
+            q = g.rope(q, rope_cs)
+            k = g.rope(k, rope_cs)
+            attn = g.flash_attn(
+                q, k, v, kc, vc,
+                n_heads=self.n_h, n_kv_heads=self.n_kv, head_dim=self.hd,
+                pos=pos, max_ctx=self.max_ctx, scale=scale,
+            )
+            o = g.linear(g.view(attn, (1, self.d)), wo, fmt=ly.fmts["o_proj"])
+            x = g.add(x, o)
+
+            h2 = g.rmsnorm(x, n2, eps=eps)
+            mlp = self._emit_swiglu_ir(
+                g, ext,
+                prefix=f"l{li}", h=h2,
+                gate_dram=ly.gate_dram, up_dram=ly.up_dram,
+                down_chunks_dram=[ly.down_dram], down_chunk_k=self.inter,
+                gate_fmt=ly.fmts["gate_proj"], up_fmt=ly.fmts["up_proj"], down_fmt=ly.fmts["down_proj"],
+            )
+            x = g.add(x, mlp)
+
+        fn = g.weight("final_norm", (self.d,), dtype="bf16")
+        w_head = g.weight("lm_head", (self.vocab, self.d), dtype=self.head_fmt, fmt=self.head_fmt)
+        ext[fn], ext[w_head] = self.final_norm_dram, self.lm_head_dram
+
+        h_final = g.rmsnorm(x, fn, eps=eps)
+        stream_logits = self.vocab * 2 > self.cfg.sram_bank_bytes - 4096
+        logits = g.linear(h_final, w_head, fmt=self.head_fmt, stream_dram=stream_logits, out_name="logits")
+        ext[logits] = self.logits_dram
+        g.mark_output(logits)
+        return g, ext
 
     def compile_decode_step(self, pos: int, *, verify_banks: bool = True) -> bytes:
         """Compile a complete deterministic multi-layer decode step at sequence index `pos`."""
-        if not (0 <= pos < self.max_ctx):
-            raise ValueError(f"pos={pos} out of range [0, {self.max_ctx})")
-        sram = SRAMPlan.for_cfg(self.cfg)
-        bank = self.cfg.sram_bank_bytes
-        d, kv_dim, hd, n_h, n_kv, inter = self.d, self.kv_dim, self.hd, self.n_h, self.n_kv, self.inter
-        group = n_h // n_kv
-        bf16_fmt = int(FMT_TO_CODE["bf16"])
-
-        # Bank 0: activations + FlashAttention scratch/consts (strictly <= bank)
-        s_x = sram.alloc(d * 2)
-        s_h = sram.alloc(d * 2)
-        s_n1 = sram.alloc(d * 2)
-        s_n2 = sram.alloc(d * 2)
-        s_rope = sram.alloc(hd * 2)
-        s_scale = sram.alloc(64)
-        s_q = sram.alloc(d * 2)
-        s_k = sram.alloc(kv_dim * 2)
-        s_v = sram.alloc(kv_dim * 2)
-        s_attn = sram.alloc(d * 2)
-        s_o = sram.alloc(d * 2)
-        s_gate = sram.alloc(inter * 2)
-        s_up = sram.alloc(inter * 2)
-        fa = alloc_flash_attn_sram(sram, self.cfg, hd=hd, group=group, b_kv=self.fa_b_kv)
-        # Banks 1..3 reused for final lm_head logits AFTER all transformer layers complete
-        s_logits = bank
-        max_logits_n = (sram.act_limit - bank) // 2
-        if self.vocab <= max_logits_n:
-            logits_chunk_n = self.vocab
-        else:
-            logits_chunk_n = (max_logits_n // self.n_tile) * self.n_tile if max_logits_n >= self.n_tile else max_logits_n
-            if logits_chunk_n < 1:
-                raise MemoryError(f"SRAM Banks 1..3 ({sram.act_limit - bank}B) too small for logits")
-
-        sched = DoubleBufferScheduler(sram)
-        prog = sched.prog
-
-        # Load input embedding, RoPE[pos], attention scale, and FlashAttention constants once per step
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_x, dram_addr=self.x_dram, size=d * 2))
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_rope, dram_addr=self.rope_dram[pos], size=hd * 2))
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_scale, dram_addr=self.scale_dram, size=2))
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes))
-
-        for li, ly in enumerate(self.layers):
-            prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_n1, dram_addr=ly.norm1_dram, size=d * 2))
-            prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_n2, dram_addr=ly.norm2_dram, size=d * 2))
-            prog.append(wait_dma(1 << 2))
-            if li == 0:
-                sched.prefetch_first_tile(ly.q_dram, d, d, ly.fmts["q_proj"], self.n_tile)
-
-            prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_n1, dim0=1, dim1=d, dim2=self.eps_pow))
-            prog.append(wait_comp())
-
-            # Q -> K -> V chained with cross-op double-buffered prefetching
-            sched.emit_linear_decode(
-                dst_sram=s_q, src_sram=s_h, w_dram=ly.q_dram, m=1, n=d, k=d, fmt=ly.fmts["q_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.k_dram, kv_dim, d, ly.fmts["k_proj"], self.n_tile),
-            )
-            sched.emit_linear_decode(
-                dst_sram=s_k, src_sram=s_h, w_dram=ly.k_dram, m=1, n=kv_dim, k=d, fmt=ly.fmts["k_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.v_dram, kv_dim, d, ly.fmts["v_proj"], self.n_tile),
-            )
-            sched.emit_linear_decode(
-                dst_sram=s_v, src_sram=s_h, w_dram=ly.v_dram, m=1, n=kv_dim, k=d, fmt=ly.fmts["v_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.o_dram, d, d, ly.fmts["o_proj"], self.n_tile),
-            )
-            prog.append(wait_comp())
-
-            # RoPE on Q and K
-            prog.append(Inst(op=Op.ROPE, dst=s_q, src0=s_q, src1=s_rope, dim0=n_h, dim1=hd, dim2=pos))
-            prog.append(Inst(op=Op.ROPE, dst=s_k, src0=s_k, src1=s_rope, dim0=n_kv, dim1=hd, dim2=pos))
-            prog.append(wait_comp())
-
-            # Bank-separated ping-pong tiled FlashAttention (Banks 1 & 2, slots 2 & 3)
-            emit_tiled_flash_attention(
-                prog,
-                fa=fa,
-                s_q=s_q,
-                s_k=s_k,
-                s_v=s_v,
-                s_o=s_attn,
-                s_scale=s_scale,
-                k_cache_dram=ly.k_cache_dram,
-                v_cache_dram=ly.v_cache_dram,
-                n_h=n_h,
-                n_kv=n_kv,
-                hd=hd,
-                pos=pos,
-                max_ctx=self.max_ctx,
-            )
-
-            # O_proj (already prefetched!) -> prefetch gate_proj -> residual + RMSNorm2
-            sched.emit_linear_decode(
-                dst_sram=s_o, src_sram=s_attn, w_dram=ly.o_dram, m=1, n=d, k=d, fmt=ly.fmts["o_proj"], n_tile=self.n_tile,
-                next_prefetch=(ly.gate_dram, inter, d, ly.fmts["gate_proj"], self.n_tile),
-            )
-            prog.append(wait_comp())
-            prog.append(_vec(VecOp.ADD, s_x, s_x, d, s_o))
-            prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_n2, dim0=1, dim1=d, dim2=self.eps_pow))
-            prog.append(wait_comp())
-
-            # SwiGLU MLP: gate -> up -> SiLU*up -> down -> prefetch next layer q_proj (or lm_head!)
-            if li + 1 < self.n_layers:
-                nxt = self.layers[li + 1]
-                nxt_pre = (nxt.q_dram, d, d, nxt.fmts["q_proj"], self.n_tile)
-            else:
-                nxt_pre = (self.lm_head_dram, min(logits_chunk_n, self.vocab), d, self.head_fmt, self.n_tile)
-
-            self._emit_swiglu_mlp(
-                sched,
-                s_x=s_x, s_norm=s_h, s_gate=s_gate, s_up=s_up, s_o=s_o,
-                gate_dram=ly.gate_dram, up_dram=ly.up_dram,
-                down_chunks_dram=[ly.down_dram], down_chunk_k=inter,
-                gate_fmt=ly.fmts["gate_proj"], up_fmt=ly.fmts["up_proj"], down_fmt=ly.fmts["down_proj"],
-                next_prefetch=nxt_pre,
-            )
-
-        # Final RMSNorm + MX8 lm_head -> DMA_STORE logits -> HALT
-        prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_n1, dram_addr=self.final_norm_dram, size=d * 2))
-        prog.append(wait_dma(1 << 2))
-        prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_h, src0=s_x, src1=s_n1, dim0=1, dim1=d, dim2=self.eps_pow))
-        prog.append(wait_comp())
-        self._emit_lm_head(sched, s_src=s_h, s_logits=s_logits, chunk_n=logits_chunk_n, prefetch_first=False)
-        prog.append(Inst(op=Op.HALT))
-        prog_bytes = encode_program(prog)
-        if verify_banks:
-            verify_program_zero_bank_conflicts(prog_bytes, self.cfg).raise_if_failed()
-        return prog_bytes
+        g, ext = self.build_decode_graph(pos)
+        arena_start = max(self._arena_base, self._dram_ptr)
+        compiled = compile_graph(
+            g,
+            cfg=self.cfg,
+            n_tile=self.n_tile,
+            verify_banks=verify_banks,
+            external_dram=ext,
+            dram_arena_start=arena_start,
+            fa_b_kv=self.fa_b_kv,
+            fa_consts_dram=self.fa_consts_dram,
+            fa_consts_bytes=self.fa_consts_bytes,
+        )
+        self._upload_ephemeral(compiled)
+        self.dram_used_bytes = max(arena_start, compiled.dram_used)
+        self.last_compiled = compiled
+        return compiled.program
 
     def run_token_exec(self, token_id: int, pos: int) -> tuple[np.ndarray, ExecResult]:
         """Run one full decode step through the active VeltaBackend (sim / verilator-axi4 / fpga)."""
@@ -555,10 +377,10 @@ class _LinearAttnAddr:
     a_dram: int
     b_dram: int
     conv_chunks_dram: list[int]  # 3 chunks of contiguous [conv_w(2048,4), conv_state(2048,3)]
-    neg_a_dram: int              # -exp(A_log) [16]
-    dt_bias_dram: int            # dt_bias [16]
+    neg_a_dram: int              # [16] BF16 (-exp(A_log))
+    dt_bias_dram: int            # [16] BF16
     rec_state_dram: int          # [16, 128, 128] BF16 (512 KB) or FP32 (1 MB) persistent recurrent state
-    gnorm_w_dram: int            # linear_attn.norm.weight [128] (no +1)
+    gnorm_w_dram: int            # [128] BF16 (direct weight, NOT +1)
     out_dram: int
     gate_dram: int
     up_dram: int
@@ -569,22 +391,22 @@ class _LinearAttnAddr:
 class _FullAttnAddr:
     norm1_dram: int
     norm2_dram: int
-    q_dram: int                  # [n_h*hd, d] (reordered Q half of q_proj)
-    qgate_dram: int              # [n_h*hd, d] (reordered gate half of q_proj)
+    q_dram: int
+    qgate_dram: int
     k_dram: int
     v_dram: int
-    q_norm_dram: int             # 1 + q_norm.weight [hd]
-    k_norm_dram: int             # 1 + k_norm.weight [hd]
+    q_norm_dram: int
+    k_norm_dram: int
     o_dram: int
     gate_dram: int
     up_dram: int
     down_chunks_dram: list[int]
-    k_cache_dram: int            # [n_kv, max_ctx, hd] BF16
-    v_cache_dram: int            # [n_kv, max_ctx, hd] BF16
+    k_cache_dram: int
+    v_cache_dram: int
 
 
 class CompiledHybridModel(_ModelCompilerMixin):
-    """Multi-layer Qwen3.5 Hybrid SSM (Gated DeltaNet) + Full GQA Attention compiler."""
+    """Multi-layer Qwen3.5 Hybrid (Gated DeltaNet + Full GQA) compiled via IRGraph."""
 
     def __init__(
         self,
@@ -761,7 +583,9 @@ class CompiledHybridModel(_ModelCompilerMixin):
                     v_cache_dram=self._alloc_dram(kv_bytes),
                 ))
 
+        self._arena_base = self._dram_ptr
         self.dram_used = self._dram_ptr
+        self.last_compiled: CompiledGraph | None = None
 
     def reset_state(self) -> None:
         """Zero all persistent conv states, recurrent DeltaNet states, and KV caches."""
@@ -775,379 +599,227 @@ class CompiledHybridModel(_ModelCompilerMixin):
                 self.backend.write_dram(la.k_cache_dram, bytes(kv_b))
                 self.backend.write_dram(la.v_cache_dram, bytes(kv_b))
 
-    def _emit_deltanet_head_step(
-        self,
-        prog: list[Inst],
-        *,
-        cbuf: int,
-        cs: int,
-        st_fmt: int,
-        rec_dram: int,
-        st_bytes: int,
-        qh: int,
-        kh: int,
-        vh: int,
-        oh: int,
-        s_decay_h: int,
-        s_beta_h: int,
-        s_kv_mem: int,
-        s_delta: int,
-        s_delta_fp32: int,
-        s_state_tmp: int,
-    ) -> None:
-        """Emit one Gated DeltaNet head recurrence update (FP32 in-place or BF16 state)."""
-        kd, vd = self.lin_kd, self.lin_vd
-        fp32 = self.state_dtype == "fp32"
-        s_sub_dst = s_delta_fp32 if fp32 else s_delta
-        mm_st = MM_SRC1_FP32 if fp32 else 0
-
-        prog.extend([
-            _vec(
-                VecOp.SCALE, cbuf, cbuf, vd, s_decay_h,
-                dim0=kd, flags=(VEC_SRC0_FP32 | VEC_DST_FP32) if fp32 else 0,
-            ),
-            wait_comp(),
-            Inst(
-                op=Op.MATMUL_BF16,
-                flags=mm_st | MM_TRANSPOSE_B | (MM_OUT_FP32 if fp32 else 0),
-                dst=s_kv_mem, src0=kh, src1=cbuf, dim0=1, dim1=vd, dim2=kd,
-            ),
-            wait_comp(),
-            _vec(
-                VecOp.SUB, s_sub_dst, vh, vd, s_kv_mem,
-                flags=(VEC_SRC1_FP32 | VEC_DST_FP32) if fp32 else 0,
-            ),
-            _vec(
-                VecOp.SCALE, s_delta, s_sub_dst, vd, s_beta_h,
-                flags=VEC_SRC0_FP32 if fp32 else 0,
-            ),
-            wait_comp(),
-        ])
-        if fp32:
-            prog.extend([
-                Inst(
-                    op=Op.MATMUL_BF16, flags=MM_ACCUMULATE | MM_OUT_FP32,
-                    dst=cbuf, src0=kh, src1=s_delta, dim0=kd, dim1=vd, dim2=1,
-                ),
-                wait_comp(),
-            ])
-        else:
-            prog.extend([
-                Inst(op=Op.MATMUL_BF16, dst=s_state_tmp, src0=kh, src1=s_delta, dim0=kd, dim1=vd, dim2=1),
-                wait_comp(),
-                _vec(VecOp.ADD, cbuf, cbuf, vd, s_state_tmp, dim0=kd),
-                wait_comp(),
-            ])
-        prog.extend([
-            Inst(op=Op.MATMUL_BF16, flags=mm_st | MM_TRANSPOSE_B, dst=oh, src0=qh, src1=cbuf, dim0=1, dim1=vd, dim2=kd),
-            wait_comp(),
-            Inst(op=Op.DMA_STORE, slot=cs, fmt=st_fmt, sram_addr=cbuf, dram_addr=rec_dram, size=st_bytes),
-        ])
-
-    def build_step_program(self, pos: int, *, compute_logits: bool | None = None, verify_banks: bool = True) -> bytes:
-        """Compile a deterministic decode step for token position `pos`."""
+    def build_decode_graph(self, pos: int, *, compute_logits: bool | None = None) -> tuple[IRGraph, dict[str, int]]:
+        """Build the canonical SSA IRGraph and external DRAM address map for hybrid decode step `pos`."""
         assert 0 <= pos < self.max_ctx
-        sram = SRAMPlan.for_cfg(self.cfg)
-        bank = self.cfg.sram_bank_bytes
-        d, inter = self.d, self.inter
-        nh, kd, vd = self.lin_vh, self.lin_kd, self.lin_vd
-        bf16_fmt = int(FMT_TO_CODE["bf16"])
+        g = IRGraph(f"hybrid_decode_pos{pos}")
+        ext: dict[str, int] = {}
+        eps = 10.0 ** (-self.eps_pow)
+        scale = 1.0 / math.sqrt(self.hd)
+        d, nh, kd, vd = self.d, self.lin_vh, self.lin_kd, self.lin_vd
+        lin_d = self.lin_kh * kd
+        fp32_state = self.state_dtype == "fp32"
+        st_bytes = kd * vd * self.state_elem_bytes
 
-        # Bank 0: activations, norms, constants, small scratch (< 128 KB)
-        s_x = sram.alloc(d * 2)
-        s_norm = sram.alloc(d * 2)
-        s_tmp = sram.alloc(d * 2)
-        s_mid = sram.alloc(max(inter, self.lin_qkv_dim) * 2)  # 12 KB
-        s_up = sram.alloc(inter * 2)                          # 12 KB
-        s_z = sram.alloc(d * 2)                               # 4 KB (z or full_attn gate)
-        s_o = sram.alloc(d * 2)                               # 4 KB
-        s_k = sram.alloc(max(self.kv_dim, d) * 2)             # 4 KB
-        s_v = sram.alloc(max(self.kv_dim, d) * 2)             # 4 KB
-        s_norm_w = sram.alloc(d * 2)                          # 4 KB
-        s_qn_w = sram.alloc(max(self.hd, kd) * 2)
-        s_kn_w = sram.alloc(self.hd * 2)
-        s_l2_q = sram.alloc(kd * 2)
-        s_l2_k = sram.alloc(kd * 2)
-        s_rope = sram.alloc(self.rot_dim * 2)
-        s_scale = sram.alloc(64)
-        s_sp_c = sram.alloc(self.sp_consts_bytes)
-        s_a = sram.alloc(64)
-        s_b = sram.alloc(64)
-        s_neg_a = sram.alloc(64)
-        s_dt_b = sram.alloc(64)
-        s_ru = sram.alloc(64)
-        s_t1 = sram.alloc(64)
-        s_t2 = sram.alloc(64)
-        s_beta = sram.alloc(64)
-        s_decay = sram.alloc(64)
-        s_kv_mem = sram.alloc(vd * self.state_elem_bytes)
-        s_delta = sram.alloc(vd * 2)
-        s_delta_fp32 = sram.alloc(vd * 4) if self.state_dtype == "fp32" else 0
-        s_conv = sram.alloc(self.conv_chunk * (2 * self.conv_k - 1) * 2)  # 28 KB
-        fa = alloc_flash_attn_sram(sram, self.cfg, hd=self.hd, group=self.n_h // self.n_kv, b_kv=self.fa_b_kv)
-        assert sram._cursor <= bank, f"Bank 0 overflow: {sram._cursor} > {bank}"
+        x = g.input("x", (1, d), dtype="bf16")
+        ext[x] = self.x_dram
 
-        # Bank 1: BF16-state outer-product scratch [128, 128] BF16 (32 KB; unused in FP32 in-place mode)
-        s_state_tmp = bank
-        if self.state_dtype == "bf16":
-            assert s_state_tmp + kd * vd * 2 <= 2 * bank
+        has_lin = any(isinstance(la, _LinearAttnAddr) for la in self.layers)
+        has_full = any(isinstance(la, _FullAttnAddr) for la in self.layers)
 
-        # Softplus constant offsets inside s_sp_c
-        s_vp0 = s_sp_c
-        s_vp1 = s_sp_c + nh * 2
-        s_vp2 = s_sp_c + nh * 4
-        s_vp3 = s_sp_c + nh * 6
-        s_cm2 = s_sp_c + nh * 8
+        if has_full:
+            rope_cs = g.weight("rope_cs", (2, self.rot_dim // 2), dtype="bf16")
+            ext[rope_cs] = self.rope_dram[pos]
+        else:
+            rope_cs = ""
 
-        sched = DoubleBufferScheduler(sram)
-        # Load input hidden state + static constants once per step
-        sched.prog.extend([
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_x, dram_addr=self.x_dram, size=d * 2),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_scale, dram_addr=self.attn_scale_dram, size=2),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_l2_q, dram_addr=self.l2_q_w_dram, size=kd * 2),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_l2_k, dram_addr=self.l2_k_w_dram, size=kd * 2),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_sp_c, dram_addr=self.sp_consts_dram, size=self.sp_consts_bytes),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_rope, dram_addr=self.rope_dram[pos], size=self.rot_dim * 2),
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.consts, dram_addr=self.fa_consts_dram, size=self.fa_consts_bytes),
-            wait_dma(1 << 2),
-        ])
+        if has_lin:
+            l2_q_w = g.weight("l2_q_w", (kd,), dtype="bf16")
+            l2_k_w = g.weight("l2_k_w", (kd,), dtype="bf16")
+            vp0 = g.weight("sp_vp0", (1, nh), dtype="bf16")
+            vp1 = g.weight("sp_vp1", (1, nh), dtype="bf16")
+            vp2 = g.weight("sp_vp2", (1, nh), dtype="bf16")
+            vp3 = g.weight("sp_vp3", (1, nh), dtype="bf16")
+            cm2 = g.weight("sp_cm2", (1,), dtype="bf16")
+            ext[l2_q_w] = self.l2_q_w_dram
+            ext[l2_k_w] = self.l2_k_w_dram
+            ext[vp0] = self.sp_consts_dram
+            ext[vp1] = self.sp_consts_dram + nh * 2
+            ext[vp2] = self.sp_consts_dram + nh * 4
+            ext[vp3] = self.sp_consts_dram + nh * 6
+            ext[cm2] = self.sp_consts_dram + nh * 8
+        else:
+            l2_q_w = l2_k_w = vp0 = vp1 = vp2 = vp3 = cm2 = ""
 
-        for la in self.layers:
+        for li, la in enumerate(self.layers):
+            n1 = g.weight(f"l{li}.norm1", (d,), dtype="bf16")
+            n2 = g.weight(f"l{li}.norm2", (d,), dtype="bf16")
+            ext[n1], ext[n2] = la.norm1_dram, la.norm2_dram
+            h = g.rmsnorm(x, n1, eps=eps)
+
             if isinstance(la, _LinearAttnAddr):
-                # 1. Input RMSNorm + double-buffered linear projections
-                sched.prog.append(Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_norm_w, dram_addr=la.norm1_dram, size=d * 2))
-                sched.prog.append(wait_dma(1 << 2))
-                sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow))
-                sched.prefetch_first_tile(la.qkv_dram, self.lin_qkv_dim, d, self.linear_fmt, self.n_tile)
-                sched.prog.append(wait_comp())
+                # 1. Input projections
+                w_qkv = g.weight(f"l{li}.in_qkv", (self.lin_qkv_dim, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                w_z = g.weight(f"l{li}.in_z", (nh * kd, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                w_a = g.weight(f"l{li}.in_a", (nh, d), dtype=self.gate_fmt, fmt=self.gate_fmt)
+                w_b = g.weight(f"l{li}.in_b", (nh, d), dtype=self.gate_fmt, fmt=self.gate_fmt)
+                ext[w_qkv], ext[w_z], ext[w_a], ext[w_b] = la.qkv_dram, la.z_dram, la.a_dram, la.b_dram
 
-                sched.emit_linear_decode(
-                    dst_sram=s_mid, src_sram=s_norm, w_dram=la.qkv_dram, m=1, n=self.lin_qkv_dim, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                    next_prefetch=(la.z_dram, nh * kd, d, self.linear_fmt, self.n_tile),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_z, src_sram=s_norm, w_dram=la.z_dram, m=1, n=nh * kd, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                    next_prefetch=(la.a_dram, nh, d, self.gate_fmt, nh),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_a, src_sram=s_norm, w_dram=la.a_dram, m=1, n=nh, k=d,
-                    fmt=self.gate_fmt, n_tile=nh,
-                    next_prefetch=(la.b_dram, nh, d, self.gate_fmt, nh),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_b, src_sram=s_norm, w_dram=la.b_dram, m=1, n=nh, k=d,
-                    fmt=self.gate_fmt, n_tile=nh,
-                )
-                sched.prog.append(wait_comp())
+                mixed_qkv = g.linear(h, w_qkv, fmt=self.linear_fmt)
+                z_vec = g.linear(h, w_z, fmt=self.linear_fmt)
+                a_vec = g.linear(h, w_a, fmt=self.gate_fmt)
+                b_vec = g.linear(h, w_b, fmt=self.gate_fmt)
 
-                # 2. Causal Depthwise Short-Conv (C=6144, K=4) in 3 chunks of 2048 + SiLU
-                chunk_w_b = self.conv_chunk * self.conv_k * 2
-                chunk_st_b = self.conv_chunk * (self.conv_k - 1) * 2
+                # 2. Causal depthwise short-conv + SiLU
+                conv_outs: list[str] = []
                 for ci, cc_dram in enumerate(la.conv_chunks_dram):
-                    c_sram = s_mid + ci * self.conv_chunk * 2
-                    sched.prog.extend([
-                        Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_conv, dram_addr=cc_dram, size=chunk_w_b + chunk_st_b),
-                        wait_dma(1 << 2),
-                        Inst(op=Op.CONV_STEP, dst=c_sram, src0=c_sram, src1=s_conv, dim0=self.conv_chunk, dim1=self.conv_k),
-                        _vec(VecOp.SILU, c_sram, c_sram, self.conv_chunk),
-                        wait_comp(),
-                        Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=s_conv + chunk_w_b, dram_addr=cc_dram + chunk_w_b, size=chunk_st_b),
-                        wait_dma(1 << 2),
-                    ])
-
-                # Split mixed_qkv in s_mid: q=[0..2048), k=[2048..4096), v=[4096..6144)
-                lin_d = self.lin_kh * self.lin_kd
-                s_q_lin = s_mid
-                s_k_lin = s_mid + lin_d * 2
-                s_v_lin = s_mid + lin_d * 4
-
-                # 3. L2-norm Q (with fused 1/sqrt(128) scale -> weight=1/128) & L2-norm K (weight=1/sqrt(128))
-                # + Pure-Velta gates: beta = sigmoid(b), decay = exp(-exp(A_log) * softplus(a + dt_bias))
-                sched.prog.extend([
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_neg_a, dram_addr=la.neg_a_dram, size=nh * 2),
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_dt_b, dram_addr=la.dt_bias_dram, size=nh * 2),
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_qn_w, dram_addr=la.gnorm_w_dram, size=kd * 2),
-                    wait_dma(1 << 2),
-                    Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_q_lin, src0=s_q_lin, src1=s_l2_q, dim0=nh, dim1=kd, dim2=6),
-                    Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_k_lin, src0=s_k_lin, src1=s_l2_k, dim0=nh, dim1=kd, dim2=6),
-                    _vec(VecOp.SIGMOID, s_beta, s_b, nh),
-                    _vec(VecOp.ADD, s_t2, s_a, nh, s_dt_b),
-                    _vec(VecOp.RELU, s_ru, s_t2, nh),
-                    _vec(VecOp.SCALE, s_t1, s_ru, nh, s_cm2),
-                    _vec(VecOp.ADD, s_t1, s_t2, nh, s_t1),
-                    _vec(VecOp.EXP, s_t2, s_t1, nh),  # t = exp(-|u|)
-                    _vec(VecOp.MUL, s_t1, s_t2, nh, s_vp3),
-                    _vec(VecOp.ADD, s_t1, s_t1, nh, s_vp2),
-                    _vec(VecOp.MUL, s_t1, s_t1, nh, s_t2),
-                    _vec(VecOp.ADD, s_t1, s_t1, nh, s_vp1),
-                    _vec(VecOp.MUL, s_t1, s_t1, nh, s_t2),
-                    _vec(VecOp.ADD, s_t1, s_t1, nh, s_vp0),
-                    _vec(VecOp.MUL, s_t1, s_t1, nh, s_t2),
-                    _vec(VecOp.ADD, s_t1, s_ru, nh, s_t1),
-                    _vec(VecOp.MUL, s_t1, s_t1, nh, s_neg_a),
-                    _vec(VecOp.EXP, s_decay, s_t1, nh),
-                    wait_comp(),
-                ])
-
-                # 4. Gated Delta Rule Recurrence across 16 heads (S_h ping-pong in w_ping / w_pong -> 0 bank conflicts!)
-                st_bytes = kd * vd * self.state_elem_bytes  # 32 KB (BF16) or 64 KB (FP32) per head
-                assert st_bytes <= sram.w_slot_bytes, f"DeltaNet state {st_bytes}B exceeds weight slot {sram.w_slot_bytes}B"
-                st_fmt = int(FMT_TO_CODE[self.state_dtype])
-                bufs = (sram.w_ping, sram.w_pong)
-                sched.prog.append(Inst(op=Op.DMA_LOAD, slot=0, fmt=st_fmt, sram_addr=bufs[0], dram_addr=la.rec_state_dram, size=st_bytes))
-
-                for h in range(nh):
-                    cs = h & 1
-                    ns = cs ^ 1
-                    cbuf, nbuf = bufs[cs], bufs[ns]
-                    sched.prog.append(wait_dma(1 << cs))
-                    if h + 1 < nh:
-                        if h >= 1:
-                            sched.prog.append(wait_dma(1 << ns))
-                        sched.prog.append(
-                            Inst(op=Op.DMA_LOAD, slot=ns, fmt=st_fmt, sram_addr=nbuf, dram_addr=la.rec_state_dram + (h + 1) * st_bytes, size=st_bytes)
-                        )
-                    self._emit_deltanet_head_step(
-                        sched.prog,
-                        cbuf=cbuf,
-                        cs=cs,
-                        st_fmt=st_fmt,
-                        rec_dram=la.rec_state_dram + h * st_bytes,
-                        st_bytes=st_bytes,
-                        qh=s_q_lin + h * kd * 2,
-                        kh=s_k_lin + h * kd * 2,
-                        vh=s_v_lin + h * vd * 2,
-                        oh=s_o + h * vd * 2,
-                        s_decay_h=s_decay + h * 2,
-                        s_beta_h=s_beta + h * 2,
-                        s_kv_mem=s_kv_mem,
-                        s_delta=s_delta,
-                        s_delta_fp32=s_delta_fp32,
-                        s_state_tmp=s_state_tmp,
+                    c_st = g.state(
+                        f"l{li}.conv_{ci}", (self.conv_chunk, 2 * self.conv_k - 1),
+                        dtype="bf16", layout="dram", external=True,
                     )
-                sched.prog.append(wait_dma((1 << 0) | (1 << 1)))
+                    ext[c_st] = cc_dram
+                    x_ch = mixed_qkv if len(la.conv_chunks_dram) == 1 else g.slice(
+                        mixed_qkv, 1, ci * self.conv_chunk, (ci + 1) * self.conv_chunk
+                    )
+                    conv_outs.append(g.silu(g.conv_step(x_ch, c_st, k=self.conv_k)))
+
+                if len(conv_outs) == 3 and self.conv_chunk == lin_d:
+                    q_lin = g.view(conv_outs[0], (nh, kd))
+                    k_lin = g.view(conv_outs[1], (nh, kd))
+                    v_lin = g.view(conv_outs[2], (nh, vd))
+                else:
+                    conv_all = conv_outs[0] if len(conv_outs) == 1 else g.cat(conv_outs, dim=1)
+                    q_lin = g.view(g.slice(conv_all, 1, 0, lin_d), (nh, kd))
+                    k_lin = g.view(g.slice(conv_all, 1, lin_d, 2 * lin_d), (nh, kd))
+                    v_lin = g.view(g.slice(conv_all, 1, 2 * lin_d, 3 * lin_d), (nh, vd))
+
+                # 3. L2-norm Q/K + pure-Velta Horner softplus decay & sigmoid beta
+                q_lin = g.rmsnorm(q_lin, l2_q_w, eps=1e-6)
+                k_lin = g.rmsnorm(k_lin, l2_k_w, eps=1e-6)
+
+                neg_a = g.weight(f"l{li}.neg_a", (1, nh), dtype="bf16")
+                dt_b = g.weight(f"l{li}.dt_bias", (1, nh), dtype="bf16")
+                ext[neg_a], ext[dt_b] = la.neg_a_dram, la.dt_bias_dram
+
+                beta = g.sigmoid(b_vec)
+                u = g.add(a_vec, dt_b)
+                ru = g.relu(u)
+                t = g.exp(g.add(u, g.scale(ru, cm2)))
+                p = g.add(g.mul(t, vp3), vp2)
+                p = g.add(g.mul(p, t), vp1)
+                p = g.add(g.mul(p, t), vp0)
+                decay = g.exp(g.mul(g.add(ru, g.mul(p, t)), neg_a))
+
+                # 4. Gated Delta Rule recurrence across nh heads (auto ping-ponged in w_ping/w_pong!)
+                o_heads: list[str] = []
+                for hi in range(nh):
+                    s_h = g.state(
+                        f"l{li}.rec_h{hi}", (kd, vd), dtype=self.state_dtype, layout="dram", external=True,
+                    )
+                    ext[s_h] = la.rec_state_dram + hi * st_bytes
+                    qh = g.slice(q_lin, 0, hi, hi + 1)
+                    kh = g.slice(k_lin, 0, hi, hi + 1)
+                    vh = g.slice(v_lin, 0, hi, hi + 1)
+                    dec_h = g.slice(decay, 1, hi, hi + 1)
+                    bet_h = g.slice(beta, 1, hi, hi + 1)
+
+                    s_scaled = g.scale(s_h, dec_h)
+                    kv_mem = g.matmul(kh, s_scaled, transpose_b=True, src1_fp32=fp32_state, out_fp32=fp32_state)
+                    diff = g.sub(vh, kv_mem, out_dtype=self.state_dtype)
+                    delta = g.scale(diff, bet_h, out_dtype="bf16")
+                    outer = g.matmul(g.view(kh, (kd, 1)), g.view(delta, (vd, 1)), out_fp32=fp32_state)
+                    s_new = g.add(s_scaled, outer, out_dtype=self.state_dtype)
+                    oh = g.matmul(qh, s_new, transpose_b=True, src1_fp32=fp32_state)
+                    g.update_state(s_h, s_new)
+                    o_heads.append(oh)
+
+                o_cat = o_heads[0] if nh == 1 else g.cat(o_heads, dim=0)
 
                 # 5. Gated RMSNorm (RMSNorm(o) * silu(z)) + out_proj + residual
-                sched.prog.extend([
-                    Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_o, src0=s_o, src1=s_qn_w, dim0=nh, dim1=kd, dim2=self.eps_pow),
-                    _vec(VecOp.SILU, s_z, s_z, lin_d),
-                    _vec(VecOp.MUL, s_o, s_o, lin_d, s_z),
-                ])
-                sched.prefetch_first_tile(la.out_dram, d, lin_d, self.linear_fmt, self.n_tile)
-                sched.prog.append(wait_comp())
-                sched.emit_linear_decode(dst_sram=s_tmp, src_sram=s_o, w_dram=la.out_dram, m=1, n=d, k=lin_d, fmt=self.linear_fmt, n_tile=self.n_tile)
-                sched.prog.append(wait_comp())
-                sched.prog.append(_vec(VecOp.ADD, s_x, s_x, d, s_tmp))
-                sched.prog.append(wait_comp())
-
+                gn_w = g.weight(f"l{li}.gnorm_w", (kd,), dtype="bf16")
+                w_out = g.weight(f"l{li}.out_proj", (d, lin_d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                ext[gn_w], ext[w_out] = la.gnorm_w_dram, la.out_dram
+                o_norm = g.view(g.rmsnorm(o_cat, gn_w, eps=eps), (1, lin_d))
+                o_gated = g.mul(o_norm, g.silu(z_vec))
+                x = g.add(x, g.linear(o_gated, w_out, fmt=self.linear_fmt))
             else:
-                # Full Gated GQA Attention layer (Qwen3.5 layers 3, 7, 11, 15, 19, 23)
-                sched.prog.extend([
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_norm_w, dram_addr=la.norm1_dram, size=d * 2),
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_qn_w, dram_addr=la.q_norm_dram, size=self.hd * 2),
-                    Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_kn_w, dram_addr=la.k_norm_dram, size=self.hd * 2),
-                    wait_dma(1 << 2),
-                    Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow),
-                ])
+                # Full Gated GQA Attention layer
                 q_dim = self.n_h * self.hd
-                sched.prefetch_first_tile(la.q_dram, q_dim, d, self.linear_fmt, self.n_tile)
-                sched.prog.append(wait_comp())
+                wq = g.weight(f"l{li}.q_proj", (q_dim, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                wqg = g.weight(f"l{li}.qgate_proj", (q_dim, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                wk = g.weight(f"l{li}.k_proj", (self.kv_dim, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                wv = g.weight(f"l{li}.v_proj", (self.kv_dim, d), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                qn_w = g.weight(f"l{li}.q_norm", (self.hd,), dtype="bf16")
+                kn_w = g.weight(f"l{li}.k_norm", (self.hd,), dtype="bf16")
+                wo = g.weight(f"l{li}.o_proj", (d, q_dim), dtype=self.linear_fmt, fmt=self.linear_fmt)
+                ext[wq], ext[wqg], ext[wk], ext[wv] = la.q_dram, la.qgate_dram, la.k_dram, la.v_dram
+                ext[qn_w], ext[kn_w], ext[wo] = la.q_norm_dram, la.k_norm_dram, la.o_dram
 
-                sched.emit_linear_decode(
-                    dst_sram=s_mid, src_sram=s_norm, w_dram=la.q_dram, m=1, n=q_dim, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                    next_prefetch=(la.qgate_dram, q_dim, d, self.linear_fmt, self.n_tile),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_z, src_sram=s_norm, w_dram=la.qgate_dram, m=1, n=q_dim, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                    next_prefetch=(la.k_dram, self.kv_dim, d, self.linear_fmt, self.n_tile),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_k, src_sram=s_norm, w_dram=la.k_dram, m=1, n=self.kv_dim, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                    next_prefetch=(la.v_dram, self.kv_dim, d, self.linear_fmt, self.n_tile),
-                )
-                sched.emit_linear_decode(
-                    dst_sram=s_v, src_sram=s_norm, w_dram=la.v_dram, m=1, n=self.kv_dim, k=d,
-                    fmt=self.linear_fmt, n_tile=self.n_tile,
-                )
-                sched.prog.append(wait_comp())
+                kc = g.state(f"l{li}.k_cache", (self.n_kv, self.max_ctx, self.hd), dtype="bf16", layout="dram", external=True)
+                vc = g.state(f"l{li}.v_cache", (self.n_kv, self.max_ctx, self.hd), dtype="bf16", layout="dram", external=True)
+                ext[kc], ext[vc] = la.k_cache_dram, la.v_cache_dram
 
-                # QK-Norm + Partial RoPE on first rot_dim=64 dims of each head
-                sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_mid, src0=s_mid, src1=s_qn_w, dim0=self.n_h, dim1=self.hd, dim2=self.eps_pow))
-                sched.prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_k, src0=s_k, src1=s_kn_w, dim0=self.n_kv, dim1=self.hd, dim2=self.eps_pow))
-                for h in range(self.n_h):
-                    qh = s_mid + h * self.hd * 2
-                    sched.prog.append(Inst(op=Op.ROPE, dst=qh, src0=qh, src1=s_rope, dim0=1, dim1=self.rot_dim))
-                for kvh in range(self.n_kv):
-                    kh = s_k + kvh * self.hd * 2
-                    sched.prog.append(Inst(op=Op.ROPE, dst=kh, src0=kh, src1=s_rope, dim0=1, dim1=self.rot_dim))
-                sched.prog.append(wait_comp())
+                q = g.view(g.linear(h, wq, fmt=self.linear_fmt), (self.n_h, self.hd))
+                qgate = g.linear(h, wqg, fmt=self.linear_fmt)
+                k = g.view(g.linear(h, wk, fmt=self.linear_fmt), (self.n_kv, self.hd))
+                v = g.view(g.linear(h, wv, fmt=self.linear_fmt), (self.n_kv, self.hd))
 
-                # Bank-separated ping-pong tiled FlashAttention (Banks 1 & 2, slots 2 & 3)
-                emit_tiled_flash_attention(
-                    sched.prog,
-                    fa=fa,
-                    s_q=s_mid,
-                    s_k=s_k,
-                    s_v=s_v,
-                    s_o=s_o,
-                    s_scale=s_scale,
-                    k_cache_dram=la.k_cache_dram,
-                    v_cache_dram=la.v_cache_dram,
-                    n_h=self.n_h,
-                    n_kv=self.n_kv,
-                    hd=self.hd,
-                    pos=pos,
-                    max_ctx=self.max_ctx,
+                # QK-Norm + Partial RoPE on first rot_dim dims of each head
+                q = g.rmsnorm(q, qn_w, eps=eps)
+                k = g.rmsnorm(k, kn_w, eps=eps)
+                if self.rot_dim == self.hd:
+                    q = g.rope(q, rope_cs)
+                    k = g.rope(k, rope_cs)
+                else:
+                    q = g.cat([g.rope(g.slice(q, 1, 0, self.rot_dim), rope_cs), g.slice(q, 1, self.rot_dim, self.hd)], dim=1)
+                    k = g.cat([g.rope(g.slice(k, 1, 0, self.rot_dim), rope_cs), g.slice(k, 1, self.rot_dim, self.hd)], dim=1)
+
+                attn = g.flash_attn(
+                    q, k, v, kc, vc,
+                    n_heads=self.n_h, n_kv_heads=self.n_kv, head_dim=self.hd,
+                    pos=pos, max_ctx=self.max_ctx, scale=scale,
                 )
-
-                # Output gate: attn_out * sigmoid(gate) + o_proj + residual
-                sched.prog.extend([
-                    _vec(VecOp.SIGMOID, s_z, s_z, q_dim),
-                    _vec(VecOp.MUL, s_o, s_o, q_dim, s_z),
-                ])
-                sched.prefetch_first_tile(la.o_dram, d, q_dim, self.linear_fmt, self.n_tile)
-                sched.prog.append(wait_comp())
-                sched.emit_linear_decode(dst_sram=s_tmp, src_sram=s_o, w_dram=la.o_dram, m=1, n=d, k=q_dim, fmt=self.linear_fmt, n_tile=self.n_tile)
-                sched.prog.append(wait_comp())
-                sched.prog.append(_vec(VecOp.ADD, s_x, s_x, d, s_tmp))
-                sched.prog.append(wait_comp())
+                attn_gated = g.mul(g.view(attn, (1, q_dim)), g.sigmoid(qgate))
+                x = g.add(x, g.linear(attn_gated, wo, fmt=self.linear_fmt))
 
             # Shared SwiGLU MLP + residual
-            self._emit_swiglu_mlp(
-                sched,
-                s_x=s_x, s_norm=s_norm, s_gate=s_mid, s_up=s_up, s_o=s_o, s_tmp=s_tmp,
-                norm2_dram=la.norm2_dram, s_norm_w=s_norm_w,
+            h2 = g.rmsnorm(x, n2, eps=eps)
+            mlp = self._emit_swiglu_ir(
+                g, ext,
+                prefix=f"l{li}", h=h2,
                 gate_dram=la.gate_dram, up_dram=la.up_dram,
                 down_chunks_dram=la.down_chunks_dram, down_chunk_k=self.down_chunk,
                 gate_fmt=self.linear_fmt, up_fmt=self.linear_fmt, down_fmt=self.linear_fmt,
             )
+            x = g.add(x, mlp)
 
-        # Final RMSNorm + store hidden state (+ optional lm_head)
-        sched.prog.extend([
-            Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=s_norm_w, dram_addr=self.final_norm_dram, size=d * 2),
-            wait_dma(1 << 2),
-            Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=s_norm, src0=s_x, src1=s_norm_w, dim0=1, dim1=d, dim2=self.eps_pow),
-            wait_comp(),
-            Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=s_norm, dram_addr=self.out_hidden_dram, size=d * 2),
-            wait_dma(1 << 2),
-        ])
+        # Final RMSNorm -> out_hidden (+ optional lm_head -> logits)
+        fn = g.weight("final_norm", (d,), dtype="bf16")
+        ext[fn] = self.final_norm_dram
+        h_final = g.rmsnorm(x, fn, eps=eps, out_name="out_hidden")
+        ext[h_final] = self.out_hidden_dram
+        g.mark_output(h_final)
 
         run_head = self.include_lm_head if compute_logits is None else (self.include_lm_head and compute_logits)
         if run_head:
-            # Stream lm_head in chunks fitting s_mid in Bank 0 (12 KB fits 4096 * 2 = 8 KB cleanly)
-            chunk_n = min(self.vocab, max(inter, self.lin_qkv_dim), 4096)
-            self._emit_lm_head(sched, s_src=s_norm, s_logits=s_mid, chunk_n=chunk_n, prefetch_first=True)
+            w_head = g.weight("lm_head", (self.vocab, d), dtype=self.head_fmt, fmt=self.head_fmt)
+            ext[w_head] = self.lm_head_dram
+            stream_logits = self.vocab * 2 > self.cfg.sram_bank_bytes - 4096
+            logits = g.linear(h_final, w_head, fmt=self.head_fmt, stream_dram=stream_logits, out_name="logits")
+            ext[logits] = self.logits_dram
+            g.mark_output(logits)
 
-        sched.prog.append(Inst(op=Op.HALT))
-        prog_bytes = encode_program(sched.prog)
-        if verify_banks:
-            verify_program_zero_bank_conflicts(prog_bytes, self.cfg).raise_if_failed()
-        return prog_bytes
+        return g, ext
+
+    def build_step_program(self, pos: int, *, compute_logits: bool | None = None, verify_banks: bool = True) -> bytes:
+        """Compile a deterministic decode step for token position `pos`."""
+        g, ext = self.build_decode_graph(pos, compute_logits=compute_logits)
+        arena_start = max(self._arena_base, self._dram_ptr)
+        compiled = compile_graph(
+            g,
+            cfg=self.cfg,
+            n_tile=self.n_tile,
+            verify_banks=verify_banks,
+            external_dram=ext,
+            dram_arena_start=arena_start,
+            fa_b_kv=self.fa_b_kv,
+            fa_consts_dram=self.fa_consts_dram,
+            fa_consts_bytes=self.fa_consts_bytes,
+        )
+        self._upload_ephemeral(compiled)
+        self.dram_used = max(arena_start, compiled.dram_used)
+        self.last_compiled = compiled
+        return compiled.program
 
     @property
     def dram_used_bytes(self) -> int:

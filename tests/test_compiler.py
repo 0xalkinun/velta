@@ -1934,6 +1934,204 @@ def test_tiled_matmul_conv2d_kn_streaming_and_gather() -> None:
         except ValueError:
             pass
 
+
+def test_external_dram_arena_and_vel27_regressions() -> None:
+    """VEL-27 Slice 1 regressions: MM_ACCUMULATE aliasing/dram_only, PingPongStatePlan guards, external DRAM."""
+    from velta.isa import MM_ACCUMULATE, decode_program
+    from velta.profiler import profile_compiled
+    from velta.runtime import VerilatorAXIBackend
+    from velta.schedule import _align
+
+    rng = np.random.default_rng(2701)
+
+    # 1. Bug 1 regression: y = x + A @ x (FP32 x == src1) must NEVER emit dst == src1 on MM_ACCUMULATE (0-ULP on RTL!)
+    a_m = (rng.integers(-4, 5, size=(16, 16))).astype(np.float32) * np.float32(0.25)
+    x_init = (rng.integers(-4, 5, size=(16, 16))).astype(np.float32) * np.float32(0.25)
+    alpha = bf16_round(np.array([1.0], dtype=np.float32))
+    g1 = IRGraph("repro_dst_eq_src1")
+    ta = g1.input("a", (16, 16), "bf16")
+    t_al = g1.input("alpha", (1,), "bf16")
+    tx_st = g1.state("x_st", (16, 16), dtype="fp32", init=x_init, layout="dram")
+    tx = g1.scale(tx_st, t_al)
+    t_mm = g1.matmul(ta, tx, transpose_b=True, src1_fp32=True, out_fp32=True)
+    ty = g1.add(tx, t_mm, out_dtype="fp32", out_name="y")
+    g1.update_state(tx_st, ty)
+    g1.mark_output(ty)
+
+    c1 = compile_graph(g1, cfg=FPGA_DDR4_CFG, verify_banks=True)
+    assert c1.bank_proof.verified
+    for inst in decode_program(c1.program):
+        if inst.op == Op.MATMUL_BF16 and (inst.flags & MM_ACCUMULATE):
+            assert inst.dst != inst.src0 and inst.dst != inst.src1, f"Illegal MM_ACCUMULATE aliasing: {inst}"
+    b1_sim = SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    c1.load_into(b1_sim)
+    out1_sim, r1_sim = c1.execute(b1_sim, {"a": a_m, "alpha": alpha})
+    assert r1_sim.bank_conflicts == 0
+    ref1 = (x_init + (a_m.astype(np.float32) @ x_init)).astype(np.float32)
+    assert np.max(np.abs(out1_sim["y"] - ref1)) < 1e-4, f"Sim mismatch: {np.max(np.abs(out1_sim['y'] - ref1))}"
+
+    axi_bin = Path(__file__).resolve().parents[2] / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
+    if axi_bin.exists():
+        b1_rtl = VerilatorAXIBackend(axi_bin, dram_mb=4, cfg=FPGA_DDR4_CFG)
+        c1.load_into(b1_rtl)
+        out1_rtl, r1_rtl = c1.execute(b1_rtl, {"a": a_m, "alpha": alpha})
+        assert r1_rtl.bank_conflicts == 0
+        assert np.array_equal(out1_rtl["y"], out1_sim["y"]), (
+            f"Verilator-AXI4 MM_ACCUMULATE mismatch: max_diff={np.max(np.abs(out1_rtl['y'] - out1_sim['y']))}"
+        )
+
+    # 2. Bug 2 regression: PingPongStatePlan group ending in rmsnorm -> linear must not prefetch into w_ping/w_pong early
+    st2_init = bf16_round((rng.standard_normal((1, 64)) * 0.4).astype(np.float32))
+    nw2 = bf16_round(np.ones((64,), dtype=np.float32))
+    w2 = quantize((rng.standard_normal((32, 64)) * 0.1).astype(np.float32), "mx8")
+    sc2 = bf16_round(np.array([0.75], dtype=np.float32))
+    g2 = IRGraph("repro_pp_rmsnorm_prefetch")
+    tsc2 = g2.input("sc", (1,), "bf16")
+    tnw2 = g2.weight("nw", nw2, dtype="bf16")
+    tw2 = g2.weight("w", w2)
+    tst2 = g2.state("st", (1, 64), dtype="bf16", init=st2_init, layout="dram")
+    ts_new = g2.scale(tst2, tsc2)
+    g2.update_state(tst2, ts_new)
+    tnorm = g2.rmsnorm(ts_new, tnw2, eps=1e-5)
+    tout2 = g2.linear(tnorm, tw2, fmt="mx8", out_name="out")
+    g2.mark_output(tout2)
+
+    c2 = compile_graph(g2, cfg=FPGA_DDR4_CFG, verify_banks=True)
+    assert c2.bank_proof.verified and len(c2.sram_alloc.pp_plans) == 1
+    b2 = SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    c2.load_into(b2)
+    out2, r2 = c2.execute(b2, {"sc": sc2})
+    assert r2.bank_conflicts == 0
+    st2_addr, _, _ = c2.io_addrs["st"]
+    st2_after = b2.read_bf16(st2_addr, (1, 64))
+    assert np.array_equal(st2_after, bf16_round(st2_init * sc2[0])), "PingPong state clobbered by rmsnorm prefetch!"
+    assert np.all(np.isfinite(out2["out"])) and np.linalg.norm(out2["out"]) > 0.0
+
+    # 3. Bug 3 regression: oversized matmul(accumulate=True) graph output on 256 KB SRAM must stay in SRAM (no KeyError)
+    cfg_256k = TileConfig(name="tiny-256kb", sram_kb=256, sram_banks=8)
+    k3 = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    d3 = bf16_round((rng.standard_normal((128, 1)) * 0.2).astype(np.float32))
+    acc3_in = (rng.standard_normal((128, 128)) * 0.1).astype(np.float32)
+    sc3 = bf16_round(np.array([0.5], dtype=np.float32))
+    g3 = IRGraph("repro_mm_acc_dram_only")
+    tk3 = g3.input("k", (128, 1), "bf16")
+    td3 = g3.input("d", (128, 1), "bf16")
+    tsc3 = g3.input("sc", (1,), "bf16")
+    tacc3_in = g3.input("acc_in", (128, 128), "fp32")
+    tacc3 = g3.scale(tacc3_in, tsc3)
+    tout3 = g3.add(tacc3, g3.matmul(tk3, td3, out_fp32=True), out_dtype="fp32", out_name="y")
+    g3.mark_output(tout3)
+
+    c3 = compile_graph(g3, cfg=cfg_256k, verify_banks=True)
+    assert c3.bank_proof.verified and "y" not in c3.sram_alloc.dram_only_outputs
+    assert any(nd.op == "matmul" and nd.attrs.get("accumulate") for nd in c3.fused_graph.nodes)
+    b3 = SimBackend(dram_mb=4, cfg=cfg_256k)
+    c3.load_into(b3)
+    out3, r3 = c3.execute(b3, {"k": k3, "d": d3, "sc": sc3, "acc_in": acc3_in})
+    assert r3.bank_conflicts == 0
+    ref3 = (acc3_in * np.float32(sc3[0]) + (k3.astype(np.float32) @ d3.astype(np.float32).T)).astype(np.float32)
+    assert np.max(np.abs(out3["y"] - ref3)) < 1e-4
+
+    # 4. Bug 4 regression: PingPongStatePlan must reject chain whose new_t also updates another state
+    st4_a = (rng.standard_normal((16, 16)) * 0.2).astype(np.float32)
+    st4_b = np.zeros((16, 16), dtype=np.float32)
+    w4 = quantize((rng.standard_normal((32, 32)) * 0.1).astype(np.float32), "mx8")
+    x4 = bf16_round((rng.standard_normal((1, 32)) * 0.2).astype(np.float32))
+    sc4 = bf16_round(np.array([2.0], dtype=np.float32))
+    g4 = IRGraph("repro_dual_state_update")
+    tx4 = g4.input("x", (1, 32), "bf16")
+    tsc4 = g4.input("sc", (1,), "bf16")
+    tst4_a = g4.state("st_a", (16, 16), dtype="fp32", init=st4_a, layout="dram")
+    tst4_b = g4.state("st_b", (16, 16), dtype="fp32", init=st4_b, layout="dram")
+    tupd4 = g4.scale(tst4_a, tsc4)
+    g4.update_state(tst4_a, tupd4)
+    g4.update_state(tst4_b, tupd4)
+    ty4 = g4.linear(tx4, g4.weight("w", w4), fmt="mx8", out_name="y")
+    g4.mark_output(ty4)
+
+    c4 = compile_graph(g4, cfg=FPGA_DDR4_CFG, verify_banks=True)
+    assert c4.bank_proof.verified and len(c4.sram_alloc.pp_plans) == 0
+    b4 = SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    c4.load_into(b4)
+    _, r4 = c4.execute(b4, {"x": x4, "sc": sc4})
+    assert r4.bank_conflicts == 0
+    exp4 = (st4_a * np.float32(sc4[0])).astype(np.float32)
+    for st_k in ("st_a", "st_b"):
+        sa4, _, _ = c4.io_addrs[st_k]
+        got_st4 = np.frombuffer(b4.read_dram(sa4, 16 * 16 * 4), dtype="<f4").reshape(16, 16)
+        assert np.allclose(got_st4, exp4, atol=1e-5), f"Dual state update failed for {st_k}"
+
+    # 5. external_dram, external_dram_tiles (K=4128 > 4064), and dram_arena_start bit-exact parity
+    x_e = bf16_round((rng.standard_normal((1, 64)) * 0.2).astype(np.float32))
+    w_e = quantize((rng.standard_normal((32, 64)) * 0.1).astype(np.float32), "mx4")
+    ge0 = IRGraph("ext_ref")
+    ge0.mark_output(ge0.linear(ge0.input("x", (1, 64)), ge0.weight("w", w_e), fmt="mx4", out_name="y"))
+    ce0 = compile_graph(ge0, cfg=FPGA_DDR4_CFG, n_tile=32)
+    be0 = SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    ce0.load_into(be0)
+    oe0, _ = ce0.execute(be0, {"x": x_e})
+
+    be1 = SimBackend(dram_mb=4, cfg=FPGA_DDR4_CFG)
+    be1.write_bf16(0x1000, x_e)
+    be1.write_dram(0x2000, pack_blocks(w_e))
+    ge1 = IRGraph("ext_arena")
+    ge1.mark_output(ge1.linear(ge1.input("x", (1, 64)), ge1.weight("w", (32, 64), dtype="mx4", fmt="mx4"), fmt="mx4", out_name="y"))
+    ce1 = compile_graph(
+        ge1, cfg=FPGA_DDR4_CFG, n_tile=32,
+        external_dram={"x": 0x1000, "w": 0x2000, "y": 0x4000}, dram_arena_start=0x5000,
+    )
+    assert ce1.dram_used >= 0x5000 and len(ce1.dram_images) == 0
+    assert be1.execute(ce1.program, ce1.dram_used).bank_conflicts == 0
+    assert np.array_equal(be1.read_bf16(0x4000, (1, 32)), oe0["y"])
+
+    x_kt = bf16_round((rng.standard_normal((1, 4128)) * 0.05).astype(np.float32))
+    w_kt = quantize((rng.standard_normal((64, 4128)) * 0.05).astype(np.float32), "mx4")
+    gkt0 = IRGraph("kt_ref")
+    gkt0.mark_output(gkt0.linear(gkt0.input("x", (1, 4128)), gkt0.weight("w", w_kt), fmt="mx4", out_name="y"))
+    ckt0 = compile_graph(gkt0, cfg=FPGA_DDR4_CFG, n_tile=32)
+    bkt0 = SimBackend(dram_mb=8, cfg=FPGA_DDR4_CFG)
+    ckt0.load_into(bkt0)
+    okt0, _ = ckt0.execute(bkt0, {"x": x_kt})
+
+    w_kt_raw = pack_blocks(w_kt)
+    rb_kt = (4128 // 32) * 17
+    bkt1 = SimBackend(dram_mb=8, cfg=FPGA_DDR4_CFG)
+    ptr_kt = 0
+    xkt_a = ptr_kt
+    ptr_kt = _align(ptr_kt + 4128 * 2, 64)
+    ykt_a = ptr_kt
+    ptr_kt = _align(ptr_kt + 64 * 2, 64)
+    bkt1.write_bf16(xkt_a, x_kt)
+    ext_tiles_kt: dict[tuple[str, int, int], tuple[int, int]] = {}
+    for n0 in range(0, 64, 32):
+        for k0 in (0, 4064):
+            tk = min(4064, 4128 - k0)
+            tk_b, k0_b = (tk // 32) * 17, (k0 // 32) * 17
+            ch = b"".join(w_kt_raw[r * rb_kt + k0_b : r * rb_kt + k0_b + tk_b] for r in range(n0, n0 + 32))
+            bkt1.write_dram(ptr_kt, ch)
+            ext_tiles_kt[("w", n0, k0)] = (ptr_kt, len(ch))
+            ptr_kt = _align(ptr_kt + len(ch), 64)
+    gkt1 = IRGraph("kt_ext")
+    gkt1.mark_output(gkt1.linear(gkt1.input("x", (1, 4128)), gkt1.weight("w", (64, 4128), dtype="mx4", fmt="mx4"), fmt="mx4", out_name="y"))
+    ckt1 = compile_graph(
+        gkt1, cfg=FPGA_DDR4_CFG, n_tile=32,
+        external_dram={"x": xkt_a, "y": ykt_a}, external_dram_tiles=ext_tiles_kt, dram_arena_start=ptr_kt,
+    )
+    assert len(ckt1.dram_images) == 0 and bkt1.execute(ckt1.program, ckt1.dram_used).bank_conflicts == 0
+    assert np.array_equal(bkt1.read_bf16(ykt_a, (1, 64)), okt0["y"])
+
+    # 6. profile_compiled(model.last_compiled) + zero DRAM leak across repeated compile_decode_step calls
+    smol_hub = Path.home() / ".cache/huggingface/hub/models--HuggingFaceTB--SmolLM-135M/snapshots"
+    if smol_hub.exists() and list(smol_hub.iterdir()):
+        cm = CompiledTransformer(SafetensorsStore.open(sorted(smol_hub.iterdir())[0]), cfg=FPGA_DDR4_CFG, n_layers=1, max_ctx=16)
+        cm.compile_decode_step(0)
+        used_step0 = cm.dram_used_bytes
+        cm.compile_decode_step(3)
+        assert cm.dram_used_bytes == used_step0, f"DRAM leak across compile_decode_step: {cm.dram_used_bytes} != {used_step0}"
+        assert cm.last_compiled is not None and len(cm.last_compiled.pc_spans) > 0
+        prof = profile_compiled(cm.last_compiled)
+        assert prof.cycles > 0 and prof.insts > 0 and prof.bank_conflicts == 0
+
 TESTS = (
     test_real_cached_safetensors_ir,
     test_sim_full_real_transformer_layer_bit_exact,
@@ -1950,4 +2148,5 @@ TESTS = (
     test_three_pass_compiler_and_static_bank_proof,
     test_dynamic_sram_spilling_dram_states_and_on_demand_consts,
     test_tiled_matmul_conv2d_kn_streaming_and_gather,
+    test_external_dram_arena_and_vel27_regressions,
 )
