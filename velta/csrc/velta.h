@@ -115,6 +115,7 @@ int         velta_read_dram(velta_ctx_t *ctx, uint64_t addr, void *dst, size_t n
 int         velta_execute(velta_ctx_t *ctx, const void *program, size_t prog_bytes,
                           uint64_t dram_used, velta_exec_result_t *res);
 int         velta_mmio_load_imem(velta_ctx_t *ctx, const void *program, size_t prog_bytes);
+int         velta_set_timeout_ms(velta_ctx_t *ctx, uint32_t timeout_ms);
 uint8_t    *velta_dram_ptr(velta_ctx_t *ctx, size_t *size_out);
 const char *velta_last_error(const velta_ctx_t *ctx);
 void        velta_close(velta_ctx_t *ctx);

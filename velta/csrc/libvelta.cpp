@@ -12,7 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <limits>
 #include <memory>
 #include <new>
@@ -170,6 +173,28 @@ bool mmap_region(int fd, size_t length, off_t offset, void *&out) noexcept {
     return true;
 }
 
+void remove_dir_recursive(const char *dir_path) noexcept {
+    if (dir_path == nullptr || dir_path[0] == '\0') return;
+    DIR *dp = ::opendir(dir_path);
+    if (dp != nullptr) {
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(dp)) != nullptr) {
+            if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+            char child[PATH_MAX];
+            int n = std::snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(child)) continue;
+            struct stat st;
+            if (::lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+                remove_dir_recursive(child);
+            } else {
+                ::unlink(child);
+            }
+        }
+        ::closedir(dp);
+    }
+    ::rmdir(dir_path);
+}
+
 struct TempDirGuard {
     char path[PATH_MAX] = {0};
 
@@ -181,14 +206,7 @@ struct TempDirGuard {
     }
 
     ~TempDirGuard() noexcept {
-        if (path[0] == '\0') return;
-        static constexpr const char *kFiles[] = {"program.vbin", "dram_init.bin", "dram_rtl.bin"};
-        char fbuf[PATH_MAX];
-        for (const char *name : kFiles) {
-            int n = std::snprintf(fbuf, sizeof(fbuf), "%s/%s", path, name);
-            if (n > 0 && static_cast<size_t>(n) < sizeof(fbuf)) ::unlink(fbuf);
-        }
-        ::rmdir(path);
+        if (path[0] != '\0') remove_dir_recursive(path);
     }
 };
 
@@ -325,8 +343,13 @@ bool parse_verilator_telemetry(const std::string &output, velta_exec_result_t *r
 
 int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
                    uint64_t dram_used, velta_exec_result_t *res) {
-    char tmpl[] = "/tmp/velta_c_XXXXXX";
-    char *dir = ::mkdtemp(tmpl);
+    const char *tmp_env = std::getenv("TMPDIR");
+    std::string tmp_root = (tmp_env != nullptr && tmp_env[0] != '\0') ? tmp_env : "/tmp";
+    while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
+    std::string tmpl_s = tmp_root + "/velta_c_XXXXXX";
+    std::vector<char> tmpl(tmpl_s.begin(), tmpl_s.end());
+    tmpl.push_back('\0');
+    char *dir = ::mkdtemp(tmpl.data());
     if (dir == nullptr) return fail(ctx, VELTA_ERR_IO, "mkdtemp failed");
     TempDirGuard guard(dir);
     std::string dir_s(guard.path);
@@ -355,6 +378,7 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     pid_t pid = ::fork();
     if (pid < 0) return fail(ctx, VELTA_ERR_EXEC, "fork() failed");
     if (pid == 0) {
+        (void)::setpgid(0, 0);
         int wfd = wr_fd.release();
         rd_fd.close();
         for (int dst_fd : {STDOUT_FILENO, STDERR_FILENO}) {
@@ -367,9 +391,35 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     }
 
     wr_fd.close();
+    const bool has_timeout = (ctx->timeout_ms > 0u);
+    const auto deadline = has_timeout
+        ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->timeout_ms))
+        : std::chrono::steady_clock::time_point{};
+    bool timed_out = false;
     std::string output;
     char buf[4096];
     for (;;) {
+        if (has_timeout) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                timed_out = true;
+                break;
+            }
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            int poll_ms = (rem_ms > static_cast<long long>(INT_MAX))
+                ? INT_MAX
+                : static_cast<int>((rem_ms > 0) ? rem_ms : 1);
+            struct pollfd pfd;
+            pfd.fd = rd_fd.fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = ::poll(&pfd, static_cast<nfds_t>(1), poll_ms);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (prc == 0) continue;
+        }
         ssize_t n = ::read(rd_fd.fd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -380,9 +430,34 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     }
     rd_fd.close();
 
+    auto kill_and_reap = [&](int &st_out) noexcept {
+        if (::kill(-pid, SIGKILL) != 0) (void)::kill(pid, SIGKILL);
+        while (::waitpid(pid, &st_out, 0) < 0 && errno == EINTR) {}
+    };
+
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return fail(ctx, VELTA_ERR_EXEC, "waitpid() failed");
+    if (timed_out) {
+        kill_and_reap(status);
+        return fail(ctx, VELTA_ERR_TIMEOUT, "verilator process timed out");
+    }
+    if (has_timeout) {
+        for (;;) {
+            pid_t wrc = ::waitpid(pid, &status, WNOHANG);
+            if (wrc == pid) break;
+            if (wrc < 0) {
+                if (errno == EINTR) continue;
+                return fail(ctx, VELTA_ERR_EXEC, "waitpid() failed");
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                kill_and_reap(status);
+                return fail(ctx, VELTA_ERR_TIMEOUT, "verilator process timed out");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    } else {
+        while (::waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return fail(ctx, VELTA_ERR_EXEC, "waitpid() failed");
+        }
     }
 
     if (WIFSIGNALED(status) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -402,15 +477,23 @@ int exec_verilator(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
     return VELTA_OK;
 }
 
-bool wait_status_bit(velta_ctx *ctx, bool want_set,
-                     std::chrono::steady_clock::time_point deadline,
-                     const char *timeout_msg) noexcept {
+int wait_status_bit(velta_ctx *ctx, bool want_set,
+                    std::chrono::steady_clock::time_point deadline,
+                    const char *timeout_msg) noexcept {
     uint32_t spins = 0;
-    while (((mmio_read32(ctx, VELTA_REG_STATUS) & 0x1u) != 0u) != want_set) {
-        if (std::chrono::steady_clock::now() >= deadline) return fail_b(ctx, timeout_msg);
+    for (;;) {
+        uint32_t st = mmio_read32(ctx, VELTA_REG_STATUS);
+        if (st == 0xFFFFFFFFu) {
+            return fail(ctx, VELTA_ERR_IO, "MMIO status read returned 0xFFFFFFFF (PCIe dead link)");
+        }
+        if (((st & 0x1u) != 0u) == want_set) {
+            return VELTA_OK;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return fail(ctx, VELTA_ERR_TIMEOUT, timeout_msg);
+        }
         if (++spins > 1000u) std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    return true;
 }
 
 int exec_mmio(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
@@ -423,19 +506,17 @@ int exec_mmio(velta_ctx *ctx, const uint8_t *program, size_t prog_bytes,
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->timeout_ms);
     mmio_write32(ctx, VELTA_REG_CTRL, 0x2u); // soft reset tile
-    if (!wait_status_bit(ctx, false, deadline,
-                         "MMIO soft-reset timed out waiting for STATUS.halted to clear")) {
-        return VELTA_ERR_TIMEOUT;
-    }
+    int wrc = wait_status_bit(ctx, false, deadline,
+                              "MMIO soft-reset timed out waiting for STATUS.halted to clear");
+    if (wrc != VELTA_OK) return wrc;
 
     mmio_write32(ctx, VELTA_REG_PROG_BASE_LO, static_cast<uint32_t>(prog_base & 0xFFFFFFFFULL));
     mmio_write32(ctx, VELTA_REG_PROG_BASE_HI, static_cast<uint32_t>((prog_base >> 32) & 0xFFULL));
     mmio_write32(ctx, VELTA_REG_PROG_LEN, static_cast<uint32_t>(prog_bytes / 16));
     mmio_write32(ctx, VELTA_REG_CTRL, 0x1u); // start pulse
-    if (!wait_status_bit(ctx, true, deadline,
-                         "MMIO execution timed out waiting for STATUS.halted")) {
-        return VELTA_ERR_TIMEOUT;
-    }
+    wrc = wait_status_bit(ctx, true, deadline,
+                          "MMIO execution timed out waiting for STATUS.halted");
+    if (wrc != VELTA_OK) return wrc;
 
     copy_tag(res->tag, "[fpga]");
     res->cycles         = mmio_read32(ctx, VELTA_REG_CYCLE_COUNT);
@@ -515,7 +596,7 @@ int velta_open(const velta_open_opts_t *opts, velta_ctx_t **out) {
         std::unique_ptr<velta_ctx> ctx(new velta_ctx());
         ctx->kind = opts->kind;
         ctx->dram_size = opts->dram_size;
-        ctx->timeout_ms = (opts->timeout_ms > 0) ? opts->timeout_ms : 30000u;
+        ctx->timeout_ms = (opts->timeout_ms > 0u) ? opts->timeout_ms : ((opts->kind == VELTA_BACKEND_MMIO) ? 30000u : 0u);
 
         switch (opts->kind) {
         case VELTA_BACKEND_SIM:
@@ -528,9 +609,11 @@ int velta_open(const velta_open_opts_t *opts, velta_ctx_t **out) {
                 ? opts->verilator_bin
                 : std::getenv("VELTA_VERILATOR_BIN");
             if (bin == nullptr || bin[0] == '\0') return VELTA_ERR_INVALID_ARG;
+            char resolved[PATH_MAX];
+            if (::realpath(bin, resolved) == nullptr) return VELTA_ERR_IO;
             struct stat st;
-            if (::stat(bin, &st) != 0 || !S_ISREG(st.st_mode) || ::access(bin, X_OK) != 0) return VELTA_ERR_IO;
-            ctx->verilator_bin = bin;
+            if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) || ::access(resolved, X_OK) != 0) return VELTA_ERR_IO;
+            ctx->verilator_bin = resolved;
             if (opts->dram_mode != nullptr && opts->dram_mode[0] != '\0') {
                 std::string dm = opts->dram_mode;
                 if (dm != "fixed" && dm != "ddr4" && dm != "lpddr5x") return VELTA_ERR_INVALID_ARG;
@@ -590,6 +673,17 @@ int velta_mmio_load_imem(velta_ctx_t *ctx, const void *program, size_t prog_byte
                 mmio_write32(ctx, kImemRegs[k], word);
             }
         }
+        return VELTA_OK;
+    });
+}
+
+int velta_set_timeout_ms(velta_ctx_t *ctx, uint32_t timeout_ms) {
+    return api_guard(ctx, "velta_set_timeout_ms", [&]() noexcept -> int {
+        if (ctx == nullptr) return VELTA_ERR_INVALID_ARG;
+        set_err(ctx, nullptr);
+        ctx->timeout_ms = (timeout_ms > 0u)
+            ? timeout_ms
+            : ((ctx->kind == VELTA_BACKEND_MMIO) ? 30000u : 0u);
         return VELTA_OK;
     });
 }

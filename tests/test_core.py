@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -383,7 +384,7 @@ def test_sim_dma_state_pool_and_loop() -> None:
 
 
 def test_cosim_bundle_export_and_verify() -> None:
-    """Verify deterministic binary co-sim bundle contract for velta-rtl Verilator testbenches."""
+    """Verify deterministic binary co-sim bundle contract for external Verilator testbenches."""
     rng = np.random.default_rng(101)
     a = bf16_round((rng.standard_normal((32, 256)) * 0.3).astype(np.float32))
     w_q = quantize((rng.standard_normal((128, 256)) * 0.05).astype(np.float32), "mx4")
@@ -695,8 +696,9 @@ def test_tiled_flash_attention_4k_ctx_1mb_sram() -> None:
         assert max_err < 0.02, f"FlashAttn seq={seq_len}, hd={hd}: max_err {max_err:.5f} >= 0.02"
 
         if check_rtl:
-            axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-            if axi_bin.is_file():
+            axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+            axi_bin = Path(axi_env) if axi_env else None
+            if axi_bin is not None and axi_bin.is_file():
                 vb = VerilatorAXIBackend(axi_bin, dram_mb=dram_mb, cfg=FPGA_DDR4_CFG)
                 out_rtl, res_rtl = _exec_on(vb)
                 assert res_rtl.tag == "[verilator-axi4]" and res_rtl.bank_conflicts == 0
@@ -1250,8 +1252,9 @@ def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
             raise AssertionError("Expected SystemExit for invalid --profile")
 
     # 3. Live RTL_EXACT_CFG vs Vvelta_axi_top calibration across 3+ real workloads (<= 10% cycle error)
-    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-    if not axi_bin.is_file():
+    axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+    axi_bin = Path(axi_env) if axi_env else None
+    if axi_bin is None or not axi_bin.is_file():
         return
 
     def _assert_calibrated(label: str, out_sim: np.ndarray, res_sim, out_rtl: np.ndarray, res_rtl) -> None:
@@ -1396,6 +1399,126 @@ def test_rtl_exact_calibration_and_bank_conflict_stalls() -> None:
         _assert_calibrated("SmolLM-135M-1L", out_s_sim, res_s_sim, out_s_rtl, res_s_rtl)
 
 
+def test_vel28_slice2_core_cli_regressions() -> None:
+    """VEL-28 Slice 2: quant, weights (HF_HUB_CACHE/GGUF validation), and CLI guard regressions."""
+    import subprocess
+    import sys
+    from velta.__main__ import build_parser
+    from velta.quant import quantize, unpack_blocks
+    from velta.weights import GGUFStore, _gguf_nbytes, resolve_model_path
+
+    # 1. quant.py: unpack_blocks validation + quantize() non-finite rejection
+    for bad_call in (
+        lambda: unpack_blocks(b"\x00" * 64, "fp8", (1, 32)),
+        lambda: unpack_blocks(b"\x00" * 64, "mx4", (1, 30)),
+        lambda: unpack_blocks(b"\x00" * 64, "mx8", ()),
+    ):
+        try:
+            bad_call()
+            raise AssertionError("Expected ValueError from unpack_blocks")
+        except ValueError:
+            pass
+
+    for fmt in ("mx4", "int4", "mx8", "int8", "bf16"):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            a = np.zeros((1, 32), dtype=np.float32)
+            a[0, 5] = bad_val
+            try:
+                quantize(a, fmt)
+                raise AssertionError(f"Expected ValueError from quantize({bad_val}, {fmt!r})")
+            except ValueError:
+                pass
+
+    # 2. weights.py: HF_HUB_CACHE / HF_HOME resolution, Q4_0/Q8_0 % 32 check, general.alignment > 0 check
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        snap_dir = tdp / "models--FakeOrg--FakeModel" / "snapshots" / "rev1"
+        snap_dir.mkdir(parents=True)
+        old_hub = os.environ.get("HF_HUB_CACHE")
+        old_home = os.environ.get("HF_HOME")
+        try:
+            os.environ["HF_HUB_CACHE"] = str(tdp)
+            os.environ.pop("HF_HOME", None)
+            assert resolve_model_path("FakeOrg/FakeModel") == snap_dir
+
+            os.environ.pop("HF_HUB_CACHE", None)
+            hf_home = tdp / "hf_home_root"
+            snap2 = hf_home / "hub" / "models--FakeOrg--HomeModel" / "snapshots" / "rev2"
+            snap2.mkdir(parents=True)
+            os.environ["HF_HOME"] = str(hf_home)
+            assert resolve_model_path("FakeOrg/HomeModel") == snap2
+        finally:
+            if old_hub is not None:
+                os.environ["HF_HUB_CACHE"] = old_hub
+            else:
+                os.environ.pop("HF_HUB_CACHE", None)
+            if old_home is not None:
+                os.environ["HF_HOME"] = old_home
+            else:
+                os.environ.pop("HF_HOME", None)
+
+        for gtype in (2, 8):
+            try:
+                _gguf_nbytes(gtype, 30)
+                raise AssertionError(f"Expected ValueError for GGUF type {gtype} numel=30")
+            except ValueError:
+                pass
+
+        bad_gguf = tdp / "bad_align.gguf"
+        k_bytes = b"general.alignment"
+        bad_gguf.write_bytes(
+            b"GGUF"
+            + struct.pack("<IQQ", 3, 0, 1)
+            + struct.pack("<Q", len(k_bytes)) + k_bytes
+            + struct.pack("<II", 4, 0)
+        )
+        try:
+            GGUFStore.open(bad_gguf)
+            raise AssertionError("Expected ValueError for general.alignment=0")
+        except ValueError:
+            pass
+
+        # 3. CLI: --tokens -1, --layers 0, missing GGUF sibling tokenizer, empty prompt, int4/int8 choices
+        ap = build_parser()
+        for sub in ("profile", "sanitize", "verify"):
+            for fmt in ("int4", "int8"):
+                ns = ap.parse_args([sub, "--target", "dit", "--fmt", fmt])
+                assert ns.fmt == fmt
+
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        r_neg = subprocess.run(
+            [sys.executable, "-m", "velta", "run", "--model", str(tdp), "--tokens", "-1"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_neg.returncode == 2 and "--tokens" in r_neg.stderr
+
+        r_lay = subprocess.run(
+            [sys.executable, "-m", "velta", "run", "--model", str(tdp), "--layers", "0"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_lay.returncode == 2 and "--layers" in r_lay.stderr
+
+        # Standalone GGUF missing sibling tokenizer reports clear error
+        solo_gguf = tdp / "solo.gguf"
+        solo_gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+        r_gg = subprocess.run(
+            [sys.executable, "-m", "velta", "run", "--model", str(solo_gguf), "--tokens", "1"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert r_gg.returncode != 0
+        if r_gg.returncode == 2:
+            assert "sibling tokenizer" in r_gg.stderr
+
+        # Empty prompt rejected when cached SmolLM-135M + transformers are available
+        smol = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+        if smol is not None:
+            r_emp = subprocess.run(
+                [sys.executable, "-m", "velta", "run", "--model", str(smol), "--prompt", "", "--tokens", "1", "--layers", "1"],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            assert r_emp.returncode == 2 and "0 tokens" in r_emp.stderr
+
+
 TESTS = (
     test_package_metadata,
     test_isa_spec_present,
@@ -1415,4 +1538,5 @@ TESTS = (
     test_tiled_flash_attention_4k_ctx_1mb_sram,
     test_fp32_deltanet_state_and_pytorch_parity,
     test_rtl_exact_calibration_and_bank_conflict_stalls,
+    test_vel28_slice2_core_cli_regressions,
 )

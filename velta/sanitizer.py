@@ -13,7 +13,10 @@ from typing import Any, Sequence
 import numpy as np
 
 from velta.compiler import CompiledGraph, _inst_sram_ranges, verify_program_zero_bank_conflicts
-from velta.isa import Inst, Op, PoolOp, ReduceOp, VecOp, decode_program
+from velta.isa import (
+    Inst, MM_ACCUMULATE, MM_OUT_FP32, MM_SRC1_FP32, Op, PoolOp, ReduceOp,
+    VEC_DST_FP32, VEC_SRC0_FP32, VEC_SRC1_FP32, VecOp, decode_program,
+)
 from velta.runtime import DRAM_ADDR_LIMIT, PROG_LEN_MAX
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim
 
@@ -100,8 +103,13 @@ def _has_reachable_halt(insts: Sequence[Inst]) -> bool:
         inst = insts[pc]
         if inst.op == Op.HALT:
             return True
-        if inst.op == Op.LOOP and inst.dim0 > 1 and 0 <= inst.dst < pc:
-            stack.append(inst.dst)
+        if inst.op == Op.LOOP:
+            if inst.dim0 == 0:
+                return False
+            if inst.dim0 > 1:
+                if inst.dst < 0 or inst.dst >= pc:
+                    return False
+                stack.append(inst.dst)
         stack.append(pc + 1)
     return False
 
@@ -163,26 +171,27 @@ def sanitize_static(
         findings.append(SanitizerFinding("ERROR", "missing_halt", len(insts) - 1, "HALT", "No reachable HALT terminator"))
 
     bank_conflicts = oob_count = 0
-    subop_bad = False
+    bad_subop_pcs: set[int] = set()
     for pc, inst in enumerate(insts):
         enum_cls = _SUBOP_ENUMS.get(inst.op)
         if enum_cls is not None:
             try:
                 enum_cls(inst.subop)
             except ValueError:
-                subop_bad = True
+                bad_subop_pcs.add(pc)
                 findings.append(SanitizerFinding("ERROR", "invalid_dim", pc, inst.op.name, f"Unknown {inst.op.name} subop={inst.subop}"))
 
-    if not subop_bad:
-        for v in verify_program_zero_bank_conflicts(insts, cfg).conflicts:
-            if v.kind in ("dma_vs_comp", "comp_vs_dma"):
-                bank_conflicts += 1
-                findings.append(SanitizerFinding("ERROR", "bank_conflict", v.pc, v.op, v.detail))
-            elif v.kind == "sram_oob":
-                oob_count += 1
-                findings.append(SanitizerFinding("ERROR", "sram_oob", v.pc, v.op, v.detail))
-            else:
-                findings.append(SanitizerFinding("ERROR", v.kind, v.pc, v.op, v.detail))
+    for v in verify_program_zero_bank_conflicts(insts, cfg).conflicts:
+        if v.kind == "invalid_dim" and v.pc in bad_subop_pcs:
+            continue
+        if v.kind in ("dma_vs_comp", "comp_vs_dma"):
+            bank_conflicts += 1
+            findings.append(SanitizerFinding("ERROR", "bank_conflict", v.pc, v.op, v.detail))
+        elif v.kind == "sram_oob":
+            oob_count += 1
+            findings.append(SanitizerFinding("ERROR", "sram_oob", v.pc, v.op, v.detail))
+        else:
+            findings.append(SanitizerFinding("ERROR", v.kind, v.pc, v.op, v.detail))
 
     def _check_dram_span(pc: int, op_name: str, addr: int, span: int) -> None:
         nonlocal oob_count
@@ -200,10 +209,36 @@ def sanitize_static(
         if sram_addr % 16 != 0:
             findings.append(SanitizerFinding("WARN", "alignment", pc, op_name, f"SRAM addr 0x{sram_addr:x} not 16B-aligned"))
 
+    no_alias_all = (
+        Op.MATMUL_MX4, Op.MATMUL_MX8, Op.MATMUL_BF16,
+        Op.RESIZE_POOL, Op.CONV_STEP, Op.SSM_STEP,
+    )
+
+    def _req_align(inst: Inst, role: str) -> int:
+        op_i = inst.op
+        if op_i in (Op.MATMUL_MX4, Op.MATMUL_MX8, Op.MATMUL_BF16):
+            if role == "dst" and (inst.flags & (MM_OUT_FP32 | MM_ACCUMULATE)):
+                return 4
+            if op_i == Op.MATMUL_BF16 and role == "src1" and (inst.flags & MM_SRC1_FP32):
+                return 4
+        elif op_i == Op.VEC_ELEMWISE:
+            if role == "dst" and (inst.flags & VEC_DST_FP32):
+                return 4
+            if role == "src0" and (inst.flags & VEC_SRC0_FP32):
+                return 4
+            if role == "src1" and (inst.flags & VEC_SRC1_FP32):
+                return 4
+        elif op_i == Op.SSM_STEP and role == "src1":
+            return 4
+        return 2
+
     for pc, inst in enumerate(insts):
         op, op_name = inst.op, inst.op.name
         if op in (Op.DMA_LOAD, Op.DMA_STORE):
-            _check_dram_span(pc, op_name, inst.dram_addr, inst.size)
+            if inst.size == 0:
+                findings.append(SanitizerFinding("ERROR", "invalid_dim", pc, op_name, f"{op_name} zero transfer size"))
+            else:
+                _check_dram_span(pc, op_name, inst.dram_addr, inst.size)
             _check_dma_align16(pc, op_name, inst.dram_addr, inst.sram_addr)
         elif op == Op.DMA_LOAD_2D:
             rows, cols = (inst.size >> 12) & 0xFFF, inst.size & 0xFFF
@@ -227,8 +262,32 @@ def sanitize_static(
                 is_dma, ranges = False, []
             if not is_dma:
                 for addr, nbytes, role in ranges:
-                    if nbytes > 0 and (addr % 2 != 0):
-                        findings.append(SanitizerFinding("ERROR", "alignment", pc, op_name, f"Compute SRAM {role} addr 0x{addr:x} misaligned (<2B)"))
+                    req_a = _req_align(inst, role)
+                    if nbytes > 0 and (addr % req_a != 0):
+                        findings.append(
+                            SanitizerFinding("ERROR", "alignment", pc, op_name, f"Compute SRAM {role} addr 0x{addr:x} misaligned (<{req_a}B)")
+                        )
+                alias_roles: tuple[str, ...] = ()
+                if op in no_alias_all:
+                    alias_roles = ("src0", "src1")
+                elif op == Op.VEC_REDUCE and inst.subop == int(ReduceOp.RMSNORM):
+                    alias_roles = ("src1",)
+                if alias_roles:
+                    dst_ranges = [(a, n) for a, n, r in ranges if r == "dst" and n > 0]
+                    for s_a, s_n, role in ranges:
+                        if role not in alias_roles or s_n <= 0:
+                            continue
+                        for d_a, d_n in dst_ranges:
+                            if s_a < d_a + d_n and d_a < s_a + s_n:
+                                findings.append(
+                                    SanitizerFinding(
+                                        "ERROR",
+                                        "sram_alias",
+                                        pc,
+                                        op_name,
+                                        f"SRAM {role} [0x{s_a:x}, 0x{s_a + s_n:x}) aliases dst [0x{d_a:x}, 0x{d_a + d_n:x})",
+                                    )
+                                )
             dim_err = _check_compute_dims(inst)
             if dim_err is not None:
                 findings.append(SanitizerFinding("ERROR", "invalid_dim", pc, op_name, dim_err))
@@ -244,11 +303,11 @@ class DynamicSanitizer:
         self.sram_size = cfg.sram_kb * 1024
         self.sram_init = bytearray(self.sram_size)
         self.findings: list[SanitizerFinding] = []
-        self._seen: set[tuple[str, str, int, str]] = set()
+        self._seen: set[tuple[str, str, int, str, str]] = set()
         self.bank_conflicts = self.nan_count = self.inf_count = self.oob_count = self.uninit_reads = 0
 
-    def _add(self, severity: str, kind: str, pc: int, op: str, message: str) -> None:
-        key = (severity, kind, pc, op)
+    def _add(self, severity: str, kind: str, pc: int, op: str, message: str, label: str = "") -> None:
+        key = (severity, kind, pc, op, label)
         if key not in self._seen:
             self._seen.add(key)
             self.findings.append(SanitizerFinding(severity, kind, pc, op, message))
@@ -265,12 +324,12 @@ class DynamicSanitizer:
             self.uninit_reads += 1
             self._add("ERROR", "uninit_sram_read", pc, op_name, f"{prefix} [0x{addr:x}, 0x{addr + nbytes:x})")
 
-    def _check_nonfinite(self, pc: int, op_name: str, view: memoryview, dtype: str, prefix: str) -> None:
+    def _check_nonfinite(self, pc: int, op_name: str, view: memoryview, dtype: str, prefix: str, label: str = "") -> None:
         n_nan, n_inf = _count_nonfinite(view, dtype)
         if n_nan or n_inf:
             self.nan_count += n_nan
             self.inf_count += n_inf
-            self._add("ERROR", "nan_inf", pc, op_name, f"{prefix} (nan={n_nan}, inf={n_inf})")
+            self._add("ERROR", "nan_inf", pc, op_name, f"{prefix} (nan={n_nan}, inf={n_inf})", label=label)
 
     def on_dma(
         self, pc: int, op_name: str, slot: int, dram_addr: int, sram_addr: int, nbytes: int,
@@ -323,9 +382,9 @@ class DynamicSanitizer:
                 label, addr, sz, dt = str(item[0]), int(item[1]), int(item[2]), str(item[3])
             if addr < 0 or sz < 0 or addr + sz > dlen:
                 self.oob_count += 1
-                self._add("ERROR", "dram_oob", -1, "OUTPUT", f"Output {label} [0x{addr:x}, 0x{addr + sz:x}) > {dlen}B")
+                self._add("ERROR", "dram_oob", -1, "OUTPUT", f"Output {label} [0x{addr:x}, 0x{addr + sz:x}) > {dlen}B", label=label)
                 continue
-            self._check_nonfinite(-1, "OUTPUT", memoryview(dram)[addr : addr + sz], dt, f"Output {label} ({dt}) has non-finite values")
+            self._check_nonfinite(-1, "OUTPUT", memoryview(dram)[addr : addr + sz], dt, f"Output {label} ({dt}) has non-finite values", label=label)
 
 
 def sanitize_program(
@@ -350,11 +409,9 @@ def sanitize_program(
         dyn.check_dram_outputs(sim.dram, output_slices)
 
     findings = list(srep.findings)
-    seen = {(f.severity, f.kind, f.pc, f.op) for f in findings}
+    static_seen = {(f.severity, f.kind, f.pc, f.op) for f in srep.findings}
     for f in dyn.findings:
-        key = (f.severity, f.kind, f.pc, f.op)
-        if key not in seen:
-            seen.add(key)
+        if (f.severity, f.kind, f.pc, f.op) not in static_seen:
             findings.append(f)
 
     oob_total = sum(1 for f in findings if f.kind in ("dram_oob", "sram_oob"))

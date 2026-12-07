@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("profile", help="Profile a target with timeline, utilization, and roofline metrics", formatter_class=fmt_cls)
     p.add_argument("--target", required=True, help="Built-in target (smollm|qwen3.5|whisper|dit|cnn) or pkg.mod:factory")
     p.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge", help="Hardware profile")
-    p.add_argument("--fmt", choices=["bf16", "mx8", "mx4"], default="bf16", help="Linear weight quantization format")
+    p.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
     p.add_argument("--top", type=int, default=10, help="Number of top hotspot ops to display")
     p.add_argument("--chrome-trace", default=None, help="Write Chrome/Perfetto Trace Event JSON to path")
     p.add_argument("--json", dest="json_out", default=None, help="Write ProfileReport JSON to path")
@@ -89,14 +89,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("sanitize", help="Run static + dynamic hardware sanitizer on a target or .vbin binary", formatter_class=fmt_cls)
     s.add_argument("--target", required=True, help="Built-in target, pkg.mod:factory, or path to .vbin program")
     s.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge", help="Hardware profile")
-    s.add_argument("--fmt", choices=["bf16", "mx8", "mx4"], default="bf16", help="Linear weight quantization format")
+    s.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
     s.add_argument("--static-only", action="store_true", help="Run static verification only (skip TileSim)")
     s.add_argument("--strict", action="store_true", help="Treat WARN findings as failures")
 
     v = sub.add_parser("verify", help="Verify a target against PyTorch FP32, [sim], sanitizer, and optional RTL", formatter_class=fmt_cls)
     v.add_argument("--target", required=True, help="Built-in target (smollm|qwen3.5|whisper|dit|cnn) or pkg.mod:factory")
     v.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="rtl-exact", help="Hardware profile")
-    v.add_argument("--fmt", choices=["bf16", "mx8", "mx4"], default="bf16", help="Linear weight quantization format")
+    v.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
     v.add_argument(
         "--verilator-bin",
         default=None,
@@ -111,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.dram_mb is not None and args.dram_mb <= 0:
         ap.error("--dram-mb must be positive")
+    if args.tokens < 0:
+        ap.error("--tokens must be non-negative")
+    if args.layers is not None and args.layers <= 0:
+        ap.error("--layers must be positive")
 
     model_path = resolve_model_path(args.model)
     store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
@@ -147,8 +151,18 @@ def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         except ImportError as exc:
             _raise_torch_extra(exc)
         tok_src = str(model_path if model_path.is_dir() else model_path.parent)
-        tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
+        try:
+            tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
+        except Exception as exc:
+            if model_path.suffix == ".gguf":
+                ap.error(
+                    f"Standalone GGUF file {model_path} requires sibling tokenizer files "
+                    f"(tokenizer.json / tokenizer_config.json) in {tok_src}: {exc}"
+                )
+            raise
         prompt_ids = tok.encode(args.prompt, add_special_tokens=False)
+        if not prompt_ids:
+            ap.error("--prompt produced 0 tokens; provide a non-empty prompt")
 
         max_ctx = len(prompt_ids) + args.tokens + 8
         if is_hybrid:
@@ -243,13 +257,17 @@ def _cmd_sanitize(args: argparse.Namespace) -> None:
 def _cmd_verify(args: argparse.Namespace) -> None:
     from velta.verify import verify_target
 
+    verilator_bin = _resolve_verilator_bin(args)
     cfg = _PROFILES[args.profile]
+    if verilator_bin is not None and args.profile == "edge":
+        print("Note: --profile edge (4 MB SRAM) switched to RTL_EXACT_CFG (1 MB RTL SRAM) for Verilator verification.")
+        cfg = RTL_EXACT_CFG
     try:
         rep = verify_target(
             args.target,
             fmt=args.fmt,
             cfg=cfg,
-            verilator_bin=_resolve_verilator_bin(args),
+            verilator_bin=verilator_bin,
             dram_mode=args.dram_mode,
             cos_tol=args.cos_tol,
         )

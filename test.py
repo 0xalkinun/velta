@@ -36,6 +36,9 @@ _ORDER = (
     "test_vel28_slice1_compiler_and_model_regressions",
     "test_vel28_slice1_torch_regressions",
     "test_vel28_slice1_kernel_regressions",
+    "test_vel28_slice2_tools_regressions",
+    "test_vel28_slice2_core_cli_regressions",
+    "test_vel28_slice2_runtime_regressions",
 )
 
 

@@ -452,16 +452,25 @@ def test_docs_snippets_runnable() -> None:
     import importlib.util
     import re
 
-    # 1. Zero private-repo leaks across public docs and velta/ package source
-    scan_files = [ROOT / "README.md", ROOT / "docs" / "isa.md", ROOT / "docs" / "guide.md"]
+    # 1. Zero private-repo leaks across public docs, velta/, tests/, bench/, and AGENTS.md
+    priv_repo = "velta" + "-rtl"
+    sv_pat = re.compile(r"\b[\w-]+\." + "sv\b")
+    scan_files = [ROOT / "README.md"]
+    if (ROOT / "AGENTS.md").is_file():
+        scan_files.append(ROOT / "AGENTS.md")
+    scan_files.extend(sorted(p for p in (ROOT / "docs").iterdir() if p.is_file()))
     scan_files.extend(sorted((ROOT / "velta").glob("*.py")))
     csrc_dir = ROOT / "velta" / "csrc"
     scan_files.extend(
         sorted(p for p in csrc_dir.iterdir() if p.is_file() and (p.suffix in (".h", ".cpp") or p.name == "Makefile"))
     )
+    scan_files.extend(sorted((ROOT / "tests").glob("*.py")))
+    scan_files.extend(sorted((ROOT / "bench").glob("*.py")))
     for fp in scan_files:
         txt = fp.read_text(encoding="utf-8")
-        assert "velta-rtl" not in txt, f"Private repo reference 'velta-rtl' leaked in {fp.relative_to(ROOT)}"
+        assert priv_repo not in txt, f"Private repo reference leaked in {fp.relative_to(ROOT)}"
+        m_sv = sv_pat.search(txt)
+        assert m_sv is None, f"Private RTL filename {m_sv.group(0)!r} leaked in {fp.relative_to(ROOT)}"
 
     # 2. Extract and run every fenced ```python block in README.md and docs/guide.md
     has_torch = importlib.util.find_spec("torch") is not None
@@ -483,7 +492,209 @@ def test_docs_snippets_runnable() -> None:
             exec(compile(code, f"{doc_path.name}:python-block-{idx}", "exec"), ns)
 
 
+def test_vel28_slice2_tools_regressions() -> None:
+    """VEL-28 Slice 2: verify, sanitizer, sim/profiler bank conflicts, and __all__ regressions."""
+    import inspect
+    from velta.compiler import CompiledGraph, compile_graph
+    from velta.ir import IRGraph
+    from velta.isa import (
+        Inst, MM_OUT_FP32, MM_SRC1_FP32, Op, PoolOp, ReduceOp,
+        VEC_DST_FP32, VEC_SRC0_FP32, VEC_SRC1_FP32, WAIT_COMP, WAIT_DMA,
+        VecOp, encode_program,
+    )
+    from velta.profiler import profile_compiled, profile_program
+    from velta.quant import dequantize, quantize
+    from velta.sanitizer import _has_reachable_halt, sanitize_program, sanitize_static
+    from velta.sim import TileSim
+    from velta.verify import VerifyReport, _as_float_vec, output_slices_for_graph, verify_kernel
+
+    # 1. verify.py: _as_float_vec(QuantTensor), VerifyReport.to_json() non-finite, quantized output slices, dram_mode
+    rng = np.random.default_rng(282)
+    arr = rng.standard_normal((4, 32)).astype(np.float32) * 0.5
+    qt = quantize(arr, "mx4")
+    vec = _as_float_vec(qt)
+    assert vec.dtype == np.float32 and vec.shape == (128,)
+    assert np.array_equal(vec, dequantize(qt).astype(np.float32).reshape(-1))
+
+    rep_inf = VerifyReport(
+        target="inf_case", passed=False, fmt="bf16", cfg_name="test",
+        tags=("[sim]",), cosine=float("nan"), max_abs_err=float("inf"), max_ulp=None,
+        bank_conflicts_static=0, bank_conflicts_runtime=0, sanitizer_passed=False,
+        cycles=0, dram_bw_gbs=0.0, dram_bw_pct=0.0, details={"neg": float("-inf")},
+    )
+    raw_json = rep_inf.to_json()
+    parsed = json.loads(raw_json)
+    assert parsed["max_abs_err"] == "inf" and parsed["cosine"] == "nan" and parsed["details"]["neg"] == "-inf"
+    assert inspect.signature(verify_kernel).parameters["dram_mode"].default == "fixed"
+
+    from dataclasses import replace as dc_replace
+
+    g_q = IRGraph("quant_out_slice")
+    qw = g_q.weight("w", quantize(rng.standard_normal((32, 32)).astype(np.float32) * 0.2, "mx4"))
+    g_q.mark_output(qw)
+    cg_base = compile_graph(_tiny_graph(rng), cfg=RTL_EXACT_CFG)
+    cg_q = dc_replace(
+        cg_base,
+        fused_graph=g_q,
+        io_addrs={qw: (0, (32, 32), "mx4")},
+        output_addrs={qw: (0, (32, 32), "mx4")},
+    )
+    q_slices = output_slices_for_graph(cg_q)
+    assert q_slices == [(qw, 0, g_q.tensors[qw].nbytes, "mx4")]
+    assert q_slices[0][2] == 32 * 17
+
+    # 2. sanitizer.py: static sram_alias, 2nd output NaN, forward LOOP halt, subop+conflict, 4B FP32 align, size==0 DMA
+    cfg = RTL_EXACT_CFG
+    bank = cfg.sram_bank_bytes
+    for bad_inst in (
+        Inst(op=Op.MATMUL_BF16, dst=bank, src0=0, src1=bank, dim0=4, dim1=4, dim2=4),
+        Inst(op=Op.MATMUL_BF16, dst=0, src0=0, src1=bank, dim0=4, dim1=4, dim2=4),
+        Inst(op=Op.RESIZE_POOL, subop=PoolOp.MAXPOOL, dst=0, src0=0, dim0=4, dim1=4, dim2=2),
+        Inst(op=Op.CONV_STEP, dst=bank, src0=0, src1=bank, dim0=4, dim1=4),
+        Inst(op=Op.SSM_STEP, dst=bank, src0=0, src1=bank, dim0=8),
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=bank, src0=0, src1=bank, dim0=2, dim1=8),
+    ):
+        s_al = sanitize_static([bad_inst, Inst(op=Op.HALT)], cfg)
+        assert not s_al.passed and any(f.kind == "sram_alias" for f in s_al.findings), f"Missed sram_alias for {bad_inst}"
+
+    # RMSNORM in-place dst == src0 (distinct from src1 weights) must remain valid
+    s_rms_ip = sanitize_static([
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=0, src0=0, src1=bank, dim0=2, dim1=8),
+        Inst(op=Op.HALT),
+    ], cfg)
+    assert s_rms_ip.passed, f"False positive on in-place RMSNORM: {s_rms_ip.format_report()}"
+
+    # 2nd output NaN must not be dropped by DynamicSanitizer._seen or sanitize_program merge
+    nan_dram2 = bytearray(256)
+    nan_word = np.array([0x7FC0, 0x3F80], dtype="<u2").tobytes()
+    nan_dram2[0:4] = nan_word
+    nan_dram2[64:68] = nan_word
+    s_two_nan = sanitize_program(
+        [Inst(op=Op.HALT)],
+        nan_dram2,
+        cfg,
+        output_slices=[("out_a", 0, 4, "bf16"), ("out_b", 64, 4, "bf16")],
+    )
+    nf_msgs = [f.message for f in s_two_nan.findings if f.kind == "nan_inf"]
+    assert len(nf_msgs) == 2 and any("out_a" in m for m in nf_msgs) and any("out_b" in m for m in nf_msgs), nf_msgs
+
+    # Forward / self / OOB LOOP rejected by _has_reachable_halt
+    assert not _has_reachable_halt([Inst(op=Op.WAIT), Inst(op=Op.LOOP, dst=2, dim0=2), Inst(op=Op.HALT)])
+    assert not _has_reachable_halt([Inst(op=Op.WAIT), Inst(op=Op.LOOP, dst=1, dim0=2), Inst(op=Op.HALT)])
+    assert not _has_reachable_halt([Inst(op=Op.WAIT), Inst(op=Op.LOOP, dst=99, dim0=2), Inst(op=Op.HALT)])
+    assert _has_reachable_halt([Inst(op=Op.WAIT), Inst(op=Op.LOOP, dst=0, dim0=2), Inst(op=Op.HALT)])
+
+    # Invalid subop must still run bank-conflict checks on other instructions
+    s_sub_bc = sanitize_static([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=64),
+        Inst(op=Op.VEC_ELEMWISE, subop=99, dst=bank, src0=2 * bank, dim0=1, dim1=8),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=3 * bank, src0=0, dim0=1, dim1=8),
+        Inst(op=Op.HALT),
+    ], cfg)
+    kinds = {f.kind for f in s_sub_bc.findings}
+    assert "invalid_dim" in kinds and "bank_conflict" in kinds, s_sub_bc.findings
+
+    # 4-byte alignment on FP32 SRAM operands
+    for fp32_mis in (
+        Inst(op=Op.MATMUL_BF16, flags=MM_OUT_FP32, dst=2 * bank + 2, src0=0, src1=bank, dim0=2, dim1=2, dim2=2),
+        Inst(op=Op.MATMUL_BF16, flags=MM_SRC1_FP32, dst=2 * bank, src0=0, src1=bank + 2, dim0=2, dim1=2, dim2=2),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, flags=VEC_DST_FP32, dst=bank + 2, src0=0, dim0=1, dim1=4),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, flags=VEC_SRC0_FP32, dst=bank, src0=2, dim0=1, dim1=4),
+        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, flags=VEC_SRC1_FP32, dst=2 * bank, src0=0, src1=bank + 2, dim0=1, dim1=4),
+        Inst(op=Op.SSM_STEP, dst=2 * bank, src0=0, src1=bank + 2, dim0=4),
+    ):
+        s_a4 = sanitize_static([fp32_mis, Inst(op=Op.HALT)], cfg)
+        assert not s_a4.passed and any(f.kind == "alignment" and "<4B" in f.message for f in s_a4.findings), s_a4.findings
+
+    # size == 0 on 1D DMA and k == 0 on CONV_STEP
+    for z_inst in (
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=0),
+        Inst(op=Op.DMA_STORE, slot=0, sram_addr=0, dram_addr=0, size=0),
+        Inst(op=Op.CONV_STEP, dst=2 * bank, src0=0, src1=bank, dim0=4, dim1=0),
+    ):
+        s_z = sanitize_static([z_inst, Inst(op=Op.HALT)], cfg)
+        assert not s_z.passed and any(f.kind == "invalid_dim" for f in s_z.findings), s_z.findings
+        assert not any(f.kind == "sram_oob" for f in s_z.findings), s_z.findings
+
+    # 3. sim.py RMSNORM & ROPE src1 bank conflicts + profiler.py dma_cycles/overlap_cycles parity under bank conflicts
+    rms_bc_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=256),
+        Inst(op=Op.DMA_LOAD, slot=1, sram_addr=bank, dram_addr=256, size=256),
+        Inst(op=Op.WAIT, flags=WAIT_DMA, subop=0x3),
+        # Concurrent DMA touches bank 1 (RMSNORM src1 weights) while src0=bank 0, dst=bank 2
+        Inst(op=Op.DMA_LOAD, slot=2, sram_addr=bank + 1024, dram_addr=0, size=4096),
+        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=2 * bank, src0=0, src1=bank, dim0=4, dim1=32),
+        Inst(op=Op.WAIT, flags=WAIT_DMA | WAIT_COMP),
+        Inst(op=Op.HALT),
+    ])
+    sim_rms = TileSim(dram_mb=1, cfg=EDGE_LPDDR5X_CFG)
+    st_rms = sim_rms.run(rms_bc_prog)
+    assert st_rms.bank_conflicts >= 1 and st_rms.overlap_cycles == 0
+    prep_rms = profile_program(rms_bc_prog, bytearray(8192), EDGE_LPDDR5X_CFG)
+    assert prep_rms.bank_conflicts == st_rms.bank_conflicts
+    assert prep_rms.dma_cycles == st_rms.dma_busy_cycles
+    assert prep_rms.overlap_cycles == st_rms.overlap_cycles == 0
+
+    rope_bc_prog = encode_program([
+        Inst(op=Op.DMA_LOAD, slot=0, sram_addr=0, dram_addr=0, size=256),
+        Inst(op=Op.DMA_LOAD, slot=1, sram_addr=bank, dram_addr=256, size=256),
+        Inst(op=Op.WAIT, flags=WAIT_DMA, subop=0x3),
+        # Concurrent DMA touches bank 1 (ROPE src1 cos/sin) while src0=bank 0, dst=bank 2
+        Inst(op=Op.DMA_LOAD, slot=2, sram_addr=bank + 1024, dram_addr=0, size=4096),
+        Inst(op=Op.ROPE, dst=2 * bank, src0=0, src1=bank, dim0=4, dim1=32),
+        Inst(op=Op.WAIT, flags=WAIT_DMA | WAIT_COMP),
+        Inst(op=Op.HALT),
+    ])
+    sim_rope = TileSim(dram_mb=1, cfg=EDGE_LPDDR5X_CFG)
+    st_rope = sim_rope.run(rope_bc_prog)
+    assert st_rope.bank_conflicts >= 1 and st_rope.overlap_cycles == 0
+    prep_rope = profile_program(rope_bc_prog, bytearray(8192), EDGE_LPDDR5X_CFG)
+    assert prep_rope.dma_cycles == st_rope.dma_busy_cycles and prep_rope.overlap_cycles == 0
+
+    # profiler.py rejects output arg name in CompiledKernel inputs
+    @velta.kernel
+    def _prof_k(k: velta.KernelCtx) -> None:
+        dx = k.arg("x", (1, 16), "bf16")
+        dy = k.arg("y", (1, 16), "bf16", output=True)
+        sx = k.sram((1, 16), "bf16", bank=0)
+        sy = k.sram((1, 16), "bf16", bank=1)
+        k.load(sx, dx, slot=0)
+        k.wait_dma(slot=0)
+        k.relu(sx, sy)
+        k.wait_comp()
+        k.store(dy, sy, slot=0)
+        k.wait_dma(slot=0)
+
+    ck_p = _prof_k.compile(cfg=RTL_EXACT_CFG)
+    try:
+        profile_compiled(ck_p, {"x": np.zeros((1, 16), dtype=np.float32), "y": np.zeros((1, 16), dtype=np.float32)})
+        raise AssertionError("Expected KeyError when passing output name to profile_compiled(CompiledKernel)")
+    except KeyError:
+        pass
+
+    # 4. velta.__all__ completeness
+    expected_exports = {
+        "BankConflictProof", "CompiledGraph", "pass_allocate_sram", "pass_fuse_and_quantize",
+        "CANONICAL_OPS", "FUSED_OPS", "IRNode", "TensorSpec", "ProfileOpSummary",
+        "DynamicSanitizer", "SanitizerFinding", "TraceEvent", "BUILTIN_TARGETS",
+        "ExecResult", "VeltaBackend", "QuantTensor", "quantize", "dequantize",
+    }
+    assert expected_exports.issubset(set(velta.__all__)), expected_exports - set(velta.__all__)
+    for sym in expected_exports:
+        assert hasattr(velta, sym), f"Missing attribute velta.{sym}"
+
+
+def _tiny_graph(rng: np.random.Generator):
+    from velta.ir import IRGraph
+
+    g = IRGraph("tiny_bp")
+    x = g.input("x", (1, 16), "bf16")
+    g.mark_output(g.relu(x))
+    return g
+
+
 TESTS = (
     test_profiler_sanitizer_and_verify_cli,
     test_docs_snippets_runnable,
+    test_vel28_slice2_tools_regressions,
 )

@@ -23,22 +23,14 @@ if str(ROOT) not in sys.path:
 from tests.helpers import compile_vision_mlp_and_pool
 from velta.models import CompiledHybridModel
 from velta.schedule import DoubleBufferScheduler, SRAMPlan, _align
-from velta.weights import SafetensorsStore
+from velta.weights import SafetensorsStore, resolve_model_path
 from velta.isa import FMT_TO_CODE, Inst, Op, encode_program, wait_comp, wait_dma
 from velta.quant import bf16_round, pack_blocks, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
 
 
-def _resolve_qwen35() -> Path:
-    snaps = Path.home() / ".cache/huggingface/hub/models--Qwen--Qwen3.5-2B/snapshots"
-    dirs = sorted(snaps.iterdir()) if snaps.exists() else []
-    if not dirs:
-        raise FileNotFoundError("Cached Qwen/Qwen3.5-2B not found")
-    return dirs[0]
-
-
 def run_vla_benchmark(n_layers: int = 4, frames: int = 3) -> dict[str, float | int]:
-    store = SafetensorsStore.open(_resolve_qwen35())
+    store = SafetensorsStore.open(resolve_model_path("Qwen/Qwen3.5-2B"))
     cfg = EDGE_LPDDR5X_CFG
 
     # Stage 1: Real Qwen3.5-2B Vision ViT block (16x16 patches = 256 tokens -> 2x2 merge -> 64 tokens)

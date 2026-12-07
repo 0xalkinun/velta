@@ -19,12 +19,26 @@ import numpy as np
 from velta.compiler import CompiledGraph, _encode_typed
 from velta.weights import SafetensorsStore, resolve_model_path
 from velta.profiler import profile_compiled
-from velta.quant import QuantTensor
+from velta.quant import QuantTensor, dequantize
 from velta.runtime import SimBackend, VerilatorAXIBackend
-from velta.sanitizer import sanitize_compiled, sanitize_program
+from velta.sanitizer import _graph_output_slices, sanitize_compiled, sanitize_program
 from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, TileConfig
 
 BUILTIN_TARGETS: tuple[str, ...] = ("smollm", "qwen3.5", "whisper", "dit", "cnn")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return "nan"
+        if math.isinf(obj):
+            return "inf" if obj > 0 else "-inf"
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 @dataclass(frozen=True)
@@ -76,7 +90,7 @@ class VerifyReport:
         return asdict(self)
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2)
+        return json.dumps(_sanitize_json(self.to_dict()), indent=2, allow_nan=False)
 
 
 def resolve_target(target: str) -> tuple[Any, Any, list[tuple[Any, ...]], dict[str, Any]]:
@@ -273,7 +287,7 @@ def _flatten_tensors(obj: Any) -> list[np.ndarray]:
             out.extend(_flatten_tensors(item))
         return out
     arr = obj.detach().cpu().float().numpy() if hasattr(obj, "detach") else np.asarray(obj, dtype=np.float32)
-    return [arr.reshape(-1)]
+    return [arr]
 
 
 def _raw_ulp_diff(raw_a: bytes, raw_b: bytes, dtype: str) -> int:
@@ -305,25 +319,7 @@ def _raw_ulp_diff(raw_a: bytes, raw_b: bytes, dtype: str) -> int:
 
 
 def output_slices_for_graph(cg: CompiledGraph) -> list[tuple[str, int, int, str]]:
-    slices: list[tuple[str, int, int, str]] = []
-    seen_spans: set[tuple[int, int, str]] = set()
-    for nm in cg.fused_graph.outputs:
-        addr, shape, dt = cg.output_addrs.get(nm, cg.io_addrs[nm])
-        nbytes = int(math.prod(shape)) * (2 if dt == "bf16" else 4)
-        span = (addr, nbytes, dt)
-        if span not in seen_spans:
-            seen_spans.add(span)
-            slices.append((nm, addr, nbytes, dt))
-    for st in cg.fused_graph.states:
-        if st not in cg.io_addrs:
-            continue
-        addr, shape, dt = cg.io_addrs[st]
-        nbytes = int(math.prod(shape)) * (2 if dt == "bf16" else 4)
-        span = (addr, nbytes, dt)
-        if span not in seen_spans:
-            seen_spans.add(span)
-            slices.append((st, addr, nbytes, dt))
-    return slices
+    return _graph_output_slices(cg)
 
 
 def _read_output_raws(cg: CompiledGraph, backend: Any) -> list[tuple[bytes, str]]:
@@ -363,7 +359,13 @@ def verify_target(
     min_cos = 1.0
     max_abs = 0.0
     for r_out, s_out in zip(ref_outs, sim_outs):
-        for ra, sa in zip(_flatten_tensors(r_out), _flatten_tensors(s_out)):
+        r_flat, s_flat = _flatten_tensors(r_out), _flatten_tensors(s_out)
+        if len(r_flat) != len(s_flat):
+            raise ValueError(f"Output count mismatch: ref={len(r_flat)} != sim={len(s_flat)}")
+        for r_t, s_t in zip(r_flat, s_flat):
+            if r_t.shape != s_t.shape:
+                raise ValueError(f"Output shape mismatch: ref={r_t.shape} != sim={s_t.shape}")
+            ra, sa = r_t.reshape(-1), s_t.reshape(-1)
             if not (np.all(np.isfinite(ra)) and np.all(np.isfinite(sa))):
                 max_abs = float("inf")
                 min_cos = 0.0
@@ -401,7 +403,9 @@ def verify_target(
     verilator_ok = True
     if verilator_bin is not None:
         need_mb = max(16, math.ceil((cg.dram_used + len(cg.program) + 65536) / (1024 * 1024)) + 4)
-        vbe = VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=need_mb, cfg=cfg, dram_mode=dram_mode)
+        vbe = VerilatorAXIBackend(
+            axi_bin=verilator_bin, dram_mb=need_mb, cfg=cfg, dram_mode=dram_mode, clk_mhz=cfg.clock_ghz * 1000.0
+        )
         try:
             cg.load_into(vbe)
             ulp_hi = 0
@@ -480,7 +484,7 @@ def _call_ref_fn(ref_fn: Callable[..., Any], inputs: dict[str, Any]) -> Any:
 
 def _as_float_vec(val: Any) -> np.ndarray:
     if isinstance(val, QuantTensor):
-        return val.dequantize().astype(np.float32).reshape(-1)
+        return dequantize(val).astype(np.float32).reshape(-1)
     if hasattr(val, "detach") and callable(val.detach):
         return val.detach().cpu().float().numpy().reshape(-1)
     return np.asarray(val, dtype=np.float32).reshape(-1)
@@ -493,7 +497,7 @@ def verify_kernel(
     ref_fn: Callable[..., Any] | None = None,
     cfg: TileConfig | None = None,
     verilator_bin: str | Path | None = None,
-    dram_mode: str = "lpddr5x",
+    dram_mode: str = "fixed",
     cos_tol: float = 0.99,
     max_abs_tol: float | None = None,
     compile_kwargs: dict[str, Any] | None = None,
@@ -610,7 +614,9 @@ def verify_kernel(
 
     verilator_ok = True
     if verilator_bin is not None:
-        vbe = VerilatorAXIBackend(axi_bin=verilator_bin, dram_mb=need_mb, cfg=eff_cfg, dram_mode=dram_mode)
+        vbe = VerilatorAXIBackend(
+            axi_bin=verilator_bin, dram_mb=need_mb, cfg=eff_cfg, dram_mode=dram_mode, clk_mhz=eff_cfg.clock_ghz * 1000.0
+        )
         try:
             _, vres = ck.run(vbe, **inputs)
             ulp_hi = 0

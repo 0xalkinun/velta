@@ -112,6 +112,7 @@ class VeltaBackend:
 
     cfg: TileConfig
     tag: str
+    _dram_write_seq: int = 0
 
     def write_dram(self, addr: int, data: bytes) -> None:
         raise NotImplementedError
@@ -146,8 +147,18 @@ class SimBackend(VeltaBackend):
         self.cfg = cfg
         self.tag = "[sim]"
         self.sim = TileSim(dram_mb=dram_mb, cfg=cfg)
+        self.dram_size = len(self.sim.dram)
         self.last_sim_stats = None
         self._dram_write_seq = 0
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> SimBackend:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_dram_range(addr, len(data), len(self.sim.dram))
@@ -216,12 +227,15 @@ class VerilatorAXIBackend(_NativeWrapper):
         *,
         dram_mode: str = "fixed",
         clk_mhz: float = 0.0,
+        timeout_ms: int = 0,
     ) -> None:
         if dram_mb <= 0:
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         clk_val = float(clk_mhz)
         if not math.isfinite(clk_val) or clk_val < 0.0:
             raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
+        if clk_val == 0.0:
+            clk_val = cfg.clock_ghz * 1000.0
         bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
         if not bin_path or not Path(bin_path).is_file():
             raise FileNotFoundError(
@@ -239,6 +253,7 @@ class VerilatorAXIBackend(_NativeWrapper):
             cfg=cfg,
             dram_mode=dram_mode,
             clk_mhz=clk_val,
+            timeout_ms=timeout_ms,
         )
         self.cfg = self._native.cfg
         self.tag = self._native.tag
@@ -307,22 +322,12 @@ class FPGAMmioBackend(_NativeWrapper):
         if timeout_ms is None:
             return self._native.execute(program, dram_used)
         eff_timeout = _check_timeout_ms(timeout_ms)
-        self._native._require_open()
-        if math.ceil(eff_timeout) == math.ceil(self._timeout_ms):
+        new_ms = max(1, int(math.ceil(eff_timeout)))
+        orig_ms = max(1, int(math.ceil(self._timeout_ms)))
+        if new_ms == orig_ms:
             return self._native.execute(program, dram_used)
-        from velta.native import NativeBackend
-
-        with NativeBackend(
-            kind="mmio",
-            ctrl_path=self._ctrl_path,
-            dram_path=self._dram_path,
-            ctrl_size=self._ctrl_size,
-            dram_size=self.dram_size,
-            dram_offset=self._dram_offset,
-            timeout_ms=max(1, int(math.ceil(eff_timeout))),
-            cfg=self.cfg,
-        ) as tmp:
-            try:
-                return tmp.execute(program, dram_used)
-            finally:
-                self._native._dram_write_seq += 1
+        self._native.set_timeout_ms(new_ms)
+        try:
+            return self._native.execute(program, dram_used)
+        finally:
+            self._native.set_timeout_ms(orig_ms)

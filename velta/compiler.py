@@ -148,7 +148,7 @@ def _inst_sram_ranges(inst: Inst) -> tuple[bool, list[tuple[int, int, str]]]:
         return False, [(inst.src0, n_h * hd * 2, "src0"), (inst.src1, hd * 2, "src1"), (inst.dst, n_h * hd * 2, "dst")]
     if op == Op.CONV_STEP:
         c, k = inst.dim0, inst.dim1
-        return False, [(inst.src0, c * 2, "src0"), (inst.src1, c * (2 * k - 1) * 2, "src1"), (inst.dst, c * 2, "dst")]
+        return False, [(inst.src0, c * 2, "src0"), (inst.src1, c * (2 * k - 1) * 2 if k > 0 else 0, "src1"), (inst.dst, c * 2, "dst")]
     if op == Op.SSM_STEP:
         d = inst.dim0
         return False, [(inst.src0, 8 * d, "src0"), (inst.src1, 4 * d, "src1"), (inst.dst, 2 * d, "dst")]
@@ -223,7 +223,11 @@ def verify_program_zero_bank_conflicts(program: bytes | list[Inst], cfg: TileCon
             if op == Op.VEC_ELEMWISE and inst.dim0 * max(inst.dim1, 1) > 65535:
                 record(pc, op.name, "invalid_dim", (), f"VEC_ELEMWISE total_elem {inst.dim0}*{max(inst.dim1, 1)} exceeds 16-bit limit 65535")
 
-            is_dma, ranges = _inst_sram_ranges(inst)
+            try:
+                is_dma, ranges = _inst_sram_ranges(inst)
+            except ValueError as exc:
+                record(pc, op.name, "invalid_dim", (), str(exc))
+                continue
             touched: set[int] = set()
             for addr, nbytes, role in ranges:
                 if nbytes < 0 or addr < 0 or addr + nbytes > sram_bytes:

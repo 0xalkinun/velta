@@ -8,7 +8,7 @@ conflicts, MAC utilization, and energy [sim].
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -212,8 +212,8 @@ class TileSim:
         self._issue_cyc = 0
         self._dma_bus_free = 0
         self._dma_slot_done = [0, 0, 0, 0]
-        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi, slot, bank_mask)
-        self._dma_windows: list[tuple[int, int, int, int, int, int]] = []
+        # Track active DMA SRAM ranges: list of (start_cyc, end_cyc, sram_lo, sram_hi, slot, bank_mask, trace_idx)
+        self._dma_windows: list[tuple[int, int, int, int, int, int, int]] = []
         self._mac_free = 0
         self._vec_free = 0
         self._sram_bytes_moved = 0
@@ -267,8 +267,9 @@ class TileSim:
         for a, sz in read_ranges:
             read_mask |= self._range_bank_mask(a, sz)
         ov_total, bus_cursor, conflicts = 0, 0, 0
-        alive: list[tuple[int, int, int, int, int, int]] = []
-        for d_s, d_e, s_lo, s_hi, slot, dma_mask in self._dma_windows:
+        alive: list[tuple[int, int, int, int, int, int, int]] = []
+        for d_s, d_e, s_lo, s_hi, slot, dma_mask, trace_idx in self._dma_windows:
+            orig_s, orig_e = d_s, d_e
             if bus_cursor > d_s:
                 shift = bus_cursor - d_s
                 d_s += shift
@@ -291,7 +292,9 @@ class TileSim:
                         self.stats.bank_conflict_stall_cycles += stall
                     else:
                         ov_total += ov
-                alive.append((d_s, d_e, s_lo, s_hi, slot, dma_mask))
+                alive.append((d_s, d_e, s_lo, s_hi, slot, dma_mask, trace_idx))
+            if self._trace is not None and trace_idx >= 0 and (d_s != orig_s or d_e != orig_e):
+                self._trace[trace_idx] = replace(self._trace[trace_idx], start_cyc=d_s, end_cyc=d_e)
             bus_cursor = max(bus_cursor, d_e)
         self._dma_windows = alive
         self.stats.overlap_cycles += min(ov_total, c_end - c_start)
@@ -456,7 +459,8 @@ class TileSim:
         self.stats.dma_busy_cycles += dur
         self._sram_bytes_moved += nbytes
         dma_mask = self._range_bank_mask(sram_addr, nbytes)
-        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes, s, dma_mask))
+        trace_idx = len(self._trace) if self._trace is not None else -1
+        self._dma_windows.append((start, end, sram_addr, sram_addr + nbytes, s, dma_mask, trace_idx))
         if self._trace is not None:
             self._trace.append(TraceEvent(self._cur_pc, self._cur_op, f"DMA{s}", start, end, bytes_moved=nbytes, bank_mask=dma_mask & 0xFFFFFFFFFFFFFFFF))
 
@@ -530,7 +534,7 @@ class TileSim:
         else:
             fmt = "bf16"
 
-        w_nbytes = (n * k * 4) if src1_fp32 else ((n * k * 2) if fmt == "bf16" else ((n * k) // GROUP_SIZE) * BLOCK_NBYTES[fmt])
+        w_nbytes = (n * k * 4) if src1_fp32 else ((n * k * 2) if fmt == "bf16" else (n * ((k + GROUP_SIZE - 1) // GROUP_SIZE) * BLOCK_NBYTES[fmt]))
         out_bytes = m * n * (4 if (inst.flags & MM_OUT_FP32) else 2)
         dst_acc_bytes = (m * n * 4) if (inst.flags & MM_ACCUMULATE) else 0
         writes = [(inst.dst, out_bytes, "fp32" if (inst.flags & MM_OUT_FP32) else "bf16")]
@@ -655,7 +659,7 @@ class TileSim:
                 dur_override = rows * (5 + chunks)
             else:
                 dur_override = rows * (29 + chunks)
-        self._schedule_vec(rows * cols * 2, [(inst.src0, rows * cols * 2), (inst.dst, out_sz)], dur_override=dur_override)
+        self._schedule_vec(rows * cols * 2, reads + [(inst.dst, out_sz)], dur_override=dur_override)
 
     def _exec_rope(self, inst: Inst) -> None:
         n_heads, head_dim = inst.dim0, inst.dim1
@@ -668,7 +672,7 @@ class TileSim:
             self.sram_write_bf16(inst.dst, np.concatenate([x0 * cos_t - x1 * sin_t, x1 * cos_t + x0 * sin_t], axis=-1))
             self._san_commit(writes)
         dur_override = (4 + n_heads * math.ceil(half / 8) * 13) if self.cfg.rtl_exact else None
-        self._schedule_vec(n_heads * head_dim, [(inst.src0, nbytes), (inst.dst, nbytes)], dur_override=dur_override)
+        self._schedule_vec(n_heads * head_dim, [(inst.src0, nbytes), (inst.src1, 2 * half * 2), (inst.dst, nbytes)], dur_override=dur_override)
 
     def _exec_conv_step(self, inst: Inst) -> None:
         c, k = inst.dim0, inst.dim1

@@ -15,6 +15,7 @@ import numpy as np
 from velta.compiler import CompiledGraph
 from velta.isa import Inst
 from velta.kernel import CompiledKernel, _pack_io_value
+from velta.quant import QuantTensor
 from velta.sim import EDGE_LPDDR5X_CFG, TileConfig, TileSim, TraceEvent
 
 _ENGINE_TIDS: dict[str, int] = {
@@ -243,13 +244,28 @@ def profile_program(
         ProfileOpSummary(label=k[0], op=k[1], count=v[0], cycles=v[1], dma_bytes=v[2], flops=v[3], conflicts=v[4])
         for k, v in sorted(agg.items(), key=lambda kv: (-kv[1][1], -kv[1][3], kv[0]))
     )
-    dma_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine.startswith("DMA")])
+    dma_evs = sorted((ev for ev in raw_trace if ev.engine.startswith("DMA")), key=lambda e: e.start_cyc)
+    comp_evs = sorted((ev for ev in raw_trace if ev.engine in ("MAC", "VEC")), key=lambda e: e.start_cyc)
+    dma_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in dma_evs])
     mac_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "MAC"])
     vec_u = _merge_intervals([(ev.start_cyc, ev.end_cyc) for ev in raw_trace if ev.engine == "VEC"])
     dma_cyc = sum(e - s for s, e in dma_u)
     mac_cyc = sum(e - s for s, e in mac_u)
     vec_cyc = sum(e - s for s, e in vec_u)
-    ov_cyc = _intersect_len(dma_u, _merge_intervals(mac_u + vec_u))
+    ov_spans: list[tuple[int, int]] = []
+    j = 0
+    for c_ev in comp_evs:
+        while j < len(dma_evs) and dma_evs[j].end_cyc <= c_ev.start_cyc:
+            j += 1
+        k = j
+        while k < len(dma_evs) and dma_evs[k].start_cyc < c_ev.end_cyc:
+            d_ev = dma_evs[k]
+            if (d_ev.bank_mask & c_ev.bank_mask) == 0:
+                lo, hi = max(d_ev.start_cyc, c_ev.start_cyc), min(d_ev.end_cyc, c_ev.end_cyc)
+                if hi > lo:
+                    ov_spans.append((lo, hi))
+            k += 1
+    ov_cyc = sum(e - s for s, e in _merge_intervals(ov_spans))
 
     cyc = st.total_cycles
     pct = (lambda x: 100.0 * x / cyc) if cyc > 0 else (lambda _: 0.0)
@@ -280,7 +296,9 @@ def profile_program(
     )
 
 
-def _to_numpy(val: Any) -> np.ndarray:
+def _to_numpy(val: Any) -> Any:
+    if isinstance(val, QuantTensor):
+        return val
     if hasattr(val, "detach") and callable(val.detach):
         return val.detach().cpu().numpy()
     return np.asarray(val)
@@ -296,8 +314,9 @@ def profile_compiled(
     if isinstance(compiled, CompiledGraph):
         if inputs is not None and not isinstance(inputs, dict):
             raise TypeError("CompiledGraph inputs must be a dict mapping tensor names to arrays")
+        feed_cg = {k: _to_numpy(v) for k, v in inputs.items()} if isinstance(inputs, dict) else None
         return profile_program(
-            compiled.program, compiled.initial_dram(inputs), cfg or compiled.cfg, pc_spans=compiled.pc_spans
+            compiled.program, compiled.initial_dram(feed_cg), cfg or compiled.cfg, pc_spans=compiled.pc_spans
         )
 
     if isinstance(compiled, CompiledKernel):
@@ -305,6 +324,9 @@ def profile_compiled(
         for addr, blob in compiled.dram_images:
             dram[addr : addr + len(blob)] = blob
         if isinstance(inputs, dict):
+            unknown = [k for k in inputs if k not in compiled._inputs]
+            if unknown:
+                raise KeyError(f"Unexpected input(s) {unknown}; expected {list(compiled._inputs)}")
             for name, val in inputs.items():
                 buf = compiled.args[name]
                 _, raw = _pack_io_value(_to_numpy(val), buf.dtype, buf.shape, f"Input {name!r}")

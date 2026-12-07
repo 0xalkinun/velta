@@ -205,8 +205,9 @@ def test_fpga_mmio_backend_and_gguf_compiled_decode() -> None:
         assert logits_sim.shape == (vocab,) and res_sim.tag == "[sim]" and res_sim.cycles > 0
 
         # 3. Opportunistically cross-check VerilatorAXIBackend bit-exact against SimBackend!
-        axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-        if axi_bin.exists():
+        axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+        axi_bin = Path(axi_env) if axi_env else None
+        if axi_bin is not None and axi_bin.is_file():
             cm_rtl = CompiledTransformer(
                 gg, backend=VerilatorAXIBackend(axi_bin, dram_mb=4, cfg=FPGA_DDR4_CFG), linear_fmt="mx4", head_fmt="mx8", max_ctx=8
             )
@@ -665,7 +666,114 @@ def test_native_libvelta_runtime() -> None:
             assert ns.backend == be_flag and ns.dram_mode == dm
 
 
+def test_vel28_slice2_runtime_regressions() -> None:
+    """VEL-28 Slice 2: SimBackend CM, velta_set_timeout_ms, exec_verilator timeout, dead-link, realpath."""
+    from velta.native import NativeBackend
+    from velta.runtime import VeltaBackend
+
+    # 1. Base VeltaBackend._dram_write_seq & SimBackend context manager + dram_size
+    assert VeltaBackend._dram_write_seq == 0
+    with SimBackend(dram_mb=1, cfg=FPGA_DDR4_CFG) as sbe:
+        assert sbe.dram_size == 1024 * 1024 and sbe._dram_write_seq == 0
+        sbe.write_dram(0, b"abcd")
+        assert sbe._dram_write_seq == 1 and sbe.read_dram(0, 4) == b"abcd"
+
+    prog = encode_program([Inst(op=Op.HALT)])
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+
+        # 2. Hanging fake verilator binary times out cleanly via poll() + SIGKILL + waitpid in ~200ms
+        hang_bin = tdp / "hang_vbin"
+        hang_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        hang_bin.chmod(0o755)
+        with NativeBackend(kind="verilator", verilator_bin=hang_bin, dram_mb=1, timeout_ms=200) as vb_to:
+            t0 = time.monotonic()
+            _expect(TimeoutError, lambda: vb_to.execute(prog, 64))
+            dt = time.monotonic() - t0
+            assert 0.12 <= dt < 3.0, f"Unexpected verilator timeout duration: {dt:.3f}s"
+
+            # In-place set_timeout_ms works on an already-open context
+            vb_to.set_timeout_ms(120)
+            t1 = time.monotonic()
+            _expect(TimeoutError, lambda: vb_to.execute(prog, 64))
+            dt1 = time.monotonic() - t1
+            assert 0.08 <= dt1 < 3.0, f"Unexpected updated timeout duration: {dt1:.3f}s"
+
+        # 3. realpath() survives os.chdir() after opening relative verilator_bin + TMPDIR cleanup
+        ok_bin = tdp / "ok_vbin"
+        ok_bin.write_text(
+            "#!/bin/sh\n"
+            "mkdir -p \"$1/extra_dir\"\n"
+            "touch \"$1/extra_dir/junk.txt\"\n"
+            "cp \"$1/dram_init.bin\" \"$1/dram_rtl.bin\"\n"
+            "echo '[verilator-axi4] cycles=10 insts=1 dma_cyc=0 overlap=0 bursts=1 avg_beats=1.0 bank_conflicts=0'\n",
+            encoding="utf-8",
+        )
+        ok_bin.chmod(0o755)
+        sub_tmp = tdp / "custom_tmp"
+        sub_tmp.mkdir()
+        orig_cwd = os.getcwd()
+        orig_tmpdir = os.environ.get("TMPDIR")
+        try:
+            os.environ["TMPDIR"] = str(sub_tmp)
+            os.chdir(tdp)
+            with VerilatorAXIBackend("./ok_vbin", dram_mb=1, cfg=FPGA_DDR4_CFG) as vb_rel:
+                os.chdir("/tmp")
+                res = vb_rel.execute(prog, 64)
+                assert res.tag == "[verilator-axi4]" and res.cycles == 10
+        finally:
+            os.chdir(orig_cwd)
+            if orig_tmpdir is not None:
+                os.environ["TMPDIR"] = orig_tmpdir
+            else:
+                os.environ.pop("TMPDIR", None)
+        assert list(sub_tmp.iterdir()) == [], f"TempDirGuard leaked files: {list(sub_tmp.iterdir())}"
+
+        # 4. MMIO 0xFFFFFFFF PCIe dead-link -> OSError (VELTA_ERR_IO) + in-place timeout override
+        ctrl_f = tdp / "ctrl_dead.bin"
+        dram_f = tdp / "dram_dead.bin"
+        ctrl_buf = bytearray(4096)
+        ctrl_buf[REG_STATUS : REG_STATUS + 4] = struct.pack("<I", 0xFFFFFFFF)
+        ctrl_f.write_bytes(bytes(ctrl_buf))
+        dram_f.write_bytes(b"\x00" * 65536)
+        with FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=2000.0) as fpga_dead:
+            _expect(OSError, lambda: fpga_dead.execute(prog, 64))
+
+        ctrl_f.write_bytes(b"\x00" * 4096)
+        with FPGAMmioBackend(ctrl_f, dram_f, ctrl_size=4096, dram_size=65536, timeout_ms=5000.0) as fpga_ov:
+            t0 = time.monotonic()
+            _expect(TimeoutError, lambda: fpga_ov.execute(prog, 64, timeout_ms=50.0))
+            dt = time.monotonic() - t0
+            assert 0.03 <= dt < 2.0, f"In-place timeout override failed: {dt:.3f}s"
+
+        # 5. _select_so_path XDG_CACHE_HOME="" and relative path fall back to absolute ~/.cache/velta (never CWD)
+        from velta.native import _select_so_path
+
+        ro_csrc = tdp / "ro_csrc"
+        ro_csrc.mkdir()
+        ro_csrc.chmod(0o555)
+        old_xdg = os.environ.get("XDG_CACHE_HOME")
+        try:
+            for bad_xdg in ("", "   ", "relative/path"):
+                os.environ["XDG_CACHE_HOME"] = bad_xdg
+                so_p, _ = _select_so_path(ro_csrc, float("inf"), rebuild=True)
+                assert so_p.is_absolute() and so_p == (Path.home() / ".cache" / "velta" / "libvelta.so"), (
+                    f"Unexpected fallback path for XDG_CACHE_HOME={bad_xdg!r}: {so_p}"
+                )
+            custom_xdg = tdp / "custom_xdg"
+            os.environ["XDG_CACHE_HOME"] = str(custom_xdg)
+            so_c, needs_c = _select_so_path(ro_csrc, float("inf"), rebuild=True)
+            assert so_c == custom_xdg / "velta" / "libvelta.so" and needs_c
+        finally:
+            ro_csrc.chmod(0o755)
+            if old_xdg is not None:
+                os.environ["XDG_CACHE_HOME"] = old_xdg
+            else:
+                os.environ.pop("XDG_CACHE_HOME", None)
+
+
 TESTS = (
     test_fpga_mmio_backend_and_gguf_compiled_decode,
     test_native_libvelta_runtime,
+    test_vel28_slice2_runtime_regressions,
 )

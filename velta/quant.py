@@ -131,6 +131,8 @@ def _reshape_blocks(x: np.ndarray, group_size: int) -> np.ndarray:
 def quantize(x: np.ndarray, fmt: str, group_size: int = GROUP_SIZE) -> QuantTensor:
     """Quantize a float array into Velta's bit-packed block format."""
     arr = np.asarray(x, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("quantize() input contains non-finite values (NaN or Inf)")
     if fmt == "bf16":
         return QuantTensor(fmt="bf16", shape=arr.shape, data=fp32_to_bf16_bits(arr), scales=None, group_size=1)
 
@@ -230,7 +232,8 @@ def matmul_golden(
 
 
 # Interleaved G=32 DRAM/SRAM block sizes: [scale | packed_data] per 32 elements.
-# INT4 (18B) and INT8 (34B) match GGUF Q4_0 and Q8_0 block byte layouts directly.
+# INT8 (34B) matches GGUF Q8_0 directly; INT4 (18B) shares the 18B block size with GGUF Q4_0
+# but uses even/odd two's-complement nibbles rather than GGUF's split-half offset-8 layout.
 BLOCK_NBYTES = {"mx4": 17, "int4": 18, "mx8": 33, "int8": 34}
 
 
@@ -254,6 +257,10 @@ def unpack_blocks(raw: bytes | memoryview, fmt: str, shape: tuple[int, ...], gro
     if fmt == "bf16":
         data = np.frombuffer(raw, dtype="<u2").reshape(shape).copy()
         return QuantTensor("bf16", shape, data, None, group_size=1)
+    if fmt not in BLOCK_NBYTES:
+        raise ValueError(f"Unsupported format: {fmt!r}")
+    if not shape or shape[-1] % group_size != 0:
+        raise ValueError(f"Last dimension {shape[-1] if shape else None} must be divisible by {group_size}")
 
     n_blocks = int(math.prod(shape)) // group_size
     scale_itemsize = 1 if fmt in ("mx4", "mx8") else 2

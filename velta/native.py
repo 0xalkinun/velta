@@ -6,8 +6,10 @@ import ctypes
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 from typing import Any
 import uuid
@@ -85,6 +87,7 @@ _API_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
         ctypes.c_int,
     ),
     "velta_mmio_load_imem": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_set_timeout_ms": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
     "velta_dram_ptr": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)], ctypes.POINTER(ctypes.c_uint8)),
     "velta_last_error": ([ctypes.c_void_p], ctypes.c_char_p),
     "velta_close": ([ctypes.c_void_p], None),
@@ -101,24 +104,50 @@ def _check_u64(val: int, name: str, *, positive: bool = False, overflow_exc: typ
         raise overflow_exc(f"{name} 0x{val:x} exceeds 64-bit range")
 
 
+def _select_so_path(csrc_dir: Path, src_mtime: float, rebuild: bool) -> tuple[Path, bool]:
+    pkg_so = csrc_dir / "libvelta.so"
+    if not rebuild and pkg_so.is_file() and pkg_so.stat().st_mtime >= src_mtime:
+        return pkg_so, False
+    if os.access(csrc_dir, os.W_OK):
+        return pkg_so, True
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    xdg_path = Path(xdg).expanduser() if xdg else None
+    cache_root = xdg_path if (xdg_path is not None and xdg_path.is_absolute()) else (Path.home() / ".cache")
+    cache_base = cache_root / "velta"
+    uid_dir = f"velta_lib_{os.getuid()}" if hasattr(os, "getuid") else "velta_lib"
+    for cand in (cache_base, Path(tempfile.gettempdir()) / uid_dir):
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                so_path = cand / "libvelta.so"
+                needs = rebuild or not so_path.is_file() or so_path.stat().st_mtime < src_mtime
+                return so_path, needs
+        except OSError:
+            continue
+    raise PermissionError(f"Neither {csrc_dir} nor fallback cache directories are writable for libvelta.so")
+
+
 def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
     csrc_dir = Path(__file__).resolve().parent / "csrc"
-    so_path, cpp_path, h_path = csrc_dir / "libvelta.so", csrc_dir / "libvelta.cpp", csrc_dir / "velta.h"
+    cpp_path, h_path = csrc_dir / "libvelta.cpp", csrc_dir / "velta.h"
     if not cpp_path.is_file() or not h_path.is_file():
         raise FileNotFoundError(f"libvelta sources not found under {csrc_dir}")
 
-    needs_build = rebuild or not so_path.is_file()
-    if not needs_build:
-        so_mtime = so_path.stat().st_mtime
-        needs_build = cpp_path.stat().st_mtime > so_mtime or h_path.stat().st_mtime > so_mtime
+    src_mtime = max(cpp_path.stat().st_mtime, h_path.stat().st_mtime)
+    so_path, needs_build = _select_so_path(csrc_dir, src_mtime, rebuild)
 
     if needs_build:
-        cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
-        if not cxx:
+        cxx_raw = os.environ.get("CXX")
+        if cxx_raw:
+            cxx_cmd = shlex.split(cxx_raw)
+        else:
+            found = shutil.which("g++") or shutil.which("clang++")
+            cxx_cmd = [found] if found else []
+        if not cxx_cmd:
             raise RuntimeError("No C++17 compiler found (set CXX or install g++/clang++)")
-        tmp_so = csrc_dir / f".libvelta.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.so"
+        tmp_so = so_path.parent / f".libvelta.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.so"
         cmd = [
-            cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+            *cxx_cmd, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-o", str(tmp_so), str(cpp_path),
         ]
         try:
@@ -319,6 +348,14 @@ class NativeBackend(VeltaBackend):
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_read_dram")
         return bytes(buf)
+
+    def set_timeout_ms(self, timeout_ms: int) -> None:
+        if timeout_ms < 0 or timeout_ms > 0xFFFFFFFF:
+            raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
+        lib, ctx = self._require_open()
+        rc = lib.velta_set_timeout_ms(ctx, int(timeout_ms))
+        if rc != _VELTA_OK:
+            _raise_for_status(lib, ctx, rc, "velta_set_timeout_ms")
 
     def load_program(self, program: bytes) -> None:
         lib, ctx = self._require_open()

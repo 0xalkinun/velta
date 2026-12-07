@@ -164,10 +164,14 @@ def test_sim_full_real_transformer_layer_bit_exact() -> None:
         w_dram[k] = (addr, len(raw))
 
     # Small norms, RoPE table, and scale placed in DRAM and DMA-loaded into SRAM
-    norm1_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm1_dram, weights["input_layernorm.weight"])
-    norm2_dram = alloc_dram_bytes(d * 2); sim.dram_write_bf16(norm2_dram, weights["post_attention_layernorm.weight"])
-    rope_dram = alloc_dram_bytes(rope_cs.size * 2); sim.dram_write_bf16(rope_dram, rope_cs)
-    scale_dram = alloc_dram_bytes(2); sim.dram_write_bf16(scale_dram, inv_sqrt_hd)
+    norm1_dram = alloc_dram_bytes(d * 2)
+    sim.dram_write_bf16(norm1_dram, weights["input_layernorm.weight"])
+    norm2_dram = alloc_dram_bytes(d * 2)
+    sim.dram_write_bf16(norm2_dram, weights["post_attention_layernorm.weight"])
+    rope_dram = alloc_dram_bytes(rope_cs.size * 2)
+    sim.dram_write_bf16(rope_dram, rope_cs)
+    scale_dram = alloc_dram_bytes(2)
+    sim.dram_write_bf16(scale_dram, inv_sqrt_hd)
 
     # --- Static SRAM scratchpad map ---
     S_X      = 0x00000
@@ -452,7 +456,8 @@ def test_compile_yolo_conv2d_and_dit_adaln_bit_exact() -> None:
 
     # Golden Conv2D reference
     k_raw = 3 * 3 * 4
-    w_2d = np.zeros((16, 64), dtype=np.float32); w_2d[:, :k_raw] = w_conv.reshape(16, k_raw)
+    w_2d = np.zeros((16, 64), dtype=np.float32)
+    w_2d[:, :k_raw] = w_conv.reshape(16, k_raw)
     w_q = quantize(w_2d, "mx8")
     im2col = np.zeros((oh * ow, 64), dtype=np.float32)
     for oy in range(oh):
@@ -772,8 +777,9 @@ def test_scheduler_emit_loop_bit_exact_and_guards() -> None:
     assert r_unroll.bank_conflicts == 0 and r_loop.bank_conflicts == 0
     assert np.array_equal(y_loop, y_unroll), "emit_loop output differs from unrolled on SimBackend"
 
-    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-    if axi_bin.is_file():
+    axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+    axi_bin = Path(axi_env) if axi_env else None
+    if axi_bin is not None and axi_bin.is_file():
         vb = VerilatorAXIBackend(axi_bin, dram_mb=2, cfg=FPGA_DDR4_CFG)
         y_rtl, r_rtl = _run_on(vb)
         assert r_rtl.tag == "[verilator-axi4]" and r_rtl.bank_conflicts == 0
@@ -972,8 +978,9 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     except MemoryError:
         pass
 
-    axi_bin = ROOT.parent / "velta-rtl" / "obj_dir" / "Vvelta_axi_top"
-    has_rtl = axi_bin.is_file()
+    axi_env = os.environ.get("VELTA_VERILATOR_BIN")
+    axi_bin = Path(axi_env) if axi_env else None
+    has_rtl = axi_bin is not None and axi_bin.is_file()
 
     # 3a. End-to-end 3-pass compile_graph: RMSNorm + SwiGLU + Residual (SmolLM-135M layer-0 MLP)
     if smol_store is not None:
@@ -1026,8 +1033,10 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
 
     if has_rtl:
         cg_mlp_rtl = compile_graph(g_mlp, cfg=RTL_EXACT_CFG, linear_fmt="mx4")
-        be_ms = SimBackend(dram_mb=64, cfg=RTL_EXACT_CFG); cg_mlp_rtl.load_into(be_ms)
-        be_mr = VerilatorAXIBackend(axi_bin, dram_mb=64, cfg=RTL_EXACT_CFG); cg_mlp_rtl.load_into(be_mr)
+        be_ms = SimBackend(dram_mb=64, cfg=RTL_EXACT_CFG)
+        cg_mlp_rtl.load_into(be_ms)
+        be_mr = VerilatorAXIBackend(axi_bin, dram_mb=64, cfg=RTL_EXACT_CFG)
+        cg_mlp_rtl.load_into(be_mr)
         oms, _ = cg_mlp_rtl.execute(be_ms, {"x": x_mlp})
         omr, rmr = cg_mlp_rtl.execute(be_mr, {"x": x_mlp})
         assert np.array_equal(oms[gy], omr[gy]) and rmr.bank_conflicts == 0
@@ -1043,14 +1052,16 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     cg_v = compile_graph(gv, cfg=RTL_EXACT_CFG, linear_fmt="mx8", n_tile=64, k_tile=64)
     assert [n.op for n in cg_v.fused_graph.nodes] == ["fused_linear_act", "pool"]
     assert cg_v.bank_proof.verified
-    be_vs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_v.load_into(be_vs)
+    be_vs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_v.load_into(be_vs)
     ov_s, _ = cg_v.execute(be_vs, {"patches": x_v})
     mm_v = matmul_golden(bf16_round(x_v), quantize(w_v, "mx8"), out_bf16=True)
     gelu_v = bf16_round(0.5 * mm_v * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (mm_v + 0.044715 * (mm_v ** 3)))))
     pool_ref = bf16_round(np.mean(gelu_v.reshape(8, 2, 32, 2), axis=(1, 3)))
     assert np.array_equal(ov_s[vp], pool_ref)
     if has_rtl:
-        be_vr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_v.load_into(be_vr)
+        be_vr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_v.load_into(be_vr)
         ov_r, rv_r = cg_v.execute(be_vr, {"patches": x_v})
         assert np.array_equal(ov_s[vp], ov_r[vp]) and rv_r.bank_conflicts == 0
 
@@ -1064,7 +1075,8 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     gc.mark_output(cr)
     cg_c = compile_graph(gc, cfg=RTL_EXACT_CFG, linear_fmt="mx8")
     assert cg_c.bank_proof.verified
-    be_cs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_c.load_into(be_cs)
+    be_cs = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_c.load_into(be_cs)
     oc_s, _ = cg_c.execute(be_cs, {"img": x_c})
     x_cbf = bf16_round(x_c)
     patches_c = np.zeros((16, 96), dtype=np.float32)
@@ -1076,7 +1088,8 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     conv_ref = np.maximum(matmul_golden(patches_c, quantize(w_c2d, "mx8"), out_bf16=True), np.float32(0.0)).reshape(4, 4, 16)
     assert np.array_equal(oc_s[cr], conv_ref)
     if has_rtl:
-        be_cr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_c.load_into(be_cr)
+        be_cr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_c.load_into(be_cr)
         oc_r, rc_r = cg_c.execute(be_cr, {"img": x_c})
         assert np.array_equal(oc_s[cr], oc_r[cr]) and rc_r.bank_conflicts == 0
 
@@ -1094,7 +1107,8 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     gs.mark_output(sh)
     cg_s = compile_graph(gs, cfg=RTL_EXACT_CFG)
     assert cg_s.bank_proof.verified
-    be_ss = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_s.load_into(be_ss)
+    be_ss = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_s.load_into(be_ss)
     os_s, _ = cg_s.execute(be_ss, {"params": p_in})
     p_bf = bf16_round(p_in)
     h1_ref = (p_bf[1] * h0 + p_bf[2] * p_bf[0]).astype(np.float32)
@@ -1106,7 +1120,8 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     y2_ref = bf16_round(np.sum(win_ref * w_conv_ref, axis=1))
     assert np.array_equal(os_s[sh], h1_ref) and np.array_equal(os_s[sy2], y2_ref)
     if has_rtl:
-        be_sr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_s.load_into(be_sr)
+        be_sr = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_s.load_into(be_sr)
         os_r, rs_r = cg_s.execute(be_sr, {"params": p_in})
         assert np.array_equal(os_s[sy2], os_r[sy2]) and np.array_equal(os_s[sh], os_r[sh]) and rs_r.bank_conflicts == 0
 
@@ -1124,15 +1139,17 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     g_64k.mark_output(r_64k)
     cg_64k = compile_graph(g_64k, cfg=RTL_EXACT_CFG)
     assert cg_64k.bank_proof.verified
-    be_64s = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_64k.load_into(be_64s)
+    be_64s = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_64k.load_into(be_64s)
     o64_s, _ = cg_64k.execute(be_64s, {"x": x_64k})
     assert np.array_equal(o64_s[r_64k], np.maximum(bf16_round(x_64k), np.float32(0.0)))
     if has_rtl:
-        be_64r = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_64k.load_into(be_64r)
+        be_64r = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_64k.load_into(be_64r)
         o64_r, r64_r = cg_64k.execute(be_64r, {"x": x_64k})
         assert np.array_equal(o64_s[r_64k], o64_r[r_64k]) and r64_r.bank_conflicts == 0
 
-    # 4b. velta_sram.sv 256-bit compute-read last-16B bank spill catch + Pass 2 64B guard tail
+    # 4b. Hardware 256-bit compute-read last-16B bank spill catch + Pass 2 64B guard tail
     pr_spill = verify_program_zero_bank_conflicts([
         Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=1024),
         Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=0, src0=4 * bank - 16, dim0=1, dim1=8),
@@ -1177,7 +1194,7 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     ], EDGE_LPDDR5X_CFG)
     assert not pr_d5.verified and any(v.kind == "invalid_loop" for v in pr_d5.conflicts)
 
-    # 4d. MATMUL_MX4 n=1, k=16 per-row ceil catch (velta_mac.sv reads 17B block on bank 4)
+    # 4d. MATMUL_MX4 n=1, k=16 per-row ceil catch (MAC reads 17B block on bank 4)
     pr_ceil = verify_program_zero_bank_conflicts([
         Inst(op=Op.DMA_LOAD, slot=0, sram_addr=4 * bank, dram_addr=0, size=64),
         Inst(op=Op.MATMUL_MX4, dst=0, src0=0, src1=4 * bank, dim0=1, dim1=1, dim2=16),
@@ -1207,11 +1224,13 @@ def test_three_pass_compiler_and_static_bank_proof() -> None:
     cg_pa = compile_graph(g_pa, cfg=RTL_EXACT_CFG)
     assert cg_pa.bank_proof.verified
     q_pa = rng.standard_normal((1, 64)).astype(np.float32) * 0.3
-    be_pas = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG); cg_pa.load_into(be_pas)
+    be_pas = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
+    cg_pa.load_into(be_pas)
     opa_s, _ = cg_pa.execute(be_pas, {"q": q_pa})
     assert np.array_equal(opa_s[pa_idx_cp], np.array([4, 1, 12, 0, 7, 15, 3, 9], dtype=np.uint32))
     if has_rtl:
-        be_par = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG); cg_pa.load_into(be_par)
+        be_par = VerilatorAXIBackend(axi_bin, dram_mb=32, cfg=RTL_EXACT_CFG)
+        cg_pa.load_into(be_par)
         opa_r, rpa_r = cg_pa.execute(be_par, {"q": q_pa})
         assert np.array_equal(opa_s[pa_out], opa_r[pa_out]) and np.array_equal(opa_s[pa_idx_cp], opa_r[pa_idx_cp])
         assert rpa_r.bank_conflicts == 0

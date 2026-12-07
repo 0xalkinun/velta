@@ -8,6 +8,7 @@ with lazy per-tensor loading so inspecting a single layer of a 4B+ model takes m
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import struct
 from typing import Any, BinaryIO, Literal, overload
@@ -31,7 +32,13 @@ def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) ->
     if p.exists():
         return p
     slug = "models--" + raw.replace("/", "--")
-    snaps = Path.home() / ".cache" / "huggingface" / "hub" / slug / "snapshots"
+    if os.environ.get("HF_HUB_CACHE"):
+        hub_root = Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    elif os.environ.get("HF_HOME"):
+        hub_root = Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    else:
+        hub_root = Path.home() / ".cache" / "huggingface" / "hub"
+    snaps = hub_root / slug / "snapshots"
     if snaps.is_dir():
         dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
         if dirs:
@@ -157,8 +164,12 @@ def _gguf_nbytes(ggml_type: int, numel: int) -> int:
     if ggml_type in (_GGUF_TYPE_F16, _GGUF_TYPE_BF16):
         return numel * 2
     if ggml_type == _GGUF_TYPE_Q4_0:
+        if numel % 32 != 0:
+            raise ValueError(f"GGUF Q4_0 numel ({numel}) must be divisible by 32")
         return (numel // 32) * 18
     if ggml_type == _GGUF_TYPE_Q8_0:
+        if numel % 32 != 0:
+            raise ValueError(f"GGUF Q8_0 numel ({numel}) must be divisible by 32")
         return (numel // 32) * 34
     raise ValueError(f"Unsupported GGUF tensor type: {ggml_type}")
 
@@ -197,6 +208,8 @@ class GGUFStore:
                 ggml_type, offset = struct.unpack("<IQ", f.read(12))
                 tensors[name] = (shape, ggml_type, offset)
             align = int(metadata.get("general.alignment", 32))
+            if align <= 0:
+                raise ValueError(f"Invalid GGUF general.alignment: {align} (must be > 0)")
             pos = f.tell()
             data_offset = ((pos + align - 1) // align) * align
         return cls(p, metadata, tensors, data_offset)
