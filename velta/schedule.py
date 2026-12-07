@@ -9,11 +9,14 @@ import numpy as np
 from velta.isa import (
     FMT_TO_CODE,
     Inst,
+    MM_ACCUMULATE,
     MM_OUT_FP32,
     MM_SUBFMT_ALT,
     MM_TRANSPOSE_B,
     Op,
     ReduceOp,
+    VEC_DST_FP32,
+    VEC_SRC0_FP32,
     VecOp,
     wait_comp,
     wait_dma,
@@ -568,3 +571,384 @@ def emit_tiled_flash_attention(
             ])
         prog.append(wait_comp())
         prog.append(wait_dma((1 << 2) | (1 << 3)))
+
+
+@dataclass(frozen=True)
+class FlashAttnPrefillSRAM:
+    """Bank-separated SRAM layout for batched B_q x B_kv tiled prefill FlashAttention."""
+
+    b_q: int
+    b_kv: int
+    hd: int
+    consts: int
+    ones: int
+    zeros: int
+    neginf: int
+    rms_x_tmpl: int
+    rms_w: int
+    q_tile: int
+    o_acc: int
+    o_bf16: int
+    scores: int
+    mmat: int
+    m_cur: int
+    m_tile: int
+    m_new: int
+    alpha: int
+    tmp: int
+    l_tile: int
+    l_fp32: int
+    l_bf16: int
+    rms_x: int
+    inv_l: int
+    kc_ping: int
+    vc_ping: int
+    kc_pong: int
+    vc_pong: int
+
+
+def flash_attn_prefill_tile_sizes(cfg: TileConfig, hd: int, max_sq: int, *, cursor: int = 0) -> tuple[int, int]:
+    """Pick (B_q, B_kv) so KV ping/pong fit strictly inside Banks 1..2 and scratch fits in Bank 0."""
+    if hd <= 0 or max_sq <= 0:
+        raise ValueError(f"hd and max_sq must be positive (got hd={hd}, max_sq={max_sq})")
+    bank = cfg.sram_bank_bytes
+    b_kv = min(64, max(16, (bank - 64) // (4 * hd)))
+    while b_kv > 1 and (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
+        b_kv = max(1, b_kv // 2)
+    if (_align(b_kv * hd * 2, 64) + b_kv * hd * 2) > bank - 64:
+        raise MemoryError(
+            f"Single prefill FlashAttention KV tile (B_kv={b_kv}, hd={hd}) exceeds SRAM bank guard {bank - 64}B"
+        )
+    b_q = min(max_sq, 32 if hd <= 128 else 16)
+    while b_q >= 1:
+        _, meta = build_flash_attn_prefill_consts(b_q, b_kv, hd)
+        need = _align(cursor, 64)
+        for sz in (
+            meta["nbytes"],
+            b_q * hd * 2,
+            b_q * hd * 4,
+            b_q * hd * 2,
+            b_q * b_kv * 2,
+            b_q * b_kv * 2,
+            b_q * 2,
+            b_q * 2,
+            b_q * 2,
+            b_q * 2,
+            b_q * 2,
+            b_q * 2,
+            b_q * 4,
+            b_q * 2,
+            b_q * 4 * 2,
+            b_q * 4 * 2,
+        ):
+            need = _align(need, 64) + sz
+        if _align(need, 64) <= bank - 64:
+            return b_q, b_kv
+        if b_q == 1:
+            break
+        b_q = max(1, b_q // 2)
+    raise MemoryError(f"Prefill FlashAttention Bank 0 scratch overflows {bank - 64}B for hd={hd}")
+
+
+def build_flash_attn_prefill_consts(b_q: int, b_kv: int, hd: int) -> tuple[np.ndarray, dict[str, int]]:
+    """Build packed BF16 constant table for batched B_q x B_kv prefill FlashAttention."""
+    if b_q <= 0 or b_kv <= 0 or hd <= 0:
+        raise ValueError(f"b_q, b_kv, hd must be positive (got b_q={b_q}, b_kv={b_kv}, hd={hd})")
+    n_ones = max(b_kv, hd, b_q)
+    n_zeros = max(hd, b_q, 2)
+    ones = np.ones((n_ones,), dtype=np.float32)
+    zeros = np.zeros((n_zeros,), dtype=np.float32)
+    neginf = np.full((b_kv,), -1e30, dtype=np.float32)
+    rms_row = np.array([2.0**-16, 0.0, 0.0, 0.0], dtype=np.float32)
+    rms_x_tmpl = np.tile(rms_row, b_q)
+    rms_w = np.array([32768.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    packed = np.concatenate([ones, zeros, neginf, rms_x_tmpl, rms_w])
+    off_z = n_ones * 2
+    off_ni = off_z + n_zeros * 2
+    off_rx = off_ni + b_kv * 2
+    off_rw = off_rx + b_q * 4 * 2
+    offsets = {
+        "ones": 0,
+        "zeros": off_z,
+        "neginf": off_ni,
+        "rms_x_tmpl": off_rx,
+        "rms_w": off_rw,
+        "nbytes": int(packed.size * 2),
+    }
+    return packed, offsets
+
+
+def alloc_flash_attn_prefill_sram(
+    sram: SRAMPlan,
+    cfg: TileConfig,
+    *,
+    hd: int,
+    max_sq: int,
+    b_q: int | None = None,
+    b_kv: int | None = None,
+) -> FlashAttnPrefillSRAM:
+    """Allocate Bank 0 prefill FlashAttention scratch/consts and Bank 1/2 KV ping-pong tiles."""
+    bank = cfg.sram_bank_bytes
+    if b_q is None or b_kv is None:
+        auto_bq, auto_bkv = flash_attn_prefill_tile_sizes(cfg, hd, max_sq, cursor=sram._cursor)
+        b_q_eff = auto_bq if b_q is None else b_q
+        b_kv_eff = auto_bkv if b_kv is None else b_kv
+    else:
+        b_q_eff, b_kv_eff = b_q, b_kv
+    _, meta = build_flash_attn_prefill_consts(b_q_eff, b_kv_eff, hd)
+
+    s_consts = sram.alloc(meta["nbytes"])
+    s_q_tile = sram.alloc(b_q_eff * hd * 2)
+    s_o_acc = sram.alloc(b_q_eff * hd * 4)
+    s_o_bf16 = sram.alloc(b_q_eff * hd * 2)
+    s_scores = sram.alloc(b_q_eff * b_kv_eff * 2)
+    s_mmat = sram.alloc(b_q_eff * b_kv_eff * 2)
+    s_m_cur = sram.alloc(b_q_eff * 2)
+    s_m_tile = sram.alloc(b_q_eff * 2)
+    s_m_new = sram.alloc(b_q_eff * 2)
+    s_alpha = sram.alloc(b_q_eff * 2)
+    s_tmp = sram.alloc(b_q_eff * 2)
+    s_l_tile = sram.alloc(b_q_eff * 2)
+    s_l_fp32 = sram.alloc(b_q_eff * 4)
+    s_l_bf16 = sram.alloc(b_q_eff * 2)
+    s_rms_x = sram.alloc(b_q_eff * 4 * 2)
+    s_inv_l = sram.alloc(b_q_eff * 4 * 2)
+    if _align(sram._cursor, 64) > bank - 64:
+        raise MemoryError(f"Prefill FlashAttention Bank 0 overflow: {sram._cursor} > {bank - 64}")
+
+    tile_bytes = b_kv_eff * hd * 2
+    kc_ping = bank
+    vc_ping_al = _align(kc_ping + tile_bytes, 64)
+    vc_ping = vc_ping_al if vc_ping_al + tile_bytes <= 2 * bank - 64 else (kc_ping + tile_bytes)
+    kc_pong = 2 * bank
+    vc_pong_al = _align(kc_pong + tile_bytes, 64)
+    vc_pong = vc_pong_al if vc_pong_al + tile_bytes <= 3 * bank - 64 else (kc_pong + tile_bytes)
+    if vc_ping + tile_bytes > 2 * bank - 64 or vc_pong + tile_bytes > 3 * bank - 64:
+        raise MemoryError(f"Prefill FlashAttention KV tile ({tile_bytes}B x 2) overflows bank guard ({bank - 64}B)")
+
+    return FlashAttnPrefillSRAM(
+        b_q=b_q_eff,
+        b_kv=b_kv_eff,
+        hd=hd,
+        consts=s_consts,
+        ones=s_consts + meta["ones"],
+        zeros=s_consts + meta["zeros"],
+        neginf=s_consts + meta["neginf"],
+        rms_x_tmpl=s_consts + meta["rms_x_tmpl"],
+        rms_w=s_consts + meta["rms_w"],
+        q_tile=s_q_tile,
+        o_acc=s_o_acc,
+        o_bf16=s_o_bf16,
+        scores=s_scores,
+        mmat=s_mmat,
+        m_cur=s_m_cur,
+        m_tile=s_m_tile,
+        m_new=s_m_new,
+        alpha=s_alpha,
+        tmp=s_tmp,
+        l_tile=s_l_tile,
+        l_fp32=s_l_fp32,
+        l_bf16=s_l_bf16,
+        rms_x=s_rms_x,
+        inv_l=s_inv_l,
+        kc_ping=kc_ping,
+        vc_ping=vc_ping,
+        kc_pong=kc_pong,
+        vc_pong=vc_pong,
+    )
+
+
+def emit_tiled_flash_attention_prefill(
+    prog: list[Inst],
+    *,
+    fa: FlashAttnPrefillSRAM,
+    q_dram: int,
+    k_dram: int,
+    v_dram: int,
+    o_dram: int | None,
+    s_o: int | None,
+    s_scale: int,
+    n_h: int,
+    n_kv: int,
+    sq: int,
+    sk: int,
+    hd: int,
+    causal: bool = True,
+) -> None:
+    """Emit bank-separated B_q x B_kv online-softmax tiled prefill FlashAttention.
+
+    Zero O(S^2) SRAM score/mask materialization; Q/K/V/O stream from/to DRAM while
+    Bank 0 holds O(B_q * (hd + B_kv)) scratch and Banks 1..2 ping-pong K/V tiles.
+    """
+    if n_kv <= 0 or n_h <= 0 or n_h % n_kv != 0 or sq <= 0 or sk <= 0 or hd <= 0:
+        raise ValueError(f"Invalid prefill FlashAttention dims: n_h={n_h}, n_kv={n_kv}, sq={sq}, sk={sk}, hd={hd}")
+    if (o_dram is None) == (s_o is None):
+        raise ValueError("Exactly one of o_dram or s_o must be provided")
+    if hd > fa.hd:
+        raise ValueError(f"Prefill FlashAttention hd={hd} exceeds allocated fa.hd={fa.hd}")
+
+    group = n_h // n_kv
+    b_q, b_kv = fa.b_q, fa.b_kv
+    bf16_fmt = int(FMT_TO_CODE["bf16"])
+    kv_banks = ((2, fa.kc_ping, fa.vc_ping), (3, fa.kc_pong, fa.vc_pong))
+
+    for h in range(n_h):
+        kvh = h // group
+        q_head_dram = q_dram + h * sq * hd * 2
+        k_head_dram = k_dram + kvh * sk * hd * 2
+        v_head_dram = v_dram + kvh * sk * hd * 2
+        o_head_dram = (o_dram + h * sq * hd * 2) if o_dram is not None else None
+        o_head_sram = (s_o + h * sq * hd * 2) if s_o is not None else None
+
+        for q0 in range(0, sq, b_q):
+            q_t = min(b_q, sq - q0)
+            kv_end = min(sk, q0 + q_t) if causal else sk
+            n_tiles = (kv_end + b_kv - 1) // b_kv
+            b0 = min(b_kv, kv_end)
+
+            # Load Q_tile into Bank 0 and prefetch KV tile 0 into Bank 1 on slot 2
+            prog.extend([
+                Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.q_tile, dram_addr=q_head_dram + q0 * hd * 2, size=q_t * hd * 2),
+                Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.kc_ping, dram_addr=k_head_dram, size=b0 * hd * 2),
+                Inst(op=Op.DMA_LOAD, slot=2, fmt=bf16_fmt, sram_addr=fa.vc_ping, dram_addr=v_head_dram, size=b0 * hd * 2),
+                wait_dma(1 << 2),
+            ])
+            o_dst = fa.o_bf16 if o_head_dram is not None else (o_head_sram + q0 * hd * 2)
+
+            if n_tiles == 1:
+                b_t = b0
+                prog.extend([
+                    Inst(op=Op.MATMUL_BF16, dst=fa.scores, src0=fa.q_tile, src1=fa.kc_ping, dim0=q_t, dim1=b_t, dim2=hd),
+                    wait_comp(),
+                    Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=fa.scores, src0=fa.scores, src1=s_scale, dim0=q_t, dim1=b_t),
+                ])
+                if causal:
+                    for r in range(q_t):
+                        valid = max(0, min(b_t, q0 + r + 1))
+                        if valid < b_t:
+                            off = (r * b_t + valid) * 2
+                            prog.append(
+                                Inst(
+                                    op=Op.VEC_ELEMWISE, subop=VecOp.COPY,
+                                    dst=fa.scores + off, src0=fa.neginf,
+                                    dim0=1, dim1=b_t - valid,
+                                )
+                            )
+                prog.extend([
+                    Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SOFTMAX, dst=fa.scores, src0=fa.scores, dim0=q_t, dim1=b_t),
+                    wait_comp(),
+                    Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B, dst=o_dst, src0=fa.scores, src1=fa.vc_ping, dim0=q_t, dim1=hd, dim2=b_t),
+                    wait_comp(),
+                ])
+                if o_head_dram is not None:
+                    prog.extend([
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=fa.o_bf16, dram_addr=o_head_dram + q0 * hd * 2, size=q_t * hd * 2),
+                        wait_dma(1 << 2),
+                    ])
+                continue
+
+            for ti in range(n_tiles):
+                cur_slot, cur_kc, cur_vc = kv_banks[ti & 1]
+                t0 = ti * b_kv
+                b_t = min(b_kv, kv_end - t0)
+                if ti > 0:
+                    prog.append(wait_dma(1 << cur_slot))
+                if ti + 1 < n_tiles:
+                    nxt_slot, nxt_kc, nxt_vc = kv_banks[(ti + 1) & 1]
+                    t1 = (ti + 1) * b_kv
+                    b_nxt = min(b_kv, kv_end - t1)
+                    prog.append(
+                        Inst(op=Op.DMA_LOAD, slot=nxt_slot, fmt=bf16_fmt, sram_addr=nxt_kc, dram_addr=k_head_dram + t1 * hd * 2, size=b_nxt * hd * 2)
+                    )
+                    prog.append(
+                        Inst(op=Op.DMA_LOAD, slot=nxt_slot, fmt=bf16_fmt, sram_addr=nxt_vc, dram_addr=v_head_dram + t1 * hd * 2, size=b_nxt * hd * 2)
+                    )
+
+                prog.extend([
+                    Inst(op=Op.MATMUL_BF16, dst=fa.scores, src0=fa.q_tile, src1=cur_kc, dim0=q_t, dim1=b_t, dim2=hd),
+                    wait_comp(),
+                    Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, dst=fa.scores, src0=fa.scores, src1=s_scale, dim0=q_t, dim1=b_t),
+                ])
+                if causal and t0 + b_t > q0:
+                    for r in range(q_t):
+                        valid = max(0, min(b_t, (q0 + r + 1) - t0))
+                        if valid < b_t:
+                            off = (r * b_t + valid) * 2
+                            prog.append(
+                                Inst(
+                                    op=Op.VEC_ELEMWISE, subop=VecOp.COPY,
+                                    dst=fa.scores + off, src0=fa.neginf,
+                                    dim0=1, dim1=b_t - valid,
+                                )
+                            )
+
+                if ti == 0:
+                    prog.extend([
+                        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.MAX, dst=fa.m_cur, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        wait_comp(),
+                        Inst(op=Op.MATMUL_BF16, dst=fa.mmat, src0=fa.m_cur, src1=fa.ones, dim0=q_t, dim1=b_t, dim2=1),
+                        wait_comp(),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=fa.scores, src0=fa.scores, src1=fa.mmat, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.EXP, dst=fa.scores, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SUM, dst=fa.l_tile, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, flags=VEC_DST_FP32, dst=fa.l_fp32, src0=fa.l_tile, dim0=1, dim1=q_t),
+                        wait_comp(),
+                        Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B | MM_OUT_FP32, dst=fa.o_acc, src0=fa.scores, src1=cur_vc, dim0=q_t, dim1=hd, dim2=b_t),
+                        wait_comp(),
+                    ])
+                else:
+                    prog.extend([
+                        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.MAX, dst=fa.m_tile, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=fa.tmp, src0=fa.m_tile, src1=fa.m_cur, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.RELU, dst=fa.tmp, src0=fa.tmp, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, dst=fa.m_new, src0=fa.m_cur, src1=fa.tmp, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=fa.alpha, src0=fa.m_cur, src1=fa.m_new, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.EXP, dst=fa.alpha, src0=fa.alpha, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=fa.m_cur, src0=fa.m_new, dim0=1, dim1=q_t),
+                        wait_comp(),
+                        Inst(op=Op.MATMUL_BF16, dst=fa.mmat, src0=fa.m_cur, src1=fa.ones, dim0=q_t, dim1=b_t, dim2=1),
+                        wait_comp(),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.SUB, dst=fa.scores, src0=fa.scores, src1=fa.mmat, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.EXP, dst=fa.scores, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_REDUCE, subop=ReduceOp.SUM, dst=fa.l_tile, src0=fa.scores, dim0=q_t, dim1=b_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.MUL, flags=VEC_SRC0_FP32 | VEC_DST_FP32, dst=fa.l_fp32, src0=fa.l_fp32, src1=fa.alpha, dim0=1, dim1=q_t),
+                        Inst(op=Op.VEC_ELEMWISE, subop=VecOp.ADD, flags=VEC_SRC0_FP32 | VEC_DST_FP32, dst=fa.l_fp32, src0=fa.l_fp32, src1=fa.l_tile, dim0=1, dim1=q_t),
+                    ])
+                    for r in range(q_t):
+                        prog.append(
+                            Inst(
+                                op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, flags=VEC_SRC0_FP32 | VEC_DST_FP32,
+                                dst=fa.o_acc + r * hd * 4, src0=fa.o_acc + r * hd * 4, src1=fa.alpha + r * 2,
+                                dim0=1, dim1=hd,
+                            )
+                        )
+                    prog.extend([
+                        wait_comp(),
+                        Inst(op=Op.MATMUL_BF16, flags=MM_TRANSPOSE_B | MM_ACCUMULATE | MM_OUT_FP32, dst=fa.o_acc, src0=fa.scores, src1=cur_vc, dim0=q_t, dim1=hd, dim2=b_t),
+                        wait_comp(),
+                    ])
+
+            # Finalize: inv_l = 1.0 / l_cur via batched RMSNORM trick, then O_bf16 = bf16(inv_l * o_acc)
+            prog.extend([
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, flags=VEC_SRC0_FP32, dst=fa.l_bf16, src0=fa.l_fp32, dim0=1, dim1=q_t),
+                Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=fa.rms_x, src0=fa.rms_x_tmpl, dim0=q_t, dim1=4),
+            ])
+            for r in range(q_t):
+                prog.append(
+                    Inst(op=Op.VEC_ELEMWISE, subop=VecOp.COPY, dst=fa.rms_x + r * 8 + 2, src0=fa.l_bf16 + r * 2, dim0=1, dim1=1)
+                )
+            prog.append(Inst(op=Op.VEC_REDUCE, subop=ReduceOp.RMSNORM, dst=fa.inv_l, src0=fa.rms_x, src1=fa.rms_w, dim0=q_t, dim1=4, dim2=8))
+            for r in range(q_t):
+                prog.append(
+                    Inst(
+                        op=Op.VEC_ELEMWISE, subop=VecOp.SCALE, flags=VEC_SRC0_FP32,
+                        dst=o_dst + r * hd * 2, src0=fa.o_acc + r * hd * 4, src1=fa.inv_l + r * 8,
+                        dim0=1, dim1=hd,
+                    )
+                )
+            prog.append(wait_comp())
+            if o_head_dram is not None:
+                prog.extend([
+                    Inst(op=Op.DMA_STORE, slot=2, fmt=bf16_fmt, sram_addr=fa.o_bf16, dram_addr=o_head_dram + q0 * hd * 2, size=q_t * hd * 2),
+                    wait_dma(1 << 2),
+                ])

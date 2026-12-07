@@ -1173,8 +1173,215 @@ def test_torch_frontend_dynamic_gather_norms_and_core_ops() -> None:
             pass
 
 
+def test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc() -> None:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import velta
+    from velta.sim import RTL_EXACT_CFG
+
+    # 1a. S=512 causal GQA prefill FlashAttention in 1 MB RTL_EXACT_CFG SRAM (zero O(S^2) SRAM)
+    class _PrefillSDPA(nn.Module):
+        def __init__(self, causal: bool) -> None:
+            super().__init__()
+            self.causal = causal
+
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            return F.scaled_dot_product_attention(q, k, v, is_causal=self.causal, enable_gqa=True)
+
+    torch.manual_seed(2602)
+    q512 = torch.randn(1, 4, 512, 64) * 0.5
+    k512 = torch.randn(1, 2, 512, 64) * 0.5
+    v512 = torch.randn(1, 2, 512, 64) * 0.5
+    m_c512 = _PrefillSDPA(causal=True).eval()
+    with torch.no_grad():
+        yr512 = m_c512(q512, k512, v512)
+    vm512 = velta.compile(m_c512, (q512, k512, v512), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv512 = vm512(q512, k512, v512)
+    assert any(n.op == "flash_attn" and n.attrs.get("prefill") for n in vm512.compiled.fused_graph.nodes)
+    assert vm512.bank_proof.verified and vm512.last_result is not None and vm512.last_result.bank_conflicts == 0
+    assert tuple(yv512.shape) == (1, 4, 512, 64)
+    cos512 = float(F.cosine_similarity(yv512.float().reshape(1, -1), yr512.float().reshape(1, -1)).item())
+    assert cos512 > 0.9999, f"S=512 causal FlashSDPA cos={cos512:.6f} <= 0.9999"
+
+    # 1b. Non-causal S=128 GQA + B=2 batched S=64 causal + SRAM-resident QKV->FlashSDPA->O Transformer
+    q128 = torch.randn(1, 4, 128, 64) * 0.5
+    k128 = torch.randn(1, 2, 128, 64) * 0.5
+    v128 = torch.randn(1, 2, 128, 64) * 0.5
+    m_nc128 = _PrefillSDPA(causal=False).eval()
+    with torch.no_grad():
+        yr128 = m_nc128(q128, k128, v128)
+    vm128 = velta.compile(m_nc128, (q128, k128, v128), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv128 = vm128(q128, k128, v128)
+    assert any(n.op == "flash_attn" and n.attrs.get("prefill") for n in vm128.compiled.fused_graph.nodes)
+    assert vm128.bank_proof.verified and vm128.last_result is not None and vm128.last_result.bank_conflicts == 0
+    cos128 = float(F.cosine_similarity(yv128.float().reshape(1, -1), yr128.float().reshape(1, -1)).item())
+    assert cos128 > 0.9999, f"S=128 non-causal FlashSDPA cos={cos128:.6f} <= 0.9999"
+
+    qb2 = torch.randn(2, 2, 64, 64) * 0.5
+    kb2 = torch.randn(2, 1, 64, 64) * 0.5
+    vb2 = torch.randn(2, 1, 64, 64) * 0.5
+    m_b2 = _PrefillSDPA(causal=True).eval()
+    with torch.no_grad():
+        yrb2 = m_b2(qb2, kb2, vb2)
+    vmb2 = velta.compile(m_b2, (qb2, kb2, vb2), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yvb2 = vmb2(qb2, kb2, vb2)
+    assert vm128.bank_proof.verified and vmb2.bank_proof.verified
+    assert vmb2.last_result is not None and vmb2.last_result.bank_conflicts == 0
+    cosb2 = float(F.cosine_similarity(yvb2.float().reshape(1, -1), yrb2.float().reshape(1, -1)).item())
+    assert cosb2 > 0.9999, f"B=2 S=64 FlashSDPA cos={cosb2:.6f} <= 0.9999"
+
+    class _PrefillAttnBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.qkv = nn.Linear(64, 192, bias=False)
+            self.o_proj = nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b, s, d = x.shape
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+            q = q.view(b, s, 2, 32).transpose(1, 2)
+            k = k.view(b, s, 2, 32).transpose(1, 2)
+            v = v.view(b, s, 2, 32).transpose(1, 2)
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return x + self.o_proj(a.transpose(1, 2).reshape(b, s, d))
+
+    m_blk = _PrefillAttnBlock().eval()
+    x_blk = torch.randn(1, 64, 64) * 0.3
+    with torch.no_grad():
+        yr_blk = m_blk(x_blk)
+    vm_blk = velta.compile(m_blk, (x_blk,), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_blk = vm_blk(x_blk)
+    assert any(n.op == "flash_attn" and n.attrs.get("prefill") for n in vm_blk.compiled.fused_graph.nodes)
+    assert vm_blk.bank_proof.verified and vm_blk.last_result is not None and vm_blk.last_result.bank_conflicts == 0
+    cos_blk = float(F.cosine_similarity(yv_blk.float().reshape(1, -1), yr_blk.float().reshape(1, -1)).item())
+    assert cos_blk > 0.999, f"SRAM QKV->FlashSDPA->O cos={cos_blk:.6f} <= 0.999"
+
+    # 2a. MobileNet / ConvNeXt inverted residual block: ZERO interior NCHW<->NHWC permutes (<= 2 total)
+    class _MobileNetBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expand = nn.Conv2d(16, 32, kernel_size=1, bias=False)
+            self.bn1 = nn.BatchNorm2d(32)
+            self.dw = nn.Conv2d(32, 32, kernel_size=3, padding=1, groups=32, bias=True)
+            self.bn2 = nn.BatchNorm2d(32)
+            self.project = nn.Conv2d(32, 16, kernel_size=1, bias=False)
+            self.bn3 = nn.BatchNorm2d(16)
+            self.gamma = nn.Parameter(torch.randn(1, 16, 1, 1) * 0.2 + 1.0)
+            for bn in (self.bn1, self.bn2, self.bn3):
+                c = bn.num_features
+                bn.running_mean.copy_(torch.randn(c) * 0.3)
+                bn.running_var.copy_(torch.rand(c) * 1.2 + 0.3)
+                bn.weight.data.copy_(torch.randn(c) * 0.2 + 1.0)
+                bn.bias.data.copy_(torch.randn(c) * 0.1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.silu(self.bn1(self.expand(x)))
+            h = F.silu(self.bn2(self.dw(h)))
+            h = self.bn3(self.project(h))
+            return x + h * self.gamma
+
+    m_mob = _MobileNetBlock().eval()
+    x_mob = torch.randn(1, 16, 8, 8) * 0.5
+    with torch.no_grad():
+        yr_mob = m_mob(x_mob)
+    vm_mob = velta.compile(m_mob, (x_mob,), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_mob = vm_mob(x_mob)
+    n_trans = sum(1 for n in vm_mob.compiled.fused_graph.nodes if n.op == "copy" and n.attrs.get("mode") == "transpose")
+    assert n_trans <= 2, f"Expected <= 2 transpose nodes (entry/exit only) in MobileNet block, got {n_trans}"
+    assert vm_mob.bank_proof.verified and vm_mob.last_result is not None and vm_mob.last_result.bank_conflicts == 0
+    cos_mob = float(F.cosine_similarity(yv_mob.float().reshape(1, -1), yr_mob.float().reshape(1, -1)).item())
+    assert cos_mob > 0.9999, f"MobileNet block cos={cos_mob:.6f} <= 0.9999"
+
+    # 2b. Stride=2 depthwise conv2d + spatial F.pad in NHWC + groups=4 grouped conv2d (B=2)
+    class _GroupedStrideConv(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dw_s2 = nn.Conv2d(16, 16, kernel_size=3, stride=2, padding=1, groups=16, bias=True)
+            self.grp = nn.Conv2d(16, 24, kernel_size=3, stride=1, padding=0, groups=4, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = F.relu(self.dw_s2(x))
+            h = F.pad(h, (1, 1, 1, 1), mode="constant", value=0.0)
+            return self.grp(h)
+
+    m_grp = _GroupedStrideConv().eval()
+    x_grp = torch.randn(2, 16, 8, 8) * 0.5
+    with torch.no_grad():
+        yr_grp = m_grp(x_grp)
+    vm_grp = velta.compile(m_grp, (x_grp,), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_grp = vm_grp(x_grp)
+    n_trans_grp = sum(1 for n in vm_grp.compiled.fused_graph.nodes if n.op == "copy" and n.attrs.get("mode") == "transpose")
+    assert n_trans_grp <= 2, f"Expected <= 2 transpose nodes in grouped/strided DW conv, got {n_trans_grp}"
+    assert vm_grp.bank_proof.verified and vm_grp.last_result is not None and vm_grp.last_result.bank_conflicts == 0
+    cos_grp = float(F.cosine_similarity(yv_grp.float().reshape(1, -1), yr_grp.float().reshape(1, -1)).item())
+    assert cos_grp > 0.9999, f"Grouped+strided DW conv cos={cos_grp:.6f} <= 0.9999"
+
+    # 3a. Stacked 2-layer S=1024 prefill SDPA (tests view alias DRAM sharing for dram_only_outputs in 1 MB SRAM)
+    class _StackedSDPA1024(nn.Module):
+        def forward(
+            self, q: torch.Tensor, k1: torch.Tensor, v1: torch.Tensor, k2: torch.Tensor, v2: torch.Tensor
+        ) -> torch.Tensor:
+            h = F.scaled_dot_product_attention(q, k1, v1, is_causal=True, enable_gqa=True)
+            return F.scaled_dot_product_attention(h, k2, v2, is_causal=True, enable_gqa=True)
+
+    q1k = torch.randn(1, 2, 1024, 64) * 0.5
+    k1k_a = torch.randn(1, 1, 1024, 64) * 0.5
+    v1k_a = torch.randn(1, 1, 1024, 64) * 0.5
+    k1k_b = torch.randn(1, 1, 1024, 64) * 0.5
+    v1k_b = torch.randn(1, 1, 1024, 64) * 0.5
+    m_st = _StackedSDPA1024().eval()
+    with torch.no_grad():
+        yr_st = m_st(q1k, k1k_a, v1k_a, k1k_b, v1k_b)
+    vm_st = velta.compile(m_st, (q1k, k1k_a, v1k_a, k1k_b, v1k_b), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_st = vm_st(q1k, k1k_a, v1k_a, k1k_b, v1k_b)
+    assert vm_st.bank_proof.verified and vm_st.last_result is not None and vm_st.last_result.bank_conflicts == 0
+    cos_st = float(F.cosine_similarity(yv_st.float().reshape(1, -1), yr_st.float().reshape(1, -1)).item())
+    assert cos_st > 0.9999, f"Stacked 2-layer S=1024 FlashSDPA cos={cos_st:.6f} <= 0.9999"
+
+    # 3b. Causal mask leakage probe: huge future logits (+16000) must NOT leak into row 0
+    q_lk = torch.zeros(1, 1, 64, 64)
+    k_lk = torch.zeros(1, 1, 64, 64)
+    v_lk = torch.zeros(1, 1, 64, 64)
+    q_lk[0, 0, 0, 0] = 400.0
+    k_lk[0, 0, 1:, 0] = 320.0
+    v_lk[0, 0, 0, :] = 1.5
+    v_lk[0, 0, 1:, :] = -9.0
+    m_lk = _PrefillSDPA(causal=True).eval()
+    with torch.no_grad():
+        yr_lk = m_lk(q_lk, k_lk, v_lk)
+    vm_lk = velta.compile(m_lk, (q_lk, k_lk, v_lk), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_lk = vm_lk(q_lk, k_lk, v_lk)
+    assert vm_lk.bank_proof.verified and vm_lk.last_result is not None and vm_lk.last_result.bank_conflicts == 0
+    assert torch.allclose(yv_lk[0, 0, 0], yr_lk[0, 0, 0], atol=1e-2), f"Causal leak on row 0: got {yv_lk[0, 0, 0, :4]}"
+
+    # 3c. NHWC >4D static-scalar rank promotion followed by 5D cat
+    class _NHWCRank5(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(8, 8, kernel_size=3, padding=1)
+            self.register_buffer("sc5", torch.full((1, 1, 1, 1, 1), 2.0))
+
+        def forward(self, x: torch.Tensor, other5: torch.Tensor) -> torch.Tensor:
+            y5 = self.conv(x) * self.sc5
+            return torch.cat([y5, other5], dim=0)
+
+    m_r5 = _NHWCRank5().eval()
+    x_r5 = torch.randn(1, 8, 4, 4) * 0.5
+    o_r5 = torch.randn(1, 1, 8, 4, 4) * 0.5
+    with torch.no_grad():
+        yr_r5 = m_r5(x_r5, o_r5)
+    vm_r5 = velta.compile(m_r5, (x_r5, o_r5), cfg=RTL_EXACT_CFG, linear_fmt="bf16")
+    yv_r5 = vm_r5(x_r5, o_r5)
+    assert tuple(yv_r5.shape) == (2, 1, 8, 4, 4)
+    assert vm_r5.bank_proof.verified and vm_r5.last_result is not None and vm_r5.last_result.bank_conflicts == 0
+    cos_r5 = float(F.cosine_similarity(yv_r5.float().reshape(1, -1), yr_r5.float().reshape(1, -1)).item())
+    assert cos_r5 > 0.9999, f"NHWC 5D rank promotion cos={cos_r5:.6f} <= 0.9999"
+
+
 TESTS = (
     test_torch_frontend_compile_and_backend,
     test_torch_frontend_architectures_and_quant,
     test_torch_frontend_dynamic_gather_norms_and_core_ops,
+    test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc,
 )

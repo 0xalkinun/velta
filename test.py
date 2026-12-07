@@ -28,6 +28,7 @@ _ORDER = (
     "test_dynamic_sram_spilling_dram_states_and_on_demand_consts",
     "test_tiled_matmul_conv2d_kn_streaming_and_gather", "test_torch_frontend_compile_and_backend",
     "test_torch_frontend_architectures_and_quant", "test_torch_frontend_dynamic_gather_norms_and_core_ops",
+    "test_torch_frontend_flash_sdpa_grouped_conv_and_nhwc",
     "test_velta_kernel_dsl",
     "test_native_libvelta_runtime", "test_profiler_sanitizer_and_verify_cli",
     "test_docs_snippets_runnable",

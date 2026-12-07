@@ -492,6 +492,35 @@ class IRGraph:
         return self._emit("flash_attn", (q, k_new, v_new, k_cache, v_cache), (n_heads, head_dim),
                           dtype="bf16", attrs=attrs, out_name=out_name)
 
+    def flash_attn_prefill(
+        self, q: str, k: str, v: str, *,
+        n_heads: int, n_kv_heads: int, head_dim: int,
+        causal: bool = True, scale: float | None = None, out_name: str | None = None,
+    ) -> str:
+        qs, ks, vs = self._spec(q), self._spec(k), self._spec(v)
+        if n_kv_heads <= 0 or n_heads <= 0 or n_heads % n_kv_heads != 0 or head_dim <= 0:
+            raise ValueError(f"Invalid flash_attn_prefill heads/dim: n_heads={n_heads}, n_kv_heads={n_kv_heads}, head_dim={head_dim}")
+        if len(qs.shape) != 3 or qs.shape[0] != n_heads or qs.shape[2] != head_dim or qs.shape[1] < 1:
+            raise ValueError(f"flash_attn_prefill q shape {qs.shape} != ({n_heads}, Sq>=1, {head_dim})")
+        if len(ks.shape) != 3 or ks.shape[0] != n_kv_heads or ks.shape[2] != head_dim or ks.shape[1] < 1:
+            raise ValueError(f"flash_attn_prefill k shape {ks.shape} != ({n_kv_heads}, Sk>=1, {head_dim})")
+        if vs.shape != ks.shape:
+            raise ValueError(f"flash_attn_prefill v shape {vs.shape} != k shape {ks.shape}")
+        if qs.dtype != "bf16" or ks.dtype != "bf16" or vs.dtype != "bf16":
+            raise ValueError(f"flash_attn_prefill requires bf16 Q/K/V (got {qs.dtype}, {ks.dtype}, {vs.dtype})")
+        sq, sk = qs.shape[1], ks.shape[1]
+        attrs = {
+            "prefill": True,
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "head_dim": head_dim,
+            "sq": sq,
+            "sk": sk,
+            "causal": bool(causal),
+            "scale": (1.0 / math.sqrt(head_dim)) if scale is None else float(scale),
+        }
+        return self._emit("flash_attn", (q, k, v), (n_heads, sq, head_dim), dtype="bf16", attrs=attrs, out_name=out_name)
+
     def paged_attn(
         self, q: str, k_pool: str, v_pool: str, page_indices: str, *,
         scale: float | None = None, out_name: str | None = None,

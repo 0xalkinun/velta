@@ -20,8 +20,9 @@ from typing import Any, Literal
 import numpy as np
 
 from velta.schedule import (
-    DoubleBufferScheduler, FlashAttnSRAM, SRAMPlan, _align, _matmul_op_and_flags,
-    _row_bytes, alloc_flash_attn_sram, build_flash_attn_consts, emit_tiled_flash_attention,
+    DoubleBufferScheduler, FlashAttnPrefillSRAM, FlashAttnSRAM, SRAMPlan, _align, _matmul_op_and_flags,
+    _row_bytes, alloc_flash_attn_prefill_sram, alloc_flash_attn_sram, build_flash_attn_consts,
+    build_flash_attn_prefill_consts, emit_tiled_flash_attention, emit_tiled_flash_attention_prefill,
 )
 from velta.ir import IRGraph, IRNode, TensorSpec, default_weight_fmt
 from velta.isa import (
@@ -461,6 +462,7 @@ class SRAMAllocation:
     sram_plan: SRAMPlan
     flash_attn: FlashAttnSRAM | None
     gather_bank_base: int | None
+    flash_attn_prefill: FlashAttnPrefillSRAM | None = None
     scratch: dict[tuple[int, str], tuple[int, int]] = field(default_factory=dict)
     pre_ops: dict[int, tuple[SpillOp, ...]] = field(default_factory=dict)
     post_ops: dict[int, tuple[SpillOp, ...]] = field(default_factory=dict)
@@ -482,10 +484,24 @@ def _tensor_m_k(spec: TensorSpec) -> tuple[int, int]:
     return (1, spec.shape[0]) if len(spec.shape) == 1 else (int(math.prod(spec.shape[:-1])), spec.shape[-1])
 
 
+def _build_view_groups(graph: IRGraph) -> tuple[dict[str, str], dict[str, list[str]]]:
+    vroot: dict[str, str] = {name: name for name in graph.tensors}
+    for node in graph.nodes:
+        if node.op == "copy" and node.attrs.get("mode") == "view":
+            vroot[node.outputs[0]] = vroot[node.inputs[0]]
+    vmembers: dict[str, list[str]] = {}
+    for name, r in vroot.items():
+        vmembers.setdefault(r, []).append(name)
+    return vroot, vmembers
+
+
 def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
-    non_dram, dram_cand, gather_idx, conv_in, gather_tab = set(), set(), set(), set(), set()
+    vroot, vmembers = _build_view_groups(graph)
+    non_dram, dram_cand, gather_idx, conv_in, gather_tab, fa_prefill_in = set(), set(), set(), set(), set(), set()
     for node in graph.nodes:
         op, ins = node.op, node.inputs
+        if op == "copy" and node.attrs.get("mode") == "view":
+            continue
         if op == "conv2d":
             conv_in.add(ins[0])
             dram_cand.add(ins[1])
@@ -494,32 +510,56 @@ def _classify_sram_roles(graph: IRGraph) -> tuple[set[str], set[str]]:
             if graph.tensors[ins[1]].role in ("input", "weight", "const"):
                 gather_idx.add(ins[1])
             else:
-                non_dram.add(ins[1])
+                non_dram.add(vroot[ins[1]])
         elif op == "flash_attn":
-            non_dram.update(ins[0:3])
-            dram_cand.update(ins[3:5])
+            if node.attrs.get("prefill"):
+                for t in ins[0:3]:
+                    fa_prefill_in.add(vroot[t])
+            else:
+                non_dram.update(vroot[t] for t in ins[0:3])
+                dram_cand.update(ins[3:5])
         elif op == "paged_attn":
-            non_dram.add(ins[0])
+            non_dram.add(vroot[ins[0]])
             dram_cand.update(ins[1:3])
             gather_idx.add(ins[3])
         elif op == "gather_linear":
-            non_dram.add(ins[0])
+            non_dram.add(vroot[ins[0]])
             dram_cand.add(ins[1])
             gather_idx.add(ins[2])
         else:
             w_idxs = _W_IDX.get(op, ())
             for idx, name in enumerate(ins):
-                (dram_cand if idx in w_idxs else non_dram).add(name)
+                if idx in w_idxs:
+                    dram_cand.add(name)
+                else:
+                    non_dram.add(vroot[name])
     state_upd_vals = set(graph.state_updates.values())
     for x in conv_in:
-        (dram_cand if (x in graph.inputs and x not in non_dram and x not in graph.outputs and x not in state_upd_vals) else non_dram).add(x)
+        rx = vroot[x]
+        if x in graph.inputs and rx not in non_dram and x not in graph.outputs and x not in state_upd_vals:
+            dram_cand.add(x)
+        else:
+            non_dram.add(rx)
     for t in gather_tab:
         sp_t = graph.tensors[t]
-        if sp_t.role in ("weight", "const", "input") and t not in non_dram and t not in state_upd_vals and t not in graph.states:
+        rt = vroot[t]
+        if sp_t.role in ("weight", "const", "input") and rt not in non_dram and t not in state_upd_vals and t not in graph.states:
             dram_cand.add(t)
         else:
-            non_dram.add(t)
-    return dram_cand - non_dram, gather_idx
+            non_dram.add(rt)
+    for r in fa_prefill_in:
+        mems = vmembers[r]
+        sp_r = graph.tensors[r]
+        if (
+            sp_r.role in ("input", "weight", "const")
+            and r not in non_dram
+            and not any(m in graph.outputs or m in state_upd_vals or m in graph.states or m in gather_idx for m in mems)
+        ):
+            dram_cand.update(mems)
+        else:
+            non_dram.add(r)
+    non_dram_exp = {m for r in non_dram for m in vmembers.get(r, (r,))}
+    return dram_cand - non_dram_exp, gather_idx
 
 
 def _decode_k_tile(k: int, fmt: str, sram_plan: SRAMPlan) -> int:
@@ -767,73 +807,93 @@ def pass_allocate_sram(
     # Reserve 64B guard tail at top of activation arena so 256-bit compute reads never spill into DMA/next banks
     act_limit = (gather_idx_base if has_gather else top_bytes) - 64
 
+    fa_decode_nodes = [n for n in fa_nodes if not n.attrs.get("prefill")]
+    fa_prefill_nodes = [n for n in fa_nodes if n.attrs.get("prefill")]
+    flash_attn: FlashAttnSRAM | None = None
+    flash_attn_prefill: FlashAttnPrefillSRAM | None = None
+    if fa_decode_nodes:
+        max_hd = max(int(n.attrs["head_dim"]) for n in fa_decode_nodes)
+        max_grp = max(int(n.attrs["n_heads"]) // int(n.attrs["n_kv_heads"]) for n in fa_decode_nodes)
+        flash_attn = alloc_flash_attn_sram(sram_plan, cfg, hd=max_hd, group=max_grp)
+    if fa_prefill_nodes:
+        max_hd_p = max(int(n.attrs["head_dim"]) for n in fa_prefill_nodes)
+        max_sq_p = max(int(n.attrs["sq"]) for n in fa_prefill_nodes)
+        flash_attn_prefill = alloc_flash_attn_prefill_sram(sram_plan, cfg, hd=max_hd_p, max_sq=max_sq_p)
     if fa_nodes:
-        max_hd = max(int(n.attrs["head_dim"]) for n in fa_nodes)
-        max_grp = max(int(n.attrs["n_heads"]) // int(n.attrs["n_kv_heads"]) for n in fa_nodes)
-        flash_attn: FlashAttnSRAM | None = alloc_flash_attn_sram(sram_plan, cfg, hd=max_hd, group=max_grp)
         fa_bank0_end = _align(sram_plan._cursor, 64)
         fa_forbid: tuple[tuple[int, int], ...] = (
             ((0, 3 * bank),) if fa_bank0_end >= bank - 64 else ((0, fa_bank0_end), (bank - 64, 3 * bank))
         )
     else:
-        flash_attn, fa_bank0_end, fa_forbid = None, 0, ()
+        fa_bank0_end, fa_forbid = 0, ()
 
+    vroot, vmembers = _build_view_groups(graph)
     dram_only, gather_idx = _classify_sram_roles(graph)
     dram_only_outputs: set[str] = set()
     state_upd_vals = set(graph.state_updates.values())
     consumer_roles: dict[str, set[str]] = {}
     for nd in graph.nodes:
         op_n, ins_n = nd.op, nd.inputs
+        if op_n == "copy" and nd.attrs.get("mode") == "view":
+            continue
         if op_n == "conv2d":
-            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
-            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
         elif op_n == "gather":
-            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
-            consumer_roles.setdefault(ins_n[1], set()).add("sram_only")
+            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[1]], set()).add("sram_only")
         elif op_n == "matmul":
-            consumer_roles.setdefault(ins_n[0], set()).add("dram_ok")
-            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
         elif op_n == "flash_attn":
-            for t in ins_n[0:3]:
-                consumer_roles.setdefault(t, set()).add("sram_only")
-            for t in ins_n[3:5]:
-                consumer_roles.setdefault(t, set()).add("dram_ok")
+            if nd.attrs.get("prefill"):
+                for t in ins_n[0:3]:
+                    consumer_roles.setdefault(vroot[t], set()).add("dram_ok")
+            else:
+                for t in ins_n[0:3]:
+                    consumer_roles.setdefault(vroot[t], set()).add("sram_only")
+                for t in ins_n[3:5]:
+                    consumer_roles.setdefault(vroot[t], set()).add("dram_ok")
         elif op_n == "paged_attn":
-            consumer_roles.setdefault(ins_n[0], set()).add("sram_only")
+            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("sram_only")
             for t in ins_n[1:3]:
-                consumer_roles.setdefault(t, set()).add("dram_ok")
-            consumer_roles.setdefault(ins_n[3], set()).add("sram_only")
+                consumer_roles.setdefault(vroot[t], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[3]], set()).add("sram_only")
         elif op_n == "gather_linear":
-            consumer_roles.setdefault(ins_n[0], set()).add("sram_only")
-            consumer_roles.setdefault(ins_n[1], set()).add("dram_ok")
-            consumer_roles.setdefault(ins_n[2], set()).add("sram_only")
+            consumer_roles.setdefault(vroot[ins_n[0]], set()).add("sram_only")
+            consumer_roles.setdefault(vroot[ins_n[1]], set()).add("dram_ok")
+            consumer_roles.setdefault(vroot[ins_n[2]], set()).add("sram_only")
         else:
             w_idxs = _W_IDX.get(op_n, ())
             for idx_i, t in enumerate(ins_n):
-                consumer_roles.setdefault(t, set()).add("dram_ok" if idx_i in w_idxs else "sram_only")
+                consumer_roles.setdefault(vroot[t], set()).add("dram_ok" if idx_i in w_idxs else "sram_only")
 
     def _can_be_dram_tensor(t: str) -> bool:
+        rt = vroot[t]
+        mems = vmembers.get(rt, (t,))
         return (
-            t not in gather_idx
-            and t not in state_upd_vals
-            and t not in graph.states
-            and all(r == "dram_ok" for r in consumer_roles.get(t, ()))
+            not any(m in gather_idx or m in state_upd_vals or m in graph.states for m in mems)
+            and all(r == "dram_ok" for r in consumer_roles.get(rt, ()))
         )
 
     for nd in graph.nodes:
-        if nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather"):
+        is_fa_prefill = nd.op == "flash_attn" and bool(nd.attrs.get("prefill"))
+        if is_fa_prefill or nd.op in ("linear", "fused_linear_act", "fused_rmsnorm_linear", "fused_swiglu", "matmul", "conv2d", "gather"):
             y_n = nd.outputs[0]
             ys_n = graph.tensors[y_n]
             explicit_dram = bool(nd.attrs.get("stream_dram") or nd.attrs.get("dram_output") or nd.attrs.get("layout") == "dram")
             ys_al = _align(max(ys_n.nbytes, 1), 64)
+            mems_y = vmembers.get(y_n, [y_n])
             has_any_c = bool(consumer_roles.get(y_n))
+            is_graph_out = any(m in graph.outputs for m in mems_y)
             if _can_be_dram_tensor(y_n) and (
                 explicit_dram
                 or ys_al > act_limit
+                or (is_fa_prefill and (is_graph_out or ys_al > act_limit // 2))
                 or (y_n in graph.outputs and not has_any_c and ys_al > act_limit // 2)
             ):
-                dram_only.add(y_n)
-                dram_only_outputs.add(y_n)
+                dram_only.update(mems_y)
+                dram_only_outputs.update(mems_y)
         if nd.op == "matmul":
             a_n, b_n = nd.inputs
             y_n = nd.outputs[0]
@@ -869,7 +929,7 @@ def pass_allocate_sram(
             def_node[out] = i
         if node.op == "copy" and node.attrs.get("mode") == "view":
             r_src = root_of[node.inputs[0]]
-            if r_src not in dram_only and r_src not in gather_idx:
+            if r_src not in gather_idx and ((r_src in dram_only) == (node.outputs[0] in dram_only)):
                 root_of[node.outputs[0]] = r_src
 
     dram_states = {st for st, lay in graph.states.items() if lay == "dram" and st not in dram_only and st not in gather_idx}
@@ -1370,6 +1430,7 @@ def pass_allocate_sram(
         sram_plan=sram_plan,
         flash_attn=flash_attn,
         gather_bank_base=gather_bank_base,
+        flash_attn_prefill=flash_attn_prefill,
         scratch=scratch,
         pre_ops={k: tuple(v) for k, v in pre_ops_mut.items()},
         post_ops={k: tuple(v) for k, v in post_ops_mut.items()},
@@ -1499,7 +1560,9 @@ class _Pass3Lowerer:
         self.prog, self.bf16_fmt = self.sched.prog, int(FMT_TO_CODE["bf16"])
         self.prefetch_kind: str | None = None
         self.fa = sram_alloc.flash_attn
+        self.fa_prefill = sram_alloc.flash_attn_prefill
         self.bcast_ones_dram = self.fa_consts_dram = self.fa_consts_bytes = 0
+        self.fa_prefill_consts_dram = self.fa_prefill_consts_bytes = 0
         self._alloc_dram()
 
     def _dalloc(self, nbytes: int, blob: bytes | None = None) -> int:
@@ -1564,19 +1627,31 @@ class _Pass3Lowerer:
                 addr = self._dalloc(sp.nbytes)
                 self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
             else:
-                if name not in self.io_addrs:
-                    val = fused.data.get(name)
-                    blob = _encode_typed(np.asarray(val), sp.dtype) if (val is not None and not isinstance(val, QuantTensor)) else None
-                    self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
-                    self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
-                self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
+                r = self.sram_alloc.root_of.get(name, name)
+                if name in self.sram_alloc.dram_only and r in self.out_dram:
+                    addr = self.out_dram[r]
+                    self.out_dram[name], self.output_addrs[name] = addr, (addr, sp.shape, sp.dtype)
+                else:
+                    if name not in self.io_addrs:
+                        val = fused.data.get(name)
+                        blob = _encode_typed(np.asarray(val), sp.dtype) if (val is not None and not isinstance(val, QuantTensor)) else None
+                        self.tensor_dram[name] = self._dalloc(sp.nbytes, blob)
+                        self.io_addrs[name] = (self.tensor_dram[name], sp.shape, sp.dtype)
+                    self.out_dram[name], self.output_addrs[name] = self.tensor_dram[name], self.io_addrs[name]
+                    if name in self.sram_alloc.dram_only and r != name and r not in self.out_dram:
+                        self.out_dram[r] = self.out_dram[name]
+                        self.tensor_dram[r] = self.out_dram[name]
 
         for name in sorted(self.sram_alloc.dram_only_outputs):
             if name not in self.out_dram:
-                sp = fused.tensors[name]
-                addr = self._dalloc(sp.nbytes)
-                self.out_dram[name] = addr
-                self.tensor_dram[name] = addr
+                r = self.sram_alloc.root_of.get(name, name)
+                if r not in self.out_dram:
+                    sp = fused.tensors[r]
+                    addr = self._dalloc(sp.nbytes)
+                    self.out_dram[r] = addr
+                    self.tensor_dram[r] = addr
+                self.out_dram[name] = self.out_dram[r]
+                self.tensor_dram[name] = self.out_dram[r]
 
         # Static gather tables with row_bytes > 4095 used exclusively by gather are pre-sharded in DRAM
         gather_only_sharded: set[str] = set()
@@ -1633,6 +1708,10 @@ class _Pass3Lowerer:
         if self.fa is not None:
             c_arr, meta = build_flash_attn_consts(self.fa.b_kv, self.fa.hd)
             self.fa_consts_dram, self.fa_consts_bytes = self._dalloc(meta["nbytes"], _encode_typed(c_arr, "bf16")), meta["nbytes"]
+        if self.fa_prefill is not None:
+            cp_arr, cp_meta = build_flash_attn_prefill_consts(self.fa_prefill.b_q, self.fa_prefill.b_kv, self.fa_prefill.hd)
+            self.fa_prefill_consts_dram = self._dalloc(cp_meta["nbytes"], _encode_typed(cp_arr, "bf16"))
+            self.fa_prefill_consts_bytes = cp_meta["nbytes"]
 
     # --- Unified barrier-aware prefetch lookahead & dual-regime linear lowering ---
 
@@ -1741,9 +1820,14 @@ class _Pass3Lowerer:
         return (g_base if g_base is not None else sp.act_limit) - 64
 
     def _dram_addr_of(self, name: str) -> int:
+        r = self.sram_alloc.root_of.get(name, name)
         if name in self.out_dram:
             return self.out_dram[name]
-        return self.tensor_dram[name]
+        if r in self.out_dram:
+            return self.out_dram[r]
+        if name in self.tensor_dram:
+            return self.tensor_dram[name]
+        return self.tensor_dram[r]
 
     def _emit_dram_load_2d(
         self, sram_addr: int, dram_addr: int, rows: int, col_bytes: int, dram_stride: int, fmt_c: int,
@@ -2608,7 +2692,50 @@ class _Pass3Lowerer:
         s_sc = self._sc(i, "scale")
         assert s_sc is not None
         sc_d = self._dalloc(64, _encode_typed(np.array([float(node.attrs["scale"])], dtype=np.float32), "bf16"))
-        if node.op == "flash_attn":
+        if node.op == "flash_attn" and node.attrs.get("prefill"):
+            assert self.fa_prefill is not None
+            self._flush_prefetch()
+            self.prog.append(wait_comp())
+            self.prog.extend([
+                Inst(op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt, sram_addr=s_sc, dram_addr=sc_d, size=2),
+                Inst(
+                    op=Op.DMA_LOAD, slot=2, fmt=self.bf16_fmt,
+                    sram_addr=self.fa_prefill.consts, dram_addr=self.fa_prefill_consts_dram,
+                    size=self.fa_prefill_consts_bytes,
+                ),
+            ])
+            q, k, v = node.inputs
+            y = node.outputs[0]
+            in_dram: list[int] = []
+            for t in (q, k, v):
+                if t in self.sram_alloc.dram_only:
+                    in_dram.append(self._dram_addr_of(t))
+                else:
+                    nb = self.fused.tensors[t].nbytes
+                    d_tmp = self._dalloc(nb)
+                    self.prog.append(
+                        Inst(op=Op.DMA_STORE, slot=2, fmt=self.bf16_fmt, sram_addr=self._addr(i, t), dram_addr=d_tmp, size=nb)
+                    )
+                    in_dram.append(d_tmp)
+            self.prog.append(wait_dma(1 << 2))
+            y_in_dram = y in self.sram_alloc.dram_only
+            emit_tiled_flash_attention_prefill(
+                self.prog,
+                fa=self.fa_prefill,
+                q_dram=in_dram[0],
+                k_dram=in_dram[1],
+                v_dram=in_dram[2],
+                o_dram=self._dram_addr_of(y) if y_in_dram else None,
+                s_o=None if y_in_dram else self._addr(i, y),
+                s_scale=s_sc,
+                n_h=int(node.attrs["n_heads"]),
+                n_kv=int(node.attrs["n_kv_heads"]),
+                sq=int(node.attrs["sq"]),
+                sk=int(node.attrs["sk"]),
+                hd=int(node.attrs["head_dim"]),
+                causal=bool(node.attrs.get("causal", True)),
+            )
+        elif node.op == "flash_attn":
             assert self.fa is not None
             self._flush_prefetch()
             self.prog.extend([

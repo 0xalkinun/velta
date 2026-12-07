@@ -383,6 +383,9 @@ class _TorchLowerer:
         self.c_cache: dict[str, str] = {}
         self.w_cache: dict[Any, Any] = {}
         self.idx_bounds: dict[str, list[tuple[tuple[Any, ...], int]]] = {}
+        self.nhwc: set[str] = set()
+        self._nchw_cache: dict[str, str] = {}
+        self._nhwc_cache: dict[str, str] = {}
         self._init_placeholders()
         self.const_vals = _const_fold(ep, self.seeds)
         self.rmsnorm_matches, self.l2norm_matches, self.skip_nodes = _match_norm_patterns(ep, self.const_vals, set(self.param_t))
@@ -450,7 +453,7 @@ class _TorchLowerer:
             self.env[pn] = self.g.weight(pn, arr, dtype=dt)
         return self.env[pn]
 
-    def _ir(self, arg: Any) -> str:
+    def _ir_raw(self, arg: Any) -> str:
         if isinstance(arg, torch.fx.Node):
             nm = arg.name
             if nm in self.env:
@@ -470,6 +473,34 @@ class _TorchLowerer:
         if _is_num(arg):
             return self._sc(float(arg))
         raise NotImplementedError(f"Cannot convert argument to Velta IR tensor: {type(arg).__name__}")
+
+    def _as_nchw(self, ir_name: str) -> str:
+        if ir_name not in self.nhwc:
+            return ir_name
+        if ir_name not in self._nchw_cache:
+            self._nchw_cache[ir_name] = _perm_or_view(self.g, ir_name, (0, 3, 1, 2))
+        return self._nchw_cache[ir_name]
+
+    def _as_nhwc(self, arg: Any) -> str:
+        ix = self._ir_raw(arg)
+        if ix in self.nhwc:
+            return ix
+        if len(self.g.tensors[ix].shape) != 4:
+            raise ValueError(f"Expected 4D NCHW tensor for NHWC conversion, got {self.g.tensors[ix].shape}")
+        if ix not in self._nhwc_cache:
+            nh = _perm_or_view(self.g, ix, (0, 2, 3, 1))
+            self.nhwc.add(nh)
+            self._nhwc_cache[ix] = nh
+        return self._nhwc_cache[ix]
+
+    def _is_nhwc_arg(self, arg: Any) -> bool:
+        if isinstance(arg, torch.fx.Node) and arg.name in self.env:
+            v = self.env[arg.name]
+            return isinstance(v, str) and v in self.nhwc
+        return False
+
+    def _ir(self, arg: Any) -> str:
+        return self._as_nchw(self._ir_raw(arg))
 
     def _require_float(self, op_ctx: str, *names: str) -> None:
         for tname in names:
@@ -582,7 +613,7 @@ class _TorchLowerer:
         if tgt in (aten.dropout.default, aten.native_dropout.default):
             if (bool(node.args[2]) if len(node.args) > 2 else False) and (float(node.args[1]) if len(node.args) > 1 else 0.0) > 0.0:
                 raise NotImplementedError("Training-mode dropout is not supported; call model.eval() first")
-            ix = self._ir(src)
+            ix = self._ir_raw(src)
             return (ix, None) if tgt == aten.native_dropout.default else ix
         if tgt in _CAST_OPS:
             s_dt, d_dt = _node_dtype(src), _node_dtype(node)
@@ -593,7 +624,7 @@ class _TorchLowerer:
         if isinstance(src, torch.fx.Node) and src.name in self.lazy_t:
             self.lazy_t[node.name] = self.lazy_t[src.name]
             return _LAZY
-        return self._ir(src)
+        return self._ir_raw(src)
 
     def _lower_structural(self, node: torch.fx.Node) -> Any:
         g, tgt, a = self.g, node.target, node.args
@@ -641,8 +672,15 @@ class _TorchLowerer:
                 pm = tuple(pm_l)
             return _perm_or_view(g, ix, pm)
         if tgt == aten.cat.default:
+            dim = int(a[1]) if len(a) > 1 else 0
+            if a[0] and all(self._is_nhwc_arg(t) for t in a[0]):
+                xs_nh = [self._ir_raw(t) for t in a[0]]
+                nh_dim = (0, 3, 1, 2)[dim % 4]
+                out = xs_nh[0] if len(xs_nh) == 1 else g.cat(xs_nh, dim=nh_dim)
+                self.nhwc.add(out)
+                return out
             xs = [self._ir(t) for t in a[0]]
-            return xs[0] if len(xs) == 1 else g.cat(xs, dim=int(a[1]) if len(a) > 1 else 0)
+            return xs[0] if len(xs) == 1 else g.cat(xs, dim=dim)
         if tgt == aten.embedding.default:
             scale_grad = bool(a[3]) if len(a) > 3 else bool(node.kwargs.get("scale_grad_by_freq", False))
             sparse = bool(a[4]) if len(a) > 4 else bool(node.kwargs.get("sparse", False))
@@ -746,20 +784,24 @@ class _TorchLowerer:
             cur += sz
         return tuple(parts)
 
-    def _bin_ir(self, op: str, a: Any, b: Any, alpha: float = 1.0) -> str:
+    def _nhwc_bin_operand(self, arg: Any) -> str | None:
+        sv = self._static_scalar(arg)
+        if sv is not None:
+            return self._sc(sv)
+        ix = self._ir_raw(arg)
+        if ix in self.nhwc:
+            return ix
+        shp = self.g.tensors[ix].shape
+        if shp == (1,) or int(math.prod(shp)) == 1:
+            return ix
+        if ix in self._nhwc_cache:
+            return self._nhwc_cache[ix]
+        if len(shp) == 4 and shp[2] == 1 and shp[3] == 1:
+            return _perm_or_view(self.g, ix, (0, 2, 3, 1))
+        return None
+
+    def _apply_bin_tensors(self, op: str, ia: str, ib: str, alpha: float = 1.0) -> str:
         g = self.g
-        if op == "mul":
-            for dyn_arg, sc_arg in ((a, b), (b, a)):
-                sv = self._static_scalar(sc_arg)
-                if sv is not None:
-                    ix = self._ir(dyn_arg)
-                    self._require_float(op, ix)
-                    return ix if sv == 1.0 else g.scale(ix, self._sc(sv))
-        if alpha != 1.0:
-            sb_s = self._static_scalar(b)
-            if sb_s is not None:
-                b, alpha = sb_s * alpha, 1.0
-        ia, ib = self._ir(a), self._ir(b)
         self._require_float(op, ia, ib)
         if alpha != 1.0:
             ib = g.scale(ib, self._sc(alpha))
@@ -772,43 +814,82 @@ class _TorchLowerer:
             out = tuple(max(x, y) for x, y in zip((1,) * (nd - len(sa)) + sa, (1,) * (nd - len(sb)) + sb))
             return fn(_expand_to_shape(g, ia, out), _expand_to_shape(g, ib, out))
 
+    def _bin_ir(self, op: str, a: Any, b: Any, alpha: float = 1.0) -> str:
+        g = self.g
+        if op == "mul":
+            for dyn_arg, sc_arg in ((a, b), (b, a)):
+                sv = self._static_scalar(sc_arg)
+                if sv is not None:
+                    ix = self._ir_raw(dyn_arg)
+                    self._require_float(op, ix)
+                    res = ix if sv == 1.0 else g.scale(ix, self._sc(sv))
+                    if ix in self.nhwc:
+                        self.nhwc.add(res)
+                    return res
+        if alpha != 1.0:
+            sb_s = self._static_scalar(b)
+            if sb_s is not None:
+                b, alpha = sb_s * alpha, 1.0
+        if self._is_nhwc_arg(a) or self._is_nhwc_arg(b):
+            na, nb = self._nhwc_bin_operand(a), self._nhwc_bin_operand(b)
+            if na is not None and nb is not None:
+                res = self._apply_bin_tensors(op, na, nb, alpha=alpha)
+                if len(g.tensors[res].shape) == 4:
+                    self.nhwc.add(res)
+                    return res
+        return self._apply_bin_tensors(op, self._ir(a), self._ir(b), alpha=alpha)
+
     def _lower_bin(self, node: torch.fx.Node) -> str:
         tgt, a = node.target, node.args
+        n_shp = _node_shape(node)
+        keep_nhwc = n_shp is None or len(n_shp) == 4
         if tgt in _DIV_OPS:
             val = self._static_scalar(a[1])
             if val is None:
                 raise NotImplementedError(f"aten.div only supports constant scalar divisor (got {a[1]!r})")
             if val == 0.0:
                 raise ZeroDivisionError("Division by zero in aten.div")
-            ix = self._ir(a[0])
+            ix = self._ir_raw(a[0])
             self._require_float("div", ix)
-            return self._align_shape(self.g.scale(ix, self._sc(1.0 / val)), node)
+            out = self.g.scale(ix, self._sc(1.0 / val))
+            if ix in self.nhwc:
+                self.nhwc.add(out)
+                if keep_nhwc:
+                    return out
+                return self._align_shape(self._as_nchw(out), node)
+            return self._align_shape(out, node)
         op_name, rev = _BIN_MAP[tgt]
         lhs, rhs = (a[1], a[0]) if rev else (a[0], a[1])
         alpha = 1.0 if op_name == "mul" else float(node.kwargs.get("alpha", 1.0))
-        return self._align_shape(self._bin_ir(op_name, lhs, rhs, alpha=alpha), node)
+        out = self._bin_ir(op_name, lhs, rhs, alpha=alpha)
+        if out in self.nhwc:
+            if keep_nhwc:
+                return out
+            return self._align_shape(self._as_nchw(out), node)
+        return self._align_shape(out, node)
 
     def _lower_unary(self, node: torch.fx.Node) -> str:
         g, tgt, a = self.g, node.target, node.args
         if tgt == aten.pow.Tensor_Scalar and a[1] != 2:
             raise NotImplementedError(f"Unsupported ATen op in Velta PyTorch frontend: {tgt} (node={node.name!r})")
-        ix = self._ir(a[0])
+        ix = self._ir_raw(a[0])
+        is_nh = ix in self.nhwc
         self._require_float(str(tgt), ix)
         if tgt == aten.pow.Tensor_Scalar:
-            return g.mul(ix, ix)
-        if tgt in _UNARY_EW:
+            y = g.mul(ix, ix)
+        elif tgt in _UNARY_EW:
             if tgt == aten.gelu.default:
                 approx = node.kwargs.get("approximate", a[1] if len(a) > 1 else "none")
                 if approx not in ("none", "tanh"):
                     raise NotImplementedError(f"Unsupported gelu approximate={approx!r}")
-            return getattr(g, _UNARY_EW[tgt])(ix)
-        if tgt == aten.neg.default:
-            return g.scale(ix, self._sc(-1.0))
-        if tgt == aten.tanh.default:
-            return g.sub(g.scale(g.sigmoid(g.scale(ix, self._sc(2.0))), self._sc(2.0)), self._sc(1.0))
-        if tgt == aten.abs.default:
-            return g.sub(g.scale(g.relu(ix), self._sc(2.0)), ix)
-        if tgt == aten.softplus.default:
+            y = getattr(g, _UNARY_EW[tgt])(ix)
+        elif tgt == aten.neg.default:
+            y = g.scale(ix, self._sc(-1.0))
+        elif tgt == aten.tanh.default:
+            y = g.sub(g.scale(g.sigmoid(g.scale(ix, self._sc(2.0))), self._sc(2.0)), self._sc(1.0))
+        elif tgt == aten.abs.default:
+            y = g.sub(g.scale(g.relu(ix), self._sc(2.0)), ix)
+        elif tgt == aten.softplus.default:
             beta = float(a[1]) if len(a) > 1 else float(node.kwargs.get("beta", 1.0))
             thresh = float(a[2]) if len(a) > 2 else float(node.kwargs.get("threshold", 20.0))
             if beta <= 0.0 or thresh < 10.0:
@@ -818,22 +899,25 @@ class _TorchLowerer:
             t = g.exp(g.add(u, g.scale(r, self._sc(-2.0))))
             poly = g.mul(g.add(g.mul(g.add(g.mul(g.add(g.scale(t, self._sc(-0.0923)), self._sc(0.2810)), t), self._sc(-0.4955)), t), self._sc(0.9999)), t)
             sp = g.add(r, poly)
-            return sp if beta == 1.0 else g.scale(sp, self._sc(1.0 / beta))
-        lo_a = (a[1] if len(a) > 1 else node.kwargs.get("min")) if tgt != aten.clamp_max.default else None
-        hi_a = (a[2] if len(a) > 2 else node.kwargs.get("max")) if tgt == aten.clamp.default else (
-            (a[1] if len(a) > 1 else node.kwargs.get("max")) if tgt == aten.clamp_max.default else None
-        )
-        y = ix
-        if lo_a is not None:
-            lo = self._static_scalar(lo_a)
-            if lo is None:
-                raise NotImplementedError(f"{tgt} requires constant scalar min bound")
-            y = g.relu(y) if lo == 0.0 else g.add(g.relu(g.sub(y, self._sc(lo))), self._sc(lo))
-        if hi_a is not None:
-            hi = self._static_scalar(hi_a)
-            if hi is None:
-                raise NotImplementedError(f"{tgt} requires constant scalar max bound")
-            y = g.sub(self._sc(hi), g.relu(g.sub(self._sc(hi), y)))
+            y = sp if beta == 1.0 else g.scale(sp, self._sc(1.0 / beta))
+        else:
+            lo_a = (a[1] if len(a) > 1 else node.kwargs.get("min")) if tgt != aten.clamp_max.default else None
+            hi_a = (a[2] if len(a) > 2 else node.kwargs.get("max")) if tgt == aten.clamp.default else (
+                (a[1] if len(a) > 1 else node.kwargs.get("max")) if tgt == aten.clamp_max.default else None
+            )
+            y = ix
+            if lo_a is not None:
+                lo = self._static_scalar(lo_a)
+                if lo is None:
+                    raise NotImplementedError(f"{tgt} requires constant scalar min bound")
+                y = g.relu(y) if lo == 0.0 else g.add(g.relu(g.sub(y, self._sc(lo))), self._sc(lo))
+            if hi_a is not None:
+                hi = self._static_scalar(hi_a)
+                if hi is None:
+                    raise NotImplementedError(f"{tgt} requires constant scalar max bound")
+                y = g.sub(self._sc(hi), g.relu(g.sub(self._sc(hi), y)))
+        if is_nh:
+            self.nhwc.add(y)
         return y
 
     def _mm(self, a_n: Any, b_n: Any, force_tb: bool | None = None) -> str:
@@ -924,6 +1008,21 @@ class _TorchLowerer:
         if hd != hd_k or hkv != hkv_v or sk != sk_v or hq % hkv != 0:
             raise NotImplementedError(f"SDPA shape mismatch: q={g.tensors[iq].shape}, k={g.tensors[ik].shape}, v={g.tensors[iv].shape}")
         grp, eff_sc = hq // hkv, ((1.0 / math.sqrt(hd)) if scale is None else float(scale))
+        if mask_n is None and hd_v == hd and sq > 1 and (sq >= 32 or sq * sk >= 4096):
+            if b_sz == 1:
+                q3 = iq if len(g.tensors[iq].shape) == 3 else g.view(iq, (hq, sq, hd))
+                k3 = ik if len(g.tensors[ik].shape) == 3 else g.view(ik, (hkv, sk, hd))
+                v3 = iv if len(g.tensors[iv].shape) == 3 else g.view(iv, (hkv, sk, hd))
+                y3 = g.flash_attn_prefill(q3, k3, v3, n_heads=hq, n_kv_heads=hkv, head_dim=hd, causal=causal, scale=eff_sc)
+                return y3 if len(sq_orig) == 3 else g.view(y3, (*sq_orig[:-1], hd))
+            fa_outs: list[str] = []
+            for bi in range(b_sz):
+                q3 = self._row(iq, bi, (hq, sq, hd))
+                k3 = self._row(ik, bi, (hkv, sk, hd))
+                v3 = self._row(iv, bi, (hkv, sk, hd))
+                y3 = g.flash_attn_prefill(q3, k3, v3, n_heads=hq, n_kv_heads=hkv, head_dim=hd, causal=causal, scale=eff_sc)
+                fa_outs.append(g.view(y3, (1, hq, sq, hd)))
+            return g.view(g.cat(fa_outs, dim=0), (*sq_orig[:-1], hd))
         sc_c = self._sc(eff_sc) if eff_sc != 1.0 else None
         cm_c = g.const(f"%cm_{node.name}", np.where(np.triu(np.ones((sq, sk), dtype=bool), k=1), -1e4, 0.0).astype(np.float32), dtype="bf16") if causal else None
         mask_ir: str | None = None
@@ -1004,8 +1103,8 @@ class _TorchLowerer:
             groups = int(a[6]) if len(a) > 6 else 1
 
         op_name, nd_s = ("conv1d", 1) if is_1d else ("conv2d", 2)
-        if dil != [1] * nd_s or (not is_1d and groups != 1) or not (isinstance(w_n, torch.fx.Node) and w_n.name in self.param_t):
-            raise NotImplementedError(f"{op_name} requires static weight, dilation={[1] * nd_s}" + (", groups=1" if not is_1d else "") + f" (got dil={dil}, groups={groups})")
+        if dil != [1] * nd_s or groups < 1 or not (isinstance(w_n, torch.fx.Node) and w_n.name in self.param_t):
+            raise NotImplementedError(f"{op_name} requires static weight, dilation={[1] * nd_s}, groups>=1 (got dil={dil}, groups={groups})")
         wt = self.param_t[w_n.name]
         if wt.ndim != nd_s + 2:
             raise NotImplementedError(f"{op_name} weight must be {nd_s + 2}D (got {tuple(wt.shape)})")
@@ -1023,20 +1122,95 @@ class _TorchLowerer:
         if any(s < 1 for s in stride) or any(p < 0 for p in pad):
             raise NotImplementedError(f"{op_name} requires stride >= 1 and padding >= 0 (got stride={st}, pad={pad})")
 
-        ix = self._ir(x_n)
-        self._require_float(op_name, ix)
         ir_b = self._ir(bias_n) if bias_n is not None else None
         if ir_b is not None:
             self._require_float(f"{op_name}.bias", ir_b)
 
         if not is_1d:
-            b_sz, c_in, h_in, w_in = g.tensors[ix].shape
-            if c_in != cin_g:
-                raise ValueError(f"conv2d Cin mismatch: {c_in} vs {cin_g}")
-            ckey = (w_n.name, "c2d")
-            if ckey not in self.w_cache:
-                self.w_cache[ckey] = g.weight(f"{w_n.name}_ohwc", np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy(), dtype="bf16")
-            return self._conv_nchw(ix, self.w_cache[ckey], ir_b, b_sz=b_sz, cin=cin_g, cout=cout, h_in=h_in, w_in=w_in, stride=(stride[0], stride[1]), padding=(pad[0], pad[1]))
+            xh4 = self._as_nhwc(x_n)
+            self._require_float(op_name, xh4)
+            b_sz, h_in, w_in, c_in = g.tensors[xh4].shape
+            if c_in != cin_g * groups or cout % groups != 0:
+                raise ValueError(f"conv2d channel/group mismatch: Cin={c_in}, Cout={cout}, cin_g={cin_g}, groups={groups}")
+            kh, kw = k_dims[0], k_dims[1]
+            sh, sw, ph, pw = stride[0], stride[1], pad[0], pad[1]
+            oh = (h_in + 2 * ph - kh) // sh + 1
+            ow = (w_in + 2 * pw - kw) // sw + 1
+            if oh < 1 or ow < 1:
+                raise ValueError(f"conv2d output spatial size < 1: in=({h_in},{w_in}), k=({kh},{kw}), s=({sh},{sw}), p=({ph},{pw})")
+            if groups == 1:
+                ckey = (w_n.name, "c2d")
+                if ckey not in self.w_cache:
+                    self.w_cache[ckey] = g.weight(f"{w_n.name}_ohwc", np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy(), dtype="bf16")
+                ir_w = self.w_cache[ckey]
+                b_outs: list[str] = []
+                for bi in range(b_sz):
+                    xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
+                    yh3 = g.conv2d(xh3, ir_w, stride=(sh, sw), padding=(ph, pw))
+                    if ir_b is not None:
+                        yh3 = g.add(yh3, ir_b)
+                    b_outs.append(g.view(yh3, (1, oh, ow, cout)))
+                out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
+            elif groups == c_in and cout == c_in and cin_g == 1:
+                cur = xh4
+                if ph > 0:
+                    zh = g.const(f"%dw2ph_{node.name}", np.zeros((b_sz, ph, w_in, c_in), dtype=np.float32), dtype="bf16")
+                    cur = g.cat([zh, cur, zh], dim=1)
+                h_pad = h_in + 2 * ph
+                if pw > 0:
+                    zw = g.const(f"%dw2pw_{node.name}", np.zeros((b_sz, h_pad, pw, c_in), dtype=np.float32), dtype="bf16")
+                    cur = g.cat([zw, cur, zw], dim=2)
+                w_pad = w_in + 2 * pw
+                ckey = (w_n.name, "dw2_taps")
+                if ckey not in self.w_cache:
+                    w_np = _to_np(wt, "bf16").reshape(c_in, kh, kw)
+                    self.w_cache[ckey] = {
+                        (ky, kx): g.weight(f"{w_n.name}_dw_{ky}_{kx}", w_np[:, ky, kx].copy(), dtype="bf16")
+                        for ky in range(kh)
+                        for kx in range(kw)
+                    }
+                taps, acc = self.w_cache[ckey], None
+                for ky in range(kh):
+                    if sh == 1:
+                        row_sl = cur if (ky == 0 and oh == h_pad) else g.slice(cur, 1, ky, ky + oh)
+                    else:
+                        row_sl = g.cat([g.slice(cur, 1, ky + oy * sh, ky + oy * sh + 1) for oy in range(oh)], dim=1)
+                    for kx in range(kw):
+                        if sw == 1:
+                            tap_x = row_sl if (kx == 0 and ow == w_pad) else g.slice(row_sl, 2, kx, kx + ow)
+                        else:
+                            tap_x = g.cat([g.slice(row_sl, 2, kx + ox * sw, kx + ox * sw + 1) for ox in range(ow)], dim=2)
+                        term = g.mul(tap_x, taps[(ky, kx)])
+                        acc = term if acc is None else g.add(acc, term)
+                assert acc is not None
+                out_nh = g.add(acc, ir_b) if ir_b is not None else acc
+            else:
+                cout_g = cout // groups
+                ckey = (w_n.name, "c2d_g", groups)
+                if ckey not in self.w_cache:
+                    w_ohwc = np.transpose(_to_np(wt, "bf16"), (0, 2, 3, 1)).copy()
+                    self.w_cache[ckey] = [
+                        g.weight(f"{w_n.name}_g{gi}", w_ohwc[gi * cout_g : (gi + 1) * cout_g].copy(), dtype="bf16")
+                        for gi in range(groups)
+                    ]
+                w_groups = self.w_cache[ckey]
+                b_outs = []
+                for bi in range(b_sz):
+                    xh3 = self._row(xh4, bi, (h_in, w_in, c_in)) if b_sz > 1 else g.view(xh4, (h_in, w_in, c_in))
+                    g_outs = [
+                        g.conv2d(g.slice(xh3, 2, gi * cin_g, (gi + 1) * cin_g), w_groups[gi], stride=(sh, sw), padding=(ph, pw))
+                        for gi in range(groups)
+                    ]
+                    yh3 = g.cat(g_outs, dim=2)
+                    if ir_b is not None:
+                        yh3 = g.add(yh3, ir_b)
+                    b_outs.append(g.view(yh3, (1, oh, ow, cout)))
+                out_nh = b_outs[0] if b_sz == 1 else g.cat(b_outs, dim=0)
+            self.nhwc.add(out_nh)
+            return out_nh
+
+        ix = self._ir(x_n)
+        self._require_float(op_name, ix)
 
         kw, s, p = k_dims[0], stride[0], pad[0]
         shp = g.tensors[ix].shape
@@ -1161,10 +1335,12 @@ class _TorchLowerer:
         else:
             raw_v = a[2] if len(a) > 2 else node.kwargs.get("value", 0.0)
         pad_val = 0.0 if raw_v is None else float(raw_v)
-        ix = self._ir(a[0])
+        pads = [int(p) for p in a[1]]
+        raw_ix = self._ir_raw(a[0])
+        is_nh = (raw_ix in self.nhwc) and (len(pads) in (2, 4))
+        ix = raw_ix if is_nh else self._as_nchw(raw_ix)
         self._require_float(str(tgt), ix)
         dt = g.tensors[ix].dtype
-        pads = [int(p) for p in a[1]]
         nd = len(g.tensors[ix].shape)
         if len(pads) % 2 != 0 or len(pads) // 2 > nd:
             raise ValueError(f"{tgt} invalid pad {pads} for shape {g.tensors[ix].shape}")
@@ -1173,7 +1349,7 @@ class _TorchLowerer:
             p_l, p_r = pads[pi], pads[pi + 1]
             if p_l == 0 and p_r == 0:
                 continue
-            d = nd - 1 - (pi // 2)
+            d = (2 if pi == 0 else 1) if is_nh else (nd - 1 - (pi // 2))
             cur_shp = g.tensors[cur].shape
             dl = cur_shp[d]
             out_dl = dl + p_l + p_r
@@ -1196,11 +1372,14 @@ class _TorchLowerer:
                 parts.append(g.const(f"%padr_{node.name}_{d}", np.full(r_shp, pad_val, dtype=np.float32), dtype=dt))
             if len(parts) > 1:
                 cur = g.cat(parts, dim=d)
+        if is_nh:
+            self.nhwc.add(cur)
         return cur
 
     def _lower_batch_norm(self, node: torch.fx.Node) -> Any:
         g, tgt, a = self.g, node.target, node.args
-        ix = self._ir(a[0])
+        ix = self._ir_raw(a[0])
+        is_nh = ix in self.nhwc
         self._require_float("batch_norm", ix)
         shp = g.tensors[ix].shape
         if len(shp) < 2:
@@ -1217,21 +1396,27 @@ class _TorchLowerer:
         b_t = self._static_tensor(a[2]) if a[2] is not None else None
         if (a[1] is not None and w_t is None) or (a[2] is not None and b_t is None):
             raise NotImplementedError("Eval BatchNorm requires compile-time weight and bias parameters")
-        b_sz, c_dim = shp[0], shp[1]
+        b_sz, c_dim = shp[0], (shp[3] if is_nh else shp[1])
         rm = rm_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim)
         rv = rv_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim)
         w_arr = w_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim) if w_t is not None else np.ones(c_dim, dtype=np.float32)
         b_arr = b_t.detach().cpu().to(torch.float32).numpy().reshape(c_dim) if b_t is not None else np.zeros(c_dim, dtype=np.float32)
         scale_np = (w_arr / np.sqrt(rv + np.float32(eps))).astype(np.float32)
         shift_np = (b_arr - rm * scale_np).astype(np.float32)
-        sp_ones = (1,) * (len(shp) - 2)
-        b_rep = b_sz if (len(shp) > 2 and b_sz > 1 and int(math.prod(shp[2:])) > 1) else 1
-        bc_shp = (b_rep, c_dim, *sp_ones)
-        sc_arr = np.broadcast_to(scale_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
-        sh_arr = np.broadcast_to(shift_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
-        w_sc = g.weight(f"%bn_sc_{node.name}", sc_arr, dtype="bf16")
-        w_sh = g.weight(f"%bn_sh_{node.name}", sh_arr, dtype="bf16")
-        y = g.add(g.mul(ix, w_sc), w_sh)
+        if is_nh:
+            w_sc = g.weight(f"%bn_sc_{node.name}", scale_np, dtype="bf16")
+            w_sh = g.weight(f"%bn_sh_{node.name}", shift_np, dtype="bf16")
+            y = g.add(g.mul(ix, w_sc), w_sh)
+            self.nhwc.add(y)
+        else:
+            sp_ones = (1,) * (len(shp) - 2)
+            b_rep = b_sz if (len(shp) > 2 and b_sz > 1 and int(math.prod(shp[2:])) > 1) else 1
+            bc_shp = (b_rep, c_dim, *sp_ones)
+            sc_arr = np.broadcast_to(scale_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
+            sh_arr = np.broadcast_to(shift_np.reshape(1, c_dim, *sp_ones), bc_shp).copy()
+            w_sc = g.weight(f"%bn_sc_{node.name}", sc_arr, dtype="bf16")
+            w_sh = g.weight(f"%bn_sh_{node.name}", sh_arr, dtype="bf16")
+            y = g.add(g.mul(ix, w_sc), w_sh)
         return y if tgt == aten.batch_norm.default else (y, None, None)
 
     def _lower_group_norm(self, node: torch.fx.Node) -> Any:
