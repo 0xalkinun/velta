@@ -16,7 +16,7 @@ import uuid
 import weakref
 
 from velta.runtime import ExecResult, VeltaBackend
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim
+from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, TileConfig, TileSim
 
 _VELTA_OK = 0
 _VELTA_ERR_INVALID_ARG = -1
@@ -232,7 +232,7 @@ class NativeBackend(VeltaBackend):
 
         self.kind = kind
         self.dram_size = int(dram_size)
-        self.cfg = cfg if cfg is not None else (EDGE_LPDDR5X_CFG if kind == "sim" else FPGA_DDR4_CFG)
+        self.cfg = cfg if cfg is not None else (EDGE_LPDDR5X_CFG if kind == "sim" else KINTEX7_480T_CFG)
         if kind == "verilator":
             self.tag = "[verilator-axi4]" if dram_mode == "fixed" else f"[verilator-axi4-{dram_mode}]"
         else:

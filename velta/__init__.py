@@ -1,97 +1,82 @@
-"""Velta: compiler-first on-device AI accelerator software stack."""
+"""Velta v0.2: minimal 8-opcode ISA, MX4/MX8/BF16 quantizer, simulator, and runtime."""
 
-from velta.compiler import (
-    BankConflictProof,
-    CompiledGraph,
-    compile_graph,
-    pass_allocate_sram,
-    pass_fuse_and_quantize,
-    verify_program_zero_bank_conflicts,
+from velta import isa, native, quant, runtime, sim, weights
+from velta.isa import (
+    ISA_VERSION,
+    AluOp,
+    Bcast,
+    DmaOp,
+    GemmFlag,
+    GemmFmt,
+    Inst,
+    Op,
+    ReduceOp,
+    SfuOp,
+    VecFlag,
+    WaitFlag,
+    decode_program,
+    encode_program,
 )
-from velta.ir import CANONICAL_OPS, FUSED_OPS, IRGraph, IRNode, TensorSpec
-from velta.kernel import CompiledKernel, DramBuf, KernelCtx, SramBuf, kernel
 from velta.native import NativeBackend, ensure_libvelta
-from velta.profiler import ProfileOpSummary, ProfileReport, profile_compiled, profile_program
-from velta.quant import QuantTensor, dequantize, quantize
+from velta.quant import QuantTensor, dequantize, pack_blocks, quantize, unpack_blocks
 from velta.runtime import ExecResult, FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sanitizer import (
-    DynamicSanitizer,
-    SanitizerFinding,
-    SanitizerReport,
-    sanitize_compiled,
-    sanitize_program,
-    sanitize_static,
+from velta.sim import (
+    EDGE_LPDDR5X_CFG,
+    KINTEX7_480T_CFG,
+    RTL_EXACT_CFG,
+    SimStats,
+    TileConfig,
+    TileSim,
+    TraceEvent,
+    export_cosim_bundle,
+    verify_cosim_bundle,
 )
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig, TraceEvent
-from velta.verify import BUILTIN_TARGETS, VerifyReport, verify_kernel, verify_target
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 
-
-__version__ = "0.1.0"
-
-
-def compile(*args, **kwargs):
-    """Lazily load PyTorch frontend and compile an nn.Module to a verified VeltaModule."""
-    from velta.torch_frontend import compile as _compile
-
-    return _compile(*args, **kwargs)
-
-
-def torch_backend(*args, **kwargs):
-    """Lazily load PyTorch frontend and return a `torch.compile` backend."""
-    from velta.torch_frontend import torch_backend as _torch_backend
-
-    return _torch_backend(*args, **kwargs)
-
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
-    "compile",
-    "torch_backend",
-    "kernel",
-    "KernelCtx",
-    "CompiledKernel",
-    "DramBuf",
-    "SramBuf",
-    "ExecResult",
-    "VeltaBackend",
-    "SimBackend",
-    "NativeBackend",
-    "VerilatorAXIBackend",
-    "FPGAMmioBackend",
+    "ISA_VERSION",
+    "isa",
+    "quant",
+    "sim",
+    "weights",
+    "runtime",
+    "native",
+    "Op",
+    "DmaOp",
+    "GemmFmt",
+    "GemmFlag",
+    "AluOp",
+    "SfuOp",
+    "ReduceOp",
+    "VecFlag",
+    "Bcast",
+    "WaitFlag",
+    "Inst",
+    "encode_program",
+    "decode_program",
     "QuantTensor",
     "quantize",
     "dequantize",
+    "pack_blocks",
+    "unpack_blocks",
     "TileConfig",
+    "TileSim",
+    "SimStats",
     "TraceEvent",
+    "KINTEX7_480T_CFG",
     "EDGE_LPDDR5X_CFG",
-    "FPGA_DDR4_CFG",
     "RTL_EXACT_CFG",
-    "CANONICAL_OPS",
-    "FUSED_OPS",
-    "IRGraph",
-    "IRNode",
-    "TensorSpec",
-    "BankConflictProof",
-    "CompiledGraph",
-    "compile_graph",
-    "pass_allocate_sram",
-    "pass_fuse_and_quantize",
-    "verify_program_zero_bank_conflicts",
-    "profile_compiled",
-    "profile_program",
-    "ProfileOpSummary",
-    "ProfileReport",
-    "DynamicSanitizer",
-    "SanitizerFinding",
-    "SanitizerReport",
-    "sanitize_compiled",
-    "sanitize_program",
-    "sanitize_static",
-    "BUILTIN_TARGETS",
-    "verify_kernel",
-    "verify_target",
-    "VerifyReport",
+    "export_cosim_bundle",
+    "verify_cosim_bundle",
+    "ExecResult",
+    "VeltaBackend",
+    "SimBackend",
+    "VerilatorAXIBackend",
+    "FPGAMmioBackend",
+    "NativeBackend",
     "ensure_libvelta",
     "SafetensorsStore",
     "GGUFStore",

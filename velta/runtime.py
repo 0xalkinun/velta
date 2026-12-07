@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 
-from velta.quant import QuantTensor, bf16_bits_to_fp32, fp32_to_bf16_bits, pack_blocks
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, TileConfig, TileSim
+from velta.quant import QuantTensor, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks
+from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, TileConfig, TileSim
 
 # Frozen AXI4-Lite register map (matches velta_axi_top hardware interface)
 REG_CTRL           = 0x00
@@ -124,13 +124,13 @@ class VeltaBackend:
         raise NotImplementedError
 
     def write_bf16(self, addr: int, arr: np.ndarray) -> int:
-        raw = np.ascontiguousarray(fp32_to_bf16_bits(arr), dtype="<u2").tobytes()
+        raw = f32_to_bf16_bytes(arr)
         self.write_dram(addr, raw)
         return len(raw)
 
     def read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
         raw = self.read_dram(addr, int(np.prod(shape)) * 2)
-        return bf16_bits_to_fp32(np.frombuffer(raw, dtype="<u2").reshape(shape).copy())
+        return bf16_bytes_to_f32(raw, shape)
 
     def write_quant(self, addr: int, q: QuantTensor) -> int:
         raw = pack_blocks(q)
@@ -223,7 +223,7 @@ class VerilatorAXIBackend(_NativeWrapper):
         self,
         axi_bin: str | Path | None = None,
         dram_mb: int = 128,
-        cfg: TileConfig = FPGA_DDR4_CFG,
+        cfg: TileConfig = KINTEX7_480T_CFG,
         *,
         dram_mode: str = "fixed",
         clk_mhz: float = 0.0,
@@ -282,7 +282,7 @@ class FPGAMmioBackend(_NativeWrapper):
         dram_size: int = 64 * 1024 * 1024,
         dram_offset: int = 0,
         timeout_ms: float = 30_000.0,
-        cfg: TileConfig = FPGA_DDR4_CFG,
+        cfg: TileConfig = KINTEX7_480T_CFG,
     ) -> None:
         if ctrl_size <= 0:
             raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")

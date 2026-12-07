@@ -14,7 +14,7 @@ import struct
 from typing import Any, BinaryIO, Literal, overload
 import numpy as np
 
-from velta.quant import bf16_bits_to_fp32
+from velta.quant import bf16_u16_to_f32
 
 
 @overload
@@ -126,7 +126,7 @@ class SafetensorsStore:
             raise EOFError(f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}")
         arr = np.frombuffer(raw, dtype=np_dt).reshape(tuple(meta["shape"])).copy()
         if dtype_name == "BF16":
-            return bf16_bits_to_fp32(arr) if as_fp32 else arr
+            return bf16_u16_to_f32(arr) if as_fp32 else arr
         return arr.astype(np.float32) if as_fp32 else arr
 
 
@@ -241,7 +241,7 @@ class GGUFStore:
         if ggml_type == _GGUF_TYPE_F16:
             return np.frombuffer(raw, dtype="<f2").reshape(shape).astype(np.float32)
         if ggml_type == _GGUF_TYPE_BF16:
-            return bf16_bits_to_fp32(np.frombuffer(raw, dtype="<u2").reshape(shape))
+            return bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2").reshape(shape))
         if ggml_type == _GGUF_TYPE_Q4_0:
             blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
             scales = np.ascontiguousarray(blocks[:, :2]).view("<f2").astype(np.float32)
