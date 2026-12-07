@@ -313,12 +313,18 @@ def test_sim_all_dma_gemm_alu_sfu_reduce_control() -> None:
     f_b = GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32
     sim.run([
         gemm(0x4000, 0x0000, 0x1000, m, n, 32, fmt=GemmFmt.BF16, flags=f_b | GemmFlag.OUT_FP32),
-        gemm(0x4000, 0x0400, 0x2000, m, n, 32, fmt=GemmFmt.BF16, flags=f_b | GemmFlag.ACCUMULATE),
+        gemm(0x4000, 0x0400, 0x2000, m, n, 32, fmt=GemmFmt.BF16, flags=f_b | GemmFlag.ACCUMULATE | GemmFlag.OUT_FP32),
+        alu(AluOp.CAST, 0x4800, 0x4000, 0, m, n, flags=VecFlag.SRC0_FP32),
         halt(),
     ])
-    got_acc = sim.sram_read_bf16(0x4000, (m, n))
+    got_acc = sim.sram_read_bf16(0x4800, (m, n))
     ref_acc = bf16_round((a_bf16 @ b_kn).astype(np.float32))
     assert np.allclose(got_acc, ref_acc, atol=1e-5, rtol=1e-5)
+    try:
+        gemm(0x4000, 0, 0x1000, m, n, 32, fmt=GemmFmt.BF16, flags=GemmFlag.ACCUMULATE).encode()
+        raise AssertionError('expected ValueError')
+    except ValueError:
+        pass
 
     # 3. ALU: ALL 9 subops x ALL 4 Bcast modes + CAST BF16<->FP32
     r, c = 4, 6

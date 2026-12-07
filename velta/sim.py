@@ -406,6 +406,8 @@ class TileSim:
         trans_b, src1_f32 = bool(inst.flags & GemmFlag.TRANSPOSE_B), bool(inst.flags & GemmFlag.SRC1_FP32)
         if (trans_b or src1_f32) and fmt_e != GemmFmt.BF16:
             raise ValueError("TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
+        if acc and not out_f32:
+            raise ValueError("GEMM ACCUMULATE requires OUT_FP32")
         a = self.sram_read_bf16(inst.src0, (m, k))
         if fmt_e == GemmFmt.BF16:
             b = _read_arr(self.sram, inst.src1, (k, n) if trans_b else (n, k), src1_f32, "GEMM src1 SRAM")

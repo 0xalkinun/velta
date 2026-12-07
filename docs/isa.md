@@ -32,7 +32,7 @@ Payload `[127:16]`:
 | Opcode | Format | Instruction | `subop` / `flags` / Semantics |
 | :--- | :--- | :--- | :--- |
 | `0x0` | B | `DMA` | `DmaOp`: `LOAD_1D=0`, `STORE_1D=1`, `LOAD_2D=2`, `STORE_2D=3`, `GATHER=4`. For 2D: `size=(rows<<12)\|row_bytes`, `stride=dram_row_stride`. For `GATHER`: `size=(n_idx<<12)\|row_bytes`, `stride=idx_sram_addr` (`u32` indices in SRAM). |
-| `0x1` | A | `GEMM` | `dim0=M`, `dim1=N`, `dim2=K`. `GemmFmt`: `MX4=0`, `MX8=1`, `BF16=2`. `GemmFlag`: `ACCUMULATE=1<<0` (FP32 `dst` acc), `OUT_FP32=1<<1`, `TRANSPOSE_B=1<<2` (`BF16` `B[K,N]`), `SRC1_FP32=1<<3` (`BF16` `B` in FP32). |
+| `0x1` | A | `GEMM` | `dim0=M`, `dim1=N`, `dim2=K`. `GemmFmt`: `MX4=0`, `MX8=1`, `BF16=2`. `GemmFlag`: `ACCUMULATE=1<<0` (FP32 `dst` acc, requires `OUT_FP32`), `OUT_FP32=1<<1`, `TRANSPOSE_B=1<<2` (`BF16` `B[K,N]`), `SRC1_FP32=1<<3` (`BF16` `B` in FP32). |
 | `0x2` | A | `ALU` | `dim0=rows`, `dim1=cols`, `dim2=Bcast` (`ELEM=0`, `SCALAR=1`, `ROW=2`, `COL=3`). `AluOp`: `ADD=0`, `SUB=1`, `MUL=2`, `MAX=3`, `MIN=4`, `NEG=5`, `ABS=6`, `COPY=7`, `CAST=8`. `VecFlag`: `SRC0_FP32=1<<0`, `SRC1_FP32=1<<1`, `OUT_FP32=1<<2`. Unary ops ignore `src1`. |
 | `0x3` | A | `SFU` | `dim0=rows`, `dim1=cols`. `SfuOp`: `EXP2=0`, `RECIP=1`, `RSQRT=2`. `VecFlag`: `SRC0_FP32=1<<0`, `OUT_FP32=1<<2`. |
 | `0x4` | A | `REDUCE` | `dim0=rows`, `dim1=cols` -> `dim0` outputs (FP32 acc). `ReduceOp`: `SUM=0`, `MAX=1`. `VecFlag`: `SRC0_FP32=1<<0`, `OUT_FP32=1<<2`. |

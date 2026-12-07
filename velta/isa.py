@@ -108,8 +108,11 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
         raise ValueError(f"ISA slot must be 0 for {op.name}, got {slot}")
     if op == Op.DMA and (flags != 0 or slot > 3):
         raise ValueError(f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)")
-    elif op == Op.GEMM and subop != GemmFmt.BF16 and (flags & (GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32)):
-        raise ValueError("ISA TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
+    elif op == Op.GEMM:
+        if subop != GemmFmt.BF16 and (flags & (GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32)):
+            raise ValueError("ISA TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
+        if (flags & GemmFlag.ACCUMULATE) and not (flags & GemmFlag.OUT_FP32):
+            raise ValueError("ISA GEMM ACCUMULATE requires OUT_FP32")
     elif op == Op.ALU:
         if flags > 0x7:
             raise ValueError(f"ISA flags out of range for ALU: {flags} (expected 0..7)")
