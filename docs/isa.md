@@ -14,7 +14,7 @@ A single Velta v0.1 tile comprises three decoupled engines sharing a banked on-c
 
 - **Block Size:** `G=32` elements along the reduction dimension (`K`), packed contiguously as `[scale | packed_data]` so every weight tile fetches in a single DMA burst:
   - `MX4` (`17 B / 32 elems`, `4.25 bpw`): `1B E8M0` scale (bias `127`, MSE-optimal offline exponent) + `16B` OCP `FP4 E2M1` nibbles (low=even, high=odd; `-0.0` canonicalized to `0`).
-  - `INT4` (`18 B / 32 elems`, `4.50 bpw`): `2B FP16` scale + `16B` signed two's-complement `[-7, +7]` nibbles (**byte-compatible with GGUF `Q4_0`**).
+  - `INT4` (`18 B / 32 elems`, `4.50 bpw`): `2B FP16` scale + `16B` signed two's-complement `[-7, +7]` nibbles (even=low, odd=high). Matches GGUF `Q4_0`'s **18-byte block footprint**, while GGUF `Q4_0` stores split halves (`[0..15]` low, `[16..31]` high) with offset-8 unsigned encoding (`GGUFStore` in `velta/weights.py` unpacks and re-quantizes on load).
   - `MX8` (`33 B / 32 elems`, `8.25 bpw`): `1B E8M0` scale + `32B` signed `INT8 [-127, +127]` (default for `lm_head`, tiny SSM gates `min(shape)<=64`, vision/VAE/control).
   - `INT8` (`34 B / 32 elems`, `8.50 bpw`): `2B FP16` scale + `32B` signed `INT8 [-127, +127]` (**byte-compatible with GGUF `Q8_0`**).
   - `BF16` (`2 B / elem`, `16.0 bpw`): IEEE round-to-nearest-even `BF16` little-endian `uint16`.
@@ -61,7 +61,7 @@ Every instruction is a fixed **16-byte (128-bit) little-endian word** for single
 
 - Fixed-width 128-bit binary instruction encoding & 16-opcode layout (`velta/isa.py`).
 - Exact `G=32` `MX4` / `INT4` / `MX8` / `INT8` bit-packing & contiguous `[scale|data]` layout (`velta/quant.py`).
-- Banked SRAM geometry, 64B alignment, bank-separated PING/PONG slots (`SRAMPlan` in `velta/compile.py`), and static compile-time zero-bank-conflict verification (`verify_program_zero_bank_conflicts` in `velta/compiler.py`, `velta sanitize`).
+- Banked SRAM geometry, 64B alignment, bank-separated PING/PONG slots (`SRAMPlan` in `velta/schedule.py`), and static compile-time zero-bank-conflict verification (`verify_program_zero_bank_conflicts` in `velta/compiler.py`, `velta sanitize`).
 - Cycle-accurate barrier semantics for `WAIT_DMA` / `WAIT_COMP` and async overlap (`TileSim` in `velta/sim.py`).
 
 ## 5. Golden Co-Sim Bundle Contract
