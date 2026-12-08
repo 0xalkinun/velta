@@ -1,294 +1,125 @@
-"""Velta CLI: `run`, `profile`, `sanitize`, and `verify` across sim / verilator-axi4 / fpga."""
+"""Velta v0.2 command-line interface (pure-NumPy core; optional PyTorch targets)."""
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
-from pathlib import Path
-from typing import NoReturn
+import importlib.util
+import sys
 import numpy as np
 
 from velta import __version__
-from velta.models import CompiledHybridModel, CompiledTransformer
-from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
-from velta.profiler import profile_compiled
-from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sanitizer import sanitize_compiled, sanitize_program, sanitize_static
-from velta.sim import EDGE_LPDDR5X_CFG, FPGA_DDR4_CFG, RTL_EXACT_CFG, TileConfig
-
-_PROFILES: dict[str, TileConfig] = {
-    "edge": EDGE_LPDDR5X_CFG,
-    "fpga": FPGA_DDR4_CFG,
-    "rtl-exact": RTL_EXACT_CFG,
-}
+from velta.compiler import compile_graph
+from velta.ir import IRGraph
+from velta.isa import ISA_VERSION
+from velta.runtime import SimBackend
+from velta.sim import RTL_EXACT_CFG
+from velta.weights import SafetensorsStore, resolve_model_path
 
 
-def _raise_torch_extra(exc: ImportError) -> NoReturn:
-    pkg = (exc.name or "").split(".")[0]
-    if pkg in ("torch", "transformers"):
-        raise SystemExit(
-            f"Missing optional dependency {pkg!r}. Install with: pip install 'velta[torch]'"
-        ) from exc
-    raise exc
+def _has_torch() -> bool:
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except ModuleNotFoundError:
+        return False
 
 
-def _positive_int(val: str) -> int:
-    n = int(val)
-    if n <= 0:
-        raise argparse.ArgumentTypeError("--dram-mb must be positive")
-    return n
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+    af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
+    d = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    return float(np.dot(af, bf) / d) if d > 0 else 1.0
 
 
-def _resolve_verilator_bin(args: argparse.Namespace) -> str | None:
-    return args.verilator_bin or getattr(args, "axi_bin", None) or os.environ.get("VELTA_VERILATOR_BIN")
+def _verify_mlp() -> int:
+    rng, g = np.random.default_rng(0), IRGraph("verify_mlp")
+    x = g.input("x", (2, 128), "bf16")
+    wg, wu, wd = (g.weight(n, rng.standard_normal(sh).astype(np.float32) * 0.1, "mx8") for n, sh in (("wg", (256, 128)), ("wu", (256, 128)), ("wd", (128, 256))))
+    y = g.swiglu(x, wg, wu, wd, fmt="mx8")
+    g.mark_output(y)
+    cg, xin = compile_graph(g, cfg=RTL_EXACT_CFG), rng.standard_normal((2, 128)).astype(np.float32)
+    outs, res = cg.execute(SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG), {"x": xin})
+    g0 = xin @ g.weights["wg"].T
+    c = _cos(outs[y], ((g0 / (1.0 + np.exp(-g0))) * (xin @ g.weights["wu"].T)) @ g.weights["wd"].T)
+    print(f"verify mlp [sim]: cos={c:.6f} bank_proof={cg.bank_proof.verified} conflicts={res.bank_conflicts} cycles={res.cycles}")
+    return 0 if (c > 0.999 and cg.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
-def build_parser() -> argparse.ArgumentParser:
-    fmt_cls = argparse.ArgumentDefaultsHelpFormatter
-    ap = argparse.ArgumentParser(
-        prog="velta",
-        description="Velta on-device AI accelerator CLI",
-        formatter_class=fmt_cls,
-    )
-    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    r = sub.add_parser("run", help="Compile and run autoregressive decode on Velta", formatter_class=fmt_cls)
-    r.add_argument("--model", required=True, help="Path to safetensors dir, .gguf file, or cached HF repo ID")
-    r.add_argument("--prompt", default="The capital of France is", help="Input prompt text")
-    r.add_argument("--tokens", type=int, default=8, help="Number of new tokens to generate")
-    r.add_argument("--backend", choices=["sim", "verilator-axi4", "native-verilator", "fpga"], default="sim", help="Execution backend")
-    r.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge", help="Hardware profile")
-    r.add_argument("--fmt", choices=["mx4", "int4", "mx8", "int8", "bf16"], default="mx4", help="Linear weight quantization format")
-    r.add_argument("--layers", type=int, default=None, help="Optional layer cap (e.g. 1 for fast Verilator runs)")
-    r.add_argument(
-        "--dram-mb",
-        type=_positive_int,
-        default=None,
-        help="DRAM size in MiB (defaults: sim=256/1600, verilator-axi4=128, fpga=64)",
-    )
-    r.add_argument(
-        "--verilator-bin",
-        default=None,
-        help="Path to Vvelta_axi_top binary (or set VELTA_VERILATOR_BIN)",
-    )
-    r.add_argument("--axi-bin", default=None, help=argparse.SUPPRESS)
-    r.add_argument("--dram-mode", choices=["fixed", "ddr4", "lpddr5x"], default="fixed", help="DRAM timing model for verilator-axi4")
-    r.add_argument("--ctrl-dev", default="/dev/uio0", help="FPGA AXI4-Lite UIO/XDMA device")
-    r.add_argument("--dram-dev", default="/dev/mem", help="FPGA DRAM device")
-
-    p = sub.add_parser("profile", help="Profile a target with timeline, utilization, and roofline metrics", formatter_class=fmt_cls)
-    p.add_argument("--target", required=True, help="Built-in target (smollm|qwen3.5|whisper|dit|cnn) or pkg.mod:factory")
-    p.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge", help="Hardware profile")
-    p.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
-    p.add_argument("--top", type=int, default=10, help="Number of top hotspot ops to display")
-    p.add_argument("--chrome-trace", default=None, help="Write Chrome/Perfetto Trace Event JSON to path")
-    p.add_argument("--json", dest="json_out", default=None, help="Write ProfileReport JSON to path")
-
-    s = sub.add_parser("sanitize", help="Run static + dynamic hardware sanitizer on a target or .vbin binary", formatter_class=fmt_cls)
-    s.add_argument("--target", required=True, help="Built-in target, pkg.mod:factory, or path to .vbin program")
-    s.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="edge", help="Hardware profile")
-    s.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
-    s.add_argument("--static-only", action="store_true", help="Run static verification only (skip TileSim)")
-    s.add_argument("--strict", action="store_true", help="Treat WARN findings as failures")
-
-    v = sub.add_parser("verify", help="Verify a target against PyTorch FP32, [sim], sanitizer, and optional RTL", formatter_class=fmt_cls)
-    v.add_argument("--target", required=True, help="Built-in target (smollm|qwen3.5|whisper|dit|cnn) or pkg.mod:factory")
-    v.add_argument("--profile", choices=["edge", "fpga", "rtl-exact"], default="rtl-exact", help="Hardware profile")
-    v.add_argument("--fmt", choices=["bf16", "mx8", "int8", "mx4", "int4"], default="bf16", help="Linear weight quantization format")
-    v.add_argument(
-        "--verilator-bin",
-        default=None,
-        help="Optional Vvelta_axi_top binary (or set VELTA_VERILATOR_BIN)",
-    )
-    v.add_argument("--dram-mode", choices=["fixed", "ddr4", "lpddr5x"], default="fixed", help="DRAM timing model")
-    v.add_argument("--cos-tol", type=float, default=0.99, help="Minimum cosine similarity threshold")
-    v.add_argument("--json", dest="json_out", default=None, help="Write VerifyReport JSON to path")
-    return ap
+def _verify_smollm() -> int:
+    path = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
+    if path is None:
+        print("HuggingFaceTB/SmolLM-135M not cached locally", file=sys.stderr)
+        return 1
+    st, p = SafetensorsStore.open(path), "model.layers.0."
+    wn, wg, wu, wd = (st.load(p + k) for k in ("post_attention_layernorm.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"))
+    xin, g = np.random.default_rng(1).standard_normal((1, wn.shape[0])).astype(np.float32), IRGraph("smollm_mlp")
+    y = g.swiglu(g.rmsnorm(g.input("x", xin.shape, "bf16"), g.const("norm", wn, "fp32"), eps=1e-5, out_dtype="bf16"), g.weight("wg", wg, "mx8"), g.weight("wu", wu, "mx8"), g.weight("wd", wd, "mx8"), fmt="mx8")
+    g.mark_output(y)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
+    outs, res = cg.execute(SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG), {"x": xin})
+    xn = xin / np.sqrt(np.mean(xin * xin, axis=-1, keepdims=True) + 1e-5) * wn
+    g0 = xn @ wg.T
+    c = _cos(outs[y], ((g0 / (1.0 + np.exp(-g0))) * (xn @ wu.T)) @ wd.T)
+    print(f"verify smollm [sim]: cos={c:.6f} bank_proof={cg.bank_proof.verified} conflicts={res.bank_conflicts} cycles={res.cycles} overlap={res.overlap_cycles}")
+    return 0 if (c > 0.995 and cg.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
-def _cmd_run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if args.tokens < 0:
-        ap.error("--tokens must be non-negative")
-    if args.layers is not None and args.layers <= 0:
-        ap.error("--layers must be positive")
+def _verify_torch(target: str) -> int:
+    if not _has_torch():
+        print(f"Target {target!r} requires optional PyTorch (`pip install velta[torch]`)", file=sys.stderr)
+        return 2
+    import torch, torch.nn as nn, torch.nn.functional as F
+    from velta.torch_frontend import compile as vcompile
 
-    model_path = resolve_model_path(args.model)
-    store = GGUFStore.open(model_path) if model_path.suffix == ".gguf" else SafetensorsStore.open(model_path)
-    cfg = _PROFILES[args.profile]
-    is_hybrid = isinstance(store, SafetensorsStore) and "layer_types" in store.config.get("text_config", store.config)
-
-    backend: VeltaBackend
-    verilator_bin = _resolve_verilator_bin(args)
-    if args.backend == "sim":
-        dram_mb = args.dram_mb if args.dram_mb is not None else (1600 if is_hybrid else 256)
-        backend = SimBackend(dram_mb=dram_mb, cfg=cfg)
-    elif args.backend in ("verilator-axi4", "native-verilator"):
-        dram_mb = args.dram_mb if args.dram_mb is not None else 128
-        rtl_cfg = RTL_EXACT_CFG if args.profile == "rtl-exact" else FPGA_DDR4_CFG
-        if args.profile == "edge":
-            print(
-                f"Note: --profile edge (4 MB SRAM) switched to FPGA_DDR4_CFG (1 MB RTL SRAM) for {args.backend}."
-            )
-        backend = VerilatorAXIBackend(
-            axi_bin=verilator_bin,
-            dram_mb=dram_mb,
-            cfg=rtl_cfg,
-            dram_mode=args.dram_mode,
-        )
+    torch.manual_seed(0)
+    if target == "cnn":
+        m, x = nn.Sequential(nn.Conv2d(8, 8, 3, padding=1, groups=8), nn.GroupNorm(4, 8), nn.ReLU(), nn.Conv2d(8, 16, 1)).eval(), torch.randn(1, 8, 8, 8)
+    elif target == "transformer":
+        class Block(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.n1, self.n2, self.qkv, self.o = nn.RMSNorm(64), nn.RMSNorm(64), nn.Linear(64, 192, bias=False), nn.Linear(64, 64, bias=False)
+                self.wg, self.wu, self.wd = nn.Linear(64, 128, bias=False), nn.Linear(64, 128, bias=False), nn.Linear(128, 64, bias=False)
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                q, k, v = self.qkv(self.n1(t)).view(1, 4, 3, 2, 32).permute(2, 0, 3, 1, 4).unbind(0)
+                t = t + self.o(F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(1, 4, 64))
+                h = self.n2(t)
+                return t + self.wd(F.silu(self.wg(h)) * self.wu(h))
+        m, x = Block().eval(), torch.randn(1, 4, 64)
     else:
-        dram_mb = args.dram_mb if args.dram_mb is not None else 64
-        if args.profile != "fpga":
-            print(f"Note: --profile {args.profile} switched to FPGA_DDR4_CFG (1 MB RTL SRAM) for fpga.")
-        backend = FPGAMmioBackend(
-            args.ctrl_dev, args.dram_dev, dram_size=dram_mb * 1024 * 1024, cfg=FPGA_DDR4_CFG
-        )
-
-    try:
-        try:
-            from transformers import AutoTokenizer
-        except ImportError as exc:
-            _raise_torch_extra(exc)
-        tok_src = str(model_path if model_path.is_dir() else model_path.parent)
-        try:
-            tok = AutoTokenizer.from_pretrained(tok_src, local_files_only=True)
-        except Exception as exc:
-            if model_path.suffix == ".gguf":
-                ap.error(
-                    f"Standalone GGUF file {model_path} requires sibling tokenizer files "
-                    f"(tokenizer.json / tokenizer_config.json) in {tok_src}: {exc}"
-                )
-            raise
-        prompt_ids = tok.encode(args.prompt, add_special_tokens=False)
-        if not prompt_ids:
-            ap.error("--prompt produced 0 tokens; provide a non-empty prompt")
-
-        max_ctx = len(prompt_ids) + args.tokens + 8
-        if is_hybrid:
-            cm = CompiledHybridModel(
-                store, backend=backend, linear_fmt=args.fmt, gate_fmt="mx8", head_fmt="mx8",
-                max_ctx=max_ctx, n_layers=args.layers,
-            )
-        else:
-            cm = CompiledTransformer(
-                store, backend=backend, linear_fmt=args.fmt, head_fmt="mx8",
-                max_ctx=max_ctx, n_layers=args.layers,
-            )
-
-        generated = list(prompt_ids)
-        for pos, tid in enumerate(prompt_ids):
-            if is_hybrid:
-                logits, res = cm.run_token_exec(tid, pos, compute_logits=(pos == len(prompt_ids) - 1))
-            else:
-                logits, res = cm.run_token_exec(tid, pos)
-        for step in range(args.tokens):
-            nxt = int(np.argmax(logits))
-            generated.append(nxt)
-            if step + 1 < args.tokens:
-                logits, res = cm.run_token_exec(nxt, len(generated) - 1)
-
-        print(f"Model:   {args.model} (layers={cm.n_layers}, fmt={args.fmt.upper()}, dram={cm.dram_used_bytes/1e6:.1f} MB)")
-        print(f"Output:  {tok.decode(generated)!r}")
-        if res.tag == "[sim]":
-            print(
-                f"Metrics: {res.tag} cycles={res.cycles} insts={res.insts} "
-                f"DRAM_BW={res.eff_dram_bw_gbs:.1f}/{cfg.dram_bw_gbs:.1f} GB/s ({res.dram_bw_util_pct:.1f}%) "
-                f"overlap={res.overlap_cycles} bank_conflicts={res.bank_conflicts} mJ/tok={res.energy_mj:.2f}"
-            )
-        else:
-            print(
-                f"Metrics: {res.tag} cycles={res.cycles} insts={res.insts} dma_cyc={res.dma_cycles} "
-                f"overlap={res.overlap_cycles} axi_bursts={res.axi_bursts} avg_beats={res.axi_avg_beats:.1f} "
-                f"bank_conflicts={res.bank_conflicts}"
-            )
-    finally:
-        if hasattr(backend, "close"):
-            backend.close()
+        class DeltaStep(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.qkv, self.gate = nn.Linear(32, 96, bias=False), nn.Linear(32, 2, bias=False)
+                self.register_buffer("state", torch.zeros(1, 2, 16, 16))
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                q, k, v = self.qkv(t).view(1, 3, 2, 16).unbind(1)
+                k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-5)
+                s_new = torch.sigmoid(self.gate(t)).view(1, 2, 1, 1) * self.state + k.unsqueeze(-1) * (v - (self.state @ k.unsqueeze(-1)).squeeze(-1)).unsqueeze(-2)
+                self.state.copy_(s_new)
+                return (s_new @ q.unsqueeze(-1)).squeeze(-1)
+        m, x = DeltaStep().eval(), torch.randn(1, 32)
+    vm = vcompile(m, x, linear_fmt="mx8")
+    with torch.no_grad():
+        c = _cos(vm(x).numpy(), m(x).numpy())
+    res = vm.last_result
+    assert res is not None
+    print(f"verify {target} [sim]: cos={c:.6f} bank_proof={vm.bank_proof.verified} conflicts={res.bank_conflicts} cycles={res.cycles}")
+    return 0 if (c > 0.99 and vm.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
-def _cmd_profile(args: argparse.Namespace) -> None:
-    try:
-        from velta.torch_frontend import compile as velta_compile
-        from velta.verify import resolve_target
-
-        cfg = _PROFILES[args.profile]
-        _, vel_mod, input_steps, _ = resolve_target(args.target)
-        vm = velta_compile(vel_mod, input_steps[0], cfg=cfg, linear_fmt=args.fmt)
-    except ImportError as exc:
-        _raise_torch_extra(exc)
-    rep = profile_compiled(vm, input_steps[0], cfg=cfg)
-    print(rep.format_table(top=args.top))
-    if args.chrome_trace:
-        Path(args.chrome_trace).write_text(json.dumps(rep.to_chrome_trace(), indent=2) + "\n", encoding="utf-8")
-    if args.json_out:
-        Path(args.json_out).write_text(rep.to_json() + "\n", encoding="utf-8")
-
-
-def _cmd_sanitize(args: argparse.Namespace) -> None:
-    cfg = _PROFILES[args.profile]
-    tpath = Path(args.target).expanduser()
-    if tpath.is_file() or args.target.endswith(".vbin"):
-        prog = tpath.read_bytes()
-        dram_file = tpath.parent / "dram_init.bin"
-        if args.static_only or not dram_file.is_file():
-            rep = sanitize_static(prog, cfg, dram_bytes=dram_file.stat().st_size if dram_file.is_file() else None, strict=args.strict)
-        else:
-            rep = sanitize_program(prog, dram_file.read_bytes(), cfg, run_dynamic=True, strict=args.strict)
-    else:
-        try:
-            from velta.torch_frontend import compile as velta_compile
-            from velta.verify import resolve_target
-
-            _, vel_mod, input_steps, _ = resolve_target(args.target)
-            vm = velta_compile(vel_mod, input_steps[0], cfg=cfg, linear_fmt=args.fmt)
-        except ImportError as exc:
-            _raise_torch_extra(exc)
-        rep = sanitize_compiled(vm, input_steps[0], cfg=cfg, run_dynamic=not args.static_only, strict=args.strict)
-
-    print(rep.format_report())
-    if not rep.passed:
-        raise SystemExit(1)
-
-
-def _cmd_verify(args: argparse.Namespace) -> None:
-    from velta.verify import verify_target
-
-    verilator_bin = _resolve_verilator_bin(args)
-    cfg = _PROFILES[args.profile]
-    if verilator_bin is not None and args.profile == "edge":
-        print("Note: --profile edge (4 MB SRAM) switched to RTL_EXACT_CFG (1 MB RTL SRAM) for Verilator verification.")
-        cfg = RTL_EXACT_CFG
-    try:
-        rep = verify_target(
-            args.target,
-            fmt=args.fmt,
-            cfg=cfg,
-            verilator_bin=verilator_bin,
-            dram_mode=args.dram_mode,
-            cos_tol=args.cos_tol,
-        )
-    except ImportError as exc:
-        _raise_torch_extra(exc)
-    print(rep.format_table())
-    if args.json_out:
-        Path(args.json_out).write_text(rep.to_json() + "\n", encoding="utf-8")
-    if not rep.passed:
-        raise SystemExit(1)
-
-
-def main(argv: list[str] | None = None) -> None:
-    ap = build_parser()
-    args = ap.parse_args(argv)
-    if args.cmd == "run":
-        _cmd_run(ap, args)
-    elif args.cmd == "profile":
-        _cmd_profile(args)
-    elif args.cmd == "sanitize":
-        _cmd_sanitize(args)
-    elif args.cmd == "verify":
-        _cmd_verify(args)
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="velta", description="Velta v0.2 deterministic AI accelerator CLI")
+    ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
+    vp = ap.add_subparsers(dest="cmd").add_parser("verify", help="Compile and verify a target workload on TileSim")
+    vp.add_argument("--target", choices=("mlp", "cnn", "transformer", "deltanet", "smollm"), default="mlp")
+    ns = ap.parse_args(argv)
+    if ns.version:
+        print(f"velta {__version__} (ISA {ISA_VERSION})")
+        return 0
+    if ns.cmd == "verify":
+        return _verify_mlp() if ns.target == "mlp" else (_verify_smollm() if ns.target == "smollm" else _verify_torch(ns.target))
+    ap.print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

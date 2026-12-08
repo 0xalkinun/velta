@@ -1,137 +1,146 @@
-"""Velta v0.1 minimal 16-opcode, fixed 128-bit (16-byte) ISA encoding.
-
-Every instruction encodes to exactly 16 bytes (little-endian) so the RTL
-sequencer decodes in 1 cycle with zero variable-length complexity:
-
-  Format A — Compute / Vector / State / Control (opcodes 0x4..0xF):
-    [0]     opcode(4b) | flags(4b)
-    [1]     subop(8b)
-    [2..4]  dst(24b)   SRAM byte address (up to 16 MB) or LOOP target_pc
-    [5..7]  src0(24b)  SRAM byte address
-    [8..10] src1(24b)  SRAM byte address
-    [11..12] dim0(16b) M / rows / count / aux
-    [13..15] dim1(12b) | dim2(12b)   (N | K, packed in 3 bytes)
-
-  Format B — Async DMA (opcodes 0x0..0x3):
-    [0]     opcode(4b) | flags(4b)
-    [1]     slot(4b)   | fmt(4b)
-    [2..4]  sram_addr(24b)
-    [5..9]  dram_addr(40b)  DRAM byte address (up to 1 TB)
-    [10..12] size(24b)      transfer bytes (or rows:12 | cols:12 for 2D/GATHER)
-    [13..15] stride(24b)    2D DRAM row stride or gather index SRAM addr
-"""
+"""Velta v0.2 minimal 8-opcode, fixed 128-bit (16-byte) ISA."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, IntFlag
 import operator
+
+ISA_VERSION = "v0.2"
+INST_BYTES = 16
 
 
 class Op(IntEnum):
-    DMA_LOAD = 0x0
-    DMA_LOAD_2D = 0x1
-    DMA_GATHER = 0x2
-    DMA_STORE = 0x3
-    MATMUL_MX4 = 0x4
-    MATMUL_MX8 = 0x5
-    MATMUL_BF16 = 0x6
-    VEC_ELEMWISE = 0x7
-    VEC_REDUCE = 0x8
-    ROPE = 0x9
-    CONV_STEP = 0xA
-    SSM_STEP = 0xB
-    RESIZE_POOL = 0xC
-    WAIT = 0xD
-    LOOP = 0xE
-    HALT = 0xF
+    DMA = 0x0
+    GEMM = 0x1
+    ALU = 0x2
+    SFU = 0x3
+    REDUCE = 0x4
+    WAIT = 0x5
+    LOOP = 0x6
+    HALT = 0x7
 
 
-class FmtCode(IntEnum):
-    BF16 = 0
-    MX4 = 1
-    INT4 = 2
-    MX8 = 3
-    INT8 = 4
-    FP32 = 5
+class DmaOp(IntEnum):
+    LOAD_1D = 0
+    STORE_1D = 1
+    LOAD_2D = 2
+    STORE_2D = 3
+    GATHER = 4
 
 
-FMT_TO_CODE = {
-    "bf16": FmtCode.BF16,
-    "mx4": FmtCode.MX4,
-    "int4": FmtCode.INT4,
-    "mx8": FmtCode.MX8,
-    "int8": FmtCode.INT8,
-    "fp32": FmtCode.FP32,
-}
-CODE_TO_FMT = {int(v): k for k, v in FMT_TO_CODE.items()}
+class GemmFmt(IntEnum):
+    MX4 = 0
+    MX8 = 1
+    BF16 = 2
 
 
-class VecOp(IntEnum):
+class GemmFlag(IntFlag):
+    NONE = 0
+    ACCUMULATE = 1 << 0
+    OUT_FP32 = 1 << 1
+    TRANSPOSE_B = 1 << 2
+    SRC1_FP32 = 1 << 3
+
+
+class AluOp(IntEnum):
     ADD = 0
     SUB = 1
     MUL = 2
-    SCALE = 3
-    SILU = 4
-    GELU = 5
-    RELU = 6
-    SIGMOID = 7
-    EXP = 8
-    COPY = 9
+    MAX = 3
+    MIN = 4
+    NEG = 5
+    ABS = 6
+    COPY = 7
+    CAST = 8
+
+
+class SfuOp(IntEnum):
+    EXP2 = 0
+    RECIP = 1
+    RSQRT = 2
 
 
 class ReduceOp(IntEnum):
-    RMSNORM = 0
-    SOFTMAX = 1
-    SUM = 2
-    MAX = 3
-    MEAN = 4
+    SUM = 0
+    MAX = 1
 
 
-class PoolOp(IntEnum):
-    MAXPOOL = 0
-    AVGPOOL = 1
-    BILINEAR = 2
+class VecFlag(IntFlag):
+    NONE = 0
+    SRC0_FP32 = 1 << 0
+    SRC1_FP32 = 1 << 1
+    OUT_FP32 = 1 << 2
 
 
-# WAIT flags (used with Op.WAIT; aliases WAIT_DMA / WAIT_COMP)
-WAIT_DMA = 0x1
-WAIT_COMP = 0x2
-WAIT_ALL = 0x3
-
-# MATMUL flags
-MM_SUBFMT_ALT = 0x1  # INT4 for MATMUL_MX4, INT8 for MATMUL_MX8
-MM_SRC1_FP32 = 0x1   # src1 (B) is IEEE-754 FP32 (4B/elem) on MATMUL_BF16 (alias of MM_SUBFMT_ALT)
-MM_TRANSPOSE_B = 0x2 # B stored as [K, N] in SRAM (MATMUL_BF16 attention V / recurrent state)
-MM_ACCUMULATE = 0x4  # Accumulate into existing FP32 dst buffer
-MM_OUT_FP32 = 0x8    # Keep output in FP32 (otherwise round to BF16)
-
-# VEC_ELEMWISE flags (orthogonal FP32 operand/output precision)
-VEC_SRC0_FP32 = 0x1  # src0 is IEEE-754 FP32 (4B/elem) instead of BF16
-VEC_SRC1_FP32 = 0x2  # src1 is IEEE-754 FP32 (4B/elem) instead of BF16
-VEC_DST_FP32 = 0x4   # dst is IEEE-754 FP32 (4B/elem) instead of BF16
-VEC_FP32 = VEC_SRC0_FP32 | VEC_SRC1_FP32 | VEC_DST_FP32
-
-DMA_OPS = frozenset({Op.DMA_LOAD, Op.DMA_LOAD_2D, Op.DMA_GATHER, Op.DMA_STORE})
+class Bcast(IntEnum):
+    ELEM = 0
+    SCALAR = 1
+    ROW = 2
+    COL = 3
 
 
-@dataclass(frozen=True)
+class WaitFlag(IntFlag):
+    WAIT_DMA = 1
+    WAIT_COMP = 2
+    WAIT_ALL = 3
+
+
+_SUBOP_ENUM = {Op.DMA: DmaOp, Op.GEMM: GemmFmt, Op.ALU: AluOp, Op.SFU: SfuOp, Op.REDUCE: ReduceOp}
+
+
+def _u(name: str, val: object, hi: int, lbl: object, lo: int = 0) -> int:
+    if isinstance(val, bool):
+        raise TypeError(f"ISA {name} must be an integer for {lbl}, got bool")
+    iv = operator.index(val)
+    if not (lo <= iv <= hi):
+        raise ValueError(f"ISA {name} out of range for {lbl}: {iv} (expected {lo}..0x{hi:X})")
+    return iv
+
+
+def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: int) -> None:
+    if op in _SUBOP_ENUM:
+        _SUBOP_ENUM[op](subop)
+    elif subop != 0:
+        raise ValueError(f"ISA subop must be 0 for {op.name}, got {subop}")
+    if op not in (Op.DMA, Op.WAIT) and slot != 0:
+        raise ValueError(f"ISA slot must be 0 for {op.name}, got {slot}")
+    if op == Op.DMA and (flags != 0 or slot > 3):
+        raise ValueError(f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)")
+    elif op == Op.GEMM:
+        if subop != GemmFmt.BF16 and (flags & (GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32)):
+            raise ValueError("ISA TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
+        if (flags & GemmFlag.ACCUMULATE) and not (flags & GemmFlag.OUT_FP32):
+            raise ValueError("ISA GEMM ACCUMULATE requires OUT_FP32")
+    elif op == Op.ALU:
+        if flags > 0x7:
+            raise ValueError(f"ISA flags out of range for ALU: {flags} (expected 0..7)")
+        Bcast(dim2)
+    elif op in (Op.SFU, Op.REDUCE) and flags not in (0, 1, 4, 5):
+        raise ValueError(f"ISA flags invalid for {op.name}: {flags} (expected 0, 1, 4, or 5)")
+    elif op == Op.WAIT and not (1 <= flags <= 3):
+        raise ValueError(f"ISA flags out of range for WAIT: {flags} (expected 1..3)")
+    elif op == Op.LOOP and (flags != 0 or dim0 < 1):
+        raise ValueError(f"ISA invalid LOOP: flags={flags} (expected 0), count={dim0} (expected >= 1)")
+    elif op == Op.HALT and flags != 0:
+        raise ValueError(f"ISA flags must be 0 for HALT, got {flags}")
+
+
+@dataclass(frozen=True, slots=True)
 class Inst:
-    """Single 128-bit Velta instruction."""
+    """Single 128-bit Velta v0.2 instruction."""
 
     op: Op
     flags: int = 0
     subop: int = 0
-    # Compute/control fields
+    slot: int = 0
     dst: int = 0
     src0: int = 0
     src1: int = 0
     dim0: int = 0
     dim1: int = 0
     dim2: int = 0
-    # DMA fields (used when op in DMA_OPS)
-    slot: int = 0
-    fmt: int = 0
     sram_addr: int = 0
     dram_addr: int = 0
     size: int = 0
@@ -139,100 +148,125 @@ class Inst:
 
     def encode(self) -> bytes:
         """Encode instruction into exact 16-byte little-endian hardware word."""
-        op_lbl = getattr(self.op, "name", self.op)
-
-        def _u(name: str, val: object, mask: int) -> int:
-            if isinstance(val, bool):
-                raise TypeError(f"ISA {name} must be an integer for {op_lbl}, got bool")
-            iv = operator.index(val)
-            if not (0 <= iv <= mask):
-                raise ValueError(f"ISA {name} out of range for {op_lbl}: {iv} (expected 0..0x{mask:X})")
-            return iv
-
-        op_code = _u("op", self.op, 0xF)
-        flags = _u("flags", self.flags, 0xF)
-        b0 = (op_code | (flags << 4)).to_bytes(1, "little")
-        if self.op in DMA_OPS:
-            slot = _u("slot", self.slot, 0xF)
-            fmt = _u("fmt", self.fmt, 0xF)
-            sram_addr = _u("sram_addr", self.sram_addr, 0xFFFFFF)
-            dram_addr = _u("dram_addr", self.dram_addr, 0xFFFFFFFFFF)
-            size = _u("size", self.size, 0xFFFFFF)
-            stride = _u("stride", self.stride, 0xFFFFFF)
-            b1 = (slot | (fmt << 4)).to_bytes(1, "little")
-            return (
-                b0
-                + b1
-                + sram_addr.to_bytes(3, "little")
-                + dram_addr.to_bytes(5, "little")
-                + size.to_bytes(3, "little")
-                + stride.to_bytes(3, "little")
-            )
-        subop = _u("subop", self.subop, 0xFF)
-        dst = _u("dst", self.dst, 0xFFFFFF)
-        src0 = _u("src0", self.src0, 0xFFFFFF)
-        src1 = _u("src1", self.src1, 0xFFFFFF)
-        dim0 = _u("dim0", self.dim0, 0xFFFF)
-        dim1 = _u("dim1", self.dim1, 0xFFF)
-        dim2 = _u("dim2", self.dim2, 0xFFF)
-        b1 = subop.to_bytes(1, "little")
-        dims_12 = dim1 | (dim2 << 12)
-        return (
-            b0
-            + b1
-            + dst.to_bytes(3, "little")
-            + src0.to_bytes(3, "little")
-            + src1.to_bytes(3, "little")
-            + dim0.to_bytes(2, "little")
-            + dims_12.to_bytes(3, "little")
-        )
+        lbl = getattr(self.op, "name", self.op)
+        op_e = Op(_u("op", self.op, 0x7, lbl))
+        flags = _u("flags", self.flags, 0xF, op_e.name)
+        subop = _u("subop", self.subop, 0xF, op_e.name)
+        slot = _u("slot", self.slot, 0xF, op_e.name)
+        hdr = bytes((op_e | (flags << 4), subop | (slot << 4)))
+        if op_e == Op.DMA:
+            for k in ("dst", "src0", "src1", "dim0", "dim1", "dim2"):
+                if _u(k, getattr(self, k), 0xFFFFFF, op_e.name) != 0:
+                    raise ValueError(f"ISA {k} must be 0 for DMA")
+            _check_semantic(op_e, flags, subop, slot, 0, 0)
+            sa = _u("sram_addr", self.sram_addr, 0xFFFFFF, op_e.name)
+            da = _u("dram_addr", self.dram_addr, 0xFFFFFFFFFF, op_e.name)
+            sz, st = _u("size", self.size, 0xFFFFFF, op_e.name), _u("stride", self.stride, 0xFFFFFF, op_e.name)
+            return hdr + sa.to_bytes(3, "little") + da.to_bytes(5, "little") + sz.to_bytes(3, "little") + st.to_bytes(3, "little")
+        for k in ("sram_addr", "dram_addr", "size", "stride"):
+            if _u(k, getattr(self, k), 0xFFFFFFFFFF, op_e.name) != 0:
+                raise ValueError(f"ISA {k} must be 0 for {op_e.name}")
+        dst = _u("dst", self.dst, 0xFFFFFF, op_e.name)
+        src0 = _u("src0", self.src0, 0xFFFFFF, op_e.name)
+        src1 = _u("src1", self.src1, 0xFFFFFF, op_e.name)
+        dim0 = _u("dim0", self.dim0, 0xFFFF, op_e.name)
+        dim1 = _u("dim1", self.dim1, 0xFFF, op_e.name)
+        dim2 = _u("dim2", self.dim2, 0xFFF, op_e.name)
+        _check_semantic(op_e, flags, subop, slot, dim0, dim2)
+        return hdr + dst.to_bytes(3, "little") + src0.to_bytes(3, "little") + src1.to_bytes(3, "little") + dim0.to_bytes(2, "little") + (dim1 | (dim2 << 12)).to_bytes(3, "little")
 
     @classmethod
-    def decode(cls, word: bytes) -> Inst:
+    def decode(cls, raw: bytes | bytearray | memoryview) -> Inst:
         """Decode a 16-byte little-endian hardware instruction word."""
-        if len(word) != 16:
-            raise ValueError(f"Expected 16-byte instruction, got {len(word)}")
-        op = Op(word[0] & 0xF)
-        flags = (word[0] >> 4) & 0xF
-        if op in DMA_OPS:
+        b = bytes(raw)
+        if len(b) != INST_BYTES:
+            raise ValueError(f"Expected {INST_BYTES}-byte instruction, got {len(b)}")
+        op = Op(b[0] & 0xF)
+        flags, subop, slot = (b[0] >> 4) & 0xF, b[1] & 0xF, (b[1] >> 4) & 0xF
+        if op == Op.DMA:
+            _check_semantic(op, flags, subop, slot, 0, 0)
             return cls(
-                op=op,
-                flags=flags,
-                slot=word[1] & 0xF,
-                fmt=(word[1] >> 4) & 0xF,
-                sram_addr=int.from_bytes(word[2:5], "little"),
-                dram_addr=int.from_bytes(word[5:10], "little"),
-                size=int.from_bytes(word[10:13], "little"),
-                stride=int.from_bytes(word[13:16], "little"),
+                op=op, flags=flags, subop=subop, slot=slot,
+                sram_addr=int.from_bytes(b[2:5], "little"), dram_addr=int.from_bytes(b[5:10], "little"),
+                size=int.from_bytes(b[10:13], "little"), stride=int.from_bytes(b[13:16], "little"),
             )
-        dims_12 = int.from_bytes(word[13:16], "little")
+        dim0 = int.from_bytes(b[11:13], "little")
+        d12 = int.from_bytes(b[13:16], "little")
+        dim1, dim2 = d12 & 0xFFF, (d12 >> 12) & 0xFFF
+        _check_semantic(op, flags, subop, slot, dim0, dim2)
         return cls(
-            op=op,
-            flags=flags,
-            subop=word[1],
-            dst=int.from_bytes(word[2:5], "little"),
-            src0=int.from_bytes(word[5:8], "little"),
-            src1=int.from_bytes(word[8:11], "little"),
-            dim0=int.from_bytes(word[11:13], "little"),
-            dim1=dims_12 & 0xFFF,
-            dim2=(dims_12 >> 12) & 0xFFF,
+            op=op, flags=flags, subop=subop, slot=slot,
+            dst=int.from_bytes(b[2:5], "little"), src0=int.from_bytes(b[5:8], "little"),
+            src1=int.from_bytes(b[8:11], "little"), dim0=dim0, dim1=dim1, dim2=dim2,
         )
 
 
-def encode_program(insts: list[Inst]) -> bytes:
+def encode_program(insts: Sequence[Inst]) -> bytes:
     return b"".join(i.encode() for i in insts)
 
 
-def decode_program(blob: bytes) -> list[Inst]:
-    if len(blob) % 16 != 0:
-        raise ValueError(f"Program length {len(blob)} is not a multiple of 16 bytes")
-    return [Inst.decode(blob[i : i + 16]) for i in range(0, len(blob), 16)]
+def decode_program(raw: bytes | bytearray | memoryview) -> list[Inst]:
+    mv = memoryview(raw)
+    if len(mv) % INST_BYTES != 0:
+        raise ValueError(f"Program length {len(mv)} is not a multiple of {INST_BYTES} bytes")
+    return [Inst.decode(mv[i : i + INST_BYTES]) for i in range(0, len(mv), INST_BYTES)]
 
 
-# Convenience assembler aliases
-def wait_dma(slot_mask: int = 0xF) -> Inst:
-    return Inst(op=Op.WAIT, flags=WAIT_DMA, subop=slot_mask)
+def _pack_2d(hi: int, lo: int, name: str) -> int:
+    return (_u("rows", hi, 0xFFF, name) << 12) | _u("row_bytes", lo, 0xFFF, name)
+
+
+def dma_load(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
+    return Inst(Op.DMA, subop=DmaOp.LOAD_1D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=size)
+
+
+def dma_store(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
+    return Inst(Op.DMA, subop=DmaOp.STORE_1D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=size)
+
+
+def dma_load_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
+    return Inst(Op.DMA, subop=DmaOp.LOAD_2D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(rows, row_bytes, "LOAD_2D"), stride=stride)
+
+
+def dma_store_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
+    return Inst(Op.DMA, subop=DmaOp.STORE_2D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(rows, row_bytes, "STORE_2D"), stride=stride)
+
+
+def dma_gather(sram_addr: int, dram_addr: int, n_idx: int, row_bytes: int, idx_sram_addr: int, slot: int = 0) -> Inst:
+    return Inst(Op.DMA, subop=DmaOp.GATHER, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(n_idx, row_bytes, "GATHER"), stride=idx_sram_addr)
+
+
+def gemm(dst: int, src0: int, src1: int, m: int, n: int, k: int, fmt: GemmFmt = GemmFmt.MX4, flags: int = 0) -> Inst:
+    return Inst(Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k)
+
+
+def alu(subop: AluOp, dst: int, src0: int, src1: int = 0, rows: int = 1, cols: int = 1, bcast: Bcast = Bcast.ELEM, flags: int = 0) -> Inst:
+    return Inst(Op.ALU, flags=flags, subop=subop, dst=dst, src0=src0, src1=src1, dim0=rows, dim1=cols, dim2=bcast)
+
+
+def sfu(subop: SfuOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
+    return Inst(Op.SFU, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
+
+
+def reduce(subop: ReduceOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
+    return Inst(Op.REDUCE, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
+
+
+def wait_dma(slot_mask: int = 0) -> Inst:
+    return Inst(Op.WAIT, flags=WaitFlag.WAIT_DMA, slot=slot_mask)
 
 
 def wait_comp() -> Inst:
-    return Inst(op=Op.WAIT, flags=WAIT_COMP)
+    return Inst(Op.WAIT, flags=WaitFlag.WAIT_COMP)
+
+
+def wait_all(slot_mask: int = 0) -> Inst:
+    return Inst(Op.WAIT, flags=WaitFlag.WAIT_ALL, slot=slot_mask)
+
+
+def loop(target_pc: int, count: int) -> Inst:
+    return Inst(Op.LOOP, dst=target_pc, dim0=count)
+
+
+def halt() -> Inst:
+    return Inst(Op.HALT)
