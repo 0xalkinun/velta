@@ -1,0 +1,3 @@
+include LICENSE CLA.md README.md test.py tests/__init__.py
+include velta/csrc/velta.h velta/csrc/libvelta.cpp velta/csrc/Makefile
+global-exclude *.so *.pyc *.pyo __pycache__

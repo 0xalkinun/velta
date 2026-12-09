@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,13 +8,13 @@ version = "0.2.0"
 description = "Compiler-first deterministic AI accelerator stack"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "AGPL-3.0-or-later"}
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "CLA.md"]
 authors = [{name = "alkinun"}]
 keywords = ["ai-accelerator", "compiler", "isa", "quantization", "mx4", "mx8", "pytorch", "inference"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -40,3 +40,6 @@ include = ["velta*"]
 
 [tool.setuptools.package-data]
 velta = ["csrc/*.h", "csrc/*.cpp", "csrc/Makefile"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.so", "*.pyc", "*.pyo"]

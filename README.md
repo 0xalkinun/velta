@@ -161,3 +161,4 @@ Velta is dual-licensed:
 
 - **Open Source (`AGPL-3.0`):** Free to use, study, modify, and contribute under the [GNU Affero General Public License v3.0](LICENSE) for open-source projects, research, and evaluation.
 - **Commercial & Hardware IP License:** For proprietary products, commercial silicon/FPGA deployments, or licensing the Velta RTL IP, contact [hello@veltacompute.com](mailto:hello@veltacompute.com).
+- **Contributing:** Contributions are accepted under the [Velta Contributor License Agreement](CLA.md).
