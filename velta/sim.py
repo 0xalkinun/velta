@@ -54,8 +54,8 @@ KINTEX7_480T_CFG = TileConfig(
 )
 EDGE_LPDDR5X_CFG = TileConfig()
 RTL_EXACT_CFG = TileConfig(
-    name="Velta-RTL-AXI4", clock_ghz=0.25, dram_bw_gbs=4.0,
-    dram_gather_row_cyc=16, sram_kb=1024, dram_pj_per_byte=120.0,
+    name="Velta-RTL-AXI4", clock_ghz=0.25, dram_bw_gbs=3.2,
+    dram_gather_row_cyc=16, vec_lanes=8, sram_kb=1024, dram_pj_per_byte=120.0,
 )
 
 
@@ -423,15 +423,34 @@ class TileSim:
             out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
         macs = m * n * k
-        dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
+        if self.cfg.vec_lanes <= 8 and m > 0 and n > 0:
+            if fmt_e == GemmFmt.BF16 and src1_f32:
+                dur = m * n * (k * 6 + (4 if acc else 3))
+            else:
+                dual = (m == 1) and (fmt_e == GemmFmt.MX4)
+                n_step, k_blks = (8 if dual else 4), math.ceil(k / 32)
+                m_t, n_t = math.ceil(m / 4), math.ceil(n / n_step)
+                a_c = min(m, 4) * (2 if k > 16 else 1)
+                w_c = ((math.ceil(min(n, n_step) / 2) if dual else min(n, n_step)) + 1) if fmt_e != GemmFmt.BF16 else (
+                    min(n, n_step) * (max(1, (min(k, 32) + 1) // 2) if trans_b else (2 if k > 16 else 1)) + (2 if trans_b else 1)
+                )
+                grp_ov = self.cfg.mac_pipe_lat + (min(m, 4) * min(n, n_step) + 2 if acc else 1) + (2 if (dual and out_f32 and n > 4) else min(m, 4))
+                dur = m_t * n_t * (k_blks * (a_c + w_c) + grp_ov)
+        else:
+            dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
         self._schedule_comp("MAC", macs, dur, [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, max(out_b, m * n * 4 if acc else 0))])
+
+    def _vec_chunks(self, rows: int, cols: int, fp32_batch: bool) -> int:
+        batch = (self.cfg.vec_lanes // 2) if fp32_batch else self.cfg.vec_lanes
+        return rows * math.ceil(cols / max(batch, 1))
 
     def _exec_alu(self, inst: Inst) -> None:
         sub, rows, cols = AluOp(inst.subop), inst.dim0, inst.dim1
         s0_f32, s1_f32, out_f32 = bool(inst.flags & VecFlag.SRC0_FP32), bool(inst.flags & VecFlag.SRC1_FP32), bool(inst.flags & VecFlag.OUT_FP32)
         x0 = _read_arr(self.sram, inst.src0, (rows, cols), s0_f32, "ALU src0 SRAM")
         ranges: list[tuple[int, int]] = [(inst.src0, rows * cols * (4 if s0_f32 else 2))]
-        if sub in (AluOp.NEG, AluOp.ABS, AluOp.COPY, AluOp.CAST):
+        is_bin = sub not in (AluOp.NEG, AluOp.ABS, AluOp.COPY, AluOp.CAST)
+        if not is_bin:
             y = -x0 if sub == AluOp.NEG else (np.abs(x0) if sub == AluOp.ABS else x0)
         else:
             bcast = Bcast(inst.dim2)
@@ -442,7 +461,11 @@ class TileSim:
         out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "ALU dst SRAM")
         ranges.append((inst.dst, out_b))
         ops = rows * cols
-        self._schedule_comp("VEC", ops, self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes), ranges)
+        if self.cfg.vec_lanes <= 8:
+            dur = self._vec_chunks(rows, cols, s0_f32 or (is_bin and s1_f32) or out_f32) * (7 if sub in (AluOp.ADD, AluOp.SUB, AluOp.MUL) else 4)
+        else:
+            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+        self._schedule_comp("VEC", ops, dur, ranges)
 
     def _exec_sfu(self, inst: Inst) -> None:
         sub, rows, cols = SfuOp(inst.subop), inst.dim0, inst.dim1
@@ -451,7 +474,12 @@ class TileSim:
         y = np.exp2(x) if sub == SfuOp.EXP2 else ((np.float32(1.0) / x) if sub == SfuOp.RECIP else (np.float32(1.0) / np.sqrt(x)))
         out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "SFU dst SRAM")
         ops = rows * cols
-        self._schedule_comp("VEC", ops, self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes), [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
+        if self.cfg.vec_lanes <= 8:
+            cyc_per = 56 if sub == SfuOp.EXP2 else (28 if sub == SfuOp.RECIP else 36)
+            dur = self._vec_chunks(rows, cols, s0_f32 or out_f32) * cyc_per
+        else:
+            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+        self._schedule_comp("VEC", ops, dur, [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
 
     def _exec_reduce(self, inst: Inst) -> None:
         sub, rows, cols = ReduceOp(inst.subop), inst.dim0, inst.dim1
@@ -462,7 +490,11 @@ class TileSim:
         y = np.sum(x, axis=1, dtype=np.float32) if sub == ReduceOp.SUM else np.max(x, axis=1).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
         ops = rows * cols
-        self._schedule_comp("VEC", ops, self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes), [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
+        if self.cfg.vec_lanes <= 8:
+            dur = self._vec_chunks(rows, cols, s0_f32) * (6 if sub == ReduceOp.SUM else 3) + rows * (14 if sub == ReduceOp.SUM else 4)
+        else:
+            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+        self._schedule_comp("VEC", ops, dur, [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
 
     def _exec_wait(self, inst: Inst) -> None:
         if not (1 <= inst.flags <= 3) or not (0 <= inst.slot <= 0xF):

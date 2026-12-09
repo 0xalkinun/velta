@@ -485,8 +485,8 @@ def test_sim_bank_conflicts_oob_and_cosim_bundle() -> None:
         dma_load(0 * bank_sz, 0x0000, a.size * 2, slot=0),
         dma_load(1 * bank_sz, 0x2000, len(w_bytes), slot=1),
         wait_dma(0),
-        dma_load(2 * bank_sz, 0x8000, len(w_bytes), slot=1),          # Bank 2 (first queued DMA)
-        dma_load(4 * bank_sz, 0x8000, len(w_bytes), slot=2),          # Bank 4 (second queued DMA)
+        dma_load(2 * bank_sz, 0x8000, len(w_bytes) * 8, slot=1),      # Bank 2 (first queued DMA)
+        dma_load(4 * bank_sz, 0x8000, len(w_bytes) * 8, slot=2),      # Bank 4 (second queued DMA)
         gemm(3 * bank_sz, 0 * bank_sz, 1 * bank_sz, 8, 64, 64, fmt=GemmFmt.MX4),  # Banks 0,1,3 (clean overlap)
         alu(AluOp.NEG, 4 * bank_sz + 8192, 3 * bank_sz, 0, 8, 64),    # Writes Bank 4 while queued DMA2 is active!
         wait_all(0),
