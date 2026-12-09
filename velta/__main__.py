@@ -1,4 +1,4 @@
-"""Velta v0.2 command-line interface (pure-NumPy core; optional PyTorch targets)."""
+"""Velta command-line interface (pure-NumPy core; optional PyTorch targets)."""
 
 from __future__ import annotations
 
@@ -154,7 +154,7 @@ def _run_model(ns: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="velta", description="Velta v0.2 deterministic AI accelerator CLI")
+    ap = argparse.ArgumentParser(prog="velta", description="Velta deterministic AI accelerator CLI")
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
     sub = ap.add_subparsers(dest="cmd")
     vp = sub.add_parser("verify", help="Compile and verify a target workload on TileSim")

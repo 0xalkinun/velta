@@ -1,4 +1,4 @@
-"""Velta v0.2 minimal 10-op algebraic IR and composable neural-net helpers."""
+"""Velta minimal 10-op algebraic IR and composable neural-net helpers."""
 
 from __future__ import annotations
 

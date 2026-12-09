@@ -1,4 +1,4 @@
-"""Velta v0.2 deterministic 3-pass compiler + static 0-bank-conflict proof."""
+"""Velta deterministic 3-pass compiler + static 0-bank-conflict proof."""
 
 from __future__ import annotations
 
@@ -489,7 +489,7 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
     return AllocationPlan(qgraph, cfg, dram_base, static_end, state_end, cursor, dram_addrs, output_addrs, alias_of, init_ops, node_pre, node_post, node_locs, post_ops, w_banks, g_bank, scratch_bank, num_spills, num_reloads, spill_bytes, pool.peak)
 
 
-# --- Pass 3: Lowering to 8-Opcode Velta v0.2 ISA ---
+# --- Pass 3: Lowering to 8-Opcode Velta ISA ---
 
 class _Lowerer:
     def __init__(self, plan: AllocationPlan) -> None:

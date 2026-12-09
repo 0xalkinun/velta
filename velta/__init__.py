@@ -1,4 +1,4 @@
-"""Velta v0.2: 8-opcode ISA, 10-op algebraic IR, 3-pass compiler, eDSL, and runtime."""
+"""Velta: 8-opcode ISA, 10-op algebraic IR, 3-pass compiler, eDSL, and runtime."""
 
 from typing import Any
 

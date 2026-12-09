@@ -1,4 +1,4 @@
-# Velta `v0.2` Developer Guide
+# Velta Developer Guide
 
 Workflows for compiling PyTorch models, building 10-op algebraic IR graphs, writing custom SRAM-tiled `@velta.kernel` programs, running full autoregressive LLMs (`velta run`), sharding graphs across `2x`/`4x` tensor-parallel meshes (`velta.compile_mesh`), loading weights without PyTorch, and driving the C++17 `libvelta` runtime.
 

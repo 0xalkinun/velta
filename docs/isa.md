@@ -1,10 +1,10 @@
-# Velta ISA & Memory Model Specification (`v0.2`)
+# Velta ISA & Memory Model Specification
 
-Clean-slate `v0.2` 8-opcode, fixed 128-bit ISA specification (`ISA_VERSION = "v0.2"`).
+8-opcode, fixed 128-bit ISA and banked SRAM memory model specification.
 
 ## 1. Tile Architecture
 
-A single Velta `v0.2` tile contains three engines sharing a banked on-chip SRAM scratchpad (`1 MB` FPGA / `4 MB` ASIC, `8` independent contiguous banks):
+A single Velta tile contains three engines sharing a banked on-chip SRAM scratchpad (`1 MB` FPGA / `4 MB` ASIC, `8` independent contiguous banks):
 
 1. **Async DMA Engine (4 slots `0..3`)** — Moves 1D, 2D strided, and indexed-gather tensors between 40-bit DRAM and 24-bit SRAM while overlapping compute.
 2. **Matrix Engine (`GEMM`)** — `MX4`, `MX8`, and `BF16` GEMV/GEMM with FP32 accumulation (`128` MACs/cycle).
@@ -46,8 +46,8 @@ Payload `[127:16]`:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `KINTEX7_480T_CFG` | `200 MHz` | `12.8 GB/s` | `128 MAC/cyc`, `32`-lane VEC | `1 MB` (`8` banks) | Kintex-7 480T FPGA |
 | `EDGE_LPDDR5X_CFG` | `1.0 GHz` | `68.0 GB/s` | `128 MAC/cyc`, `32`-lane VEC | `4 MB` (`8` banks) | Edge ASIC (`LPDDR5X`) |
-| `RTL_EXACT_CFG` | `250 MHz` | `4.0 GB/s` | `128 MAC/cyc`, `32`-lane VEC | `1 MB` (`8` banks) | `128`-bit AXI4 RTL @ `250 MHz` |
+| `RTL_EXACT_CFG` | `250 MHz` | `3.2 GB/s` | `128 MAC/cyc`, `8`-lane VEC | `1 MB` (`8` banks) | `128`-bit AXI4 RTL @ `250 MHz` |
 
 ## 5. Golden Co-Sim Bundle Contract
 
-`velta.sim.export_cosim_bundle(...)` emits `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json` (`"isa_version": "v0.2"`).
+`velta.sim.export_cosim_bundle(...)` emits `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json` with wire-format schema `"isa_version": "v0.2"` (`ISA_VERSION = "v0.2"` in `velta/isa.py`).

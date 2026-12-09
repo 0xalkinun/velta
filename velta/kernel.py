@@ -1,4 +1,4 @@
-"""Velta v0.2 minimal @velta.kernel eDSL directly over the 8-opcode ISA."""
+"""Velta minimal @velta.kernel eDSL directly over the 8-opcode ISA."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class SramBuf:
 
 
 class KernelBuilder:
-    """Explicit-bank low-level builder emitting Velta v0.2 128-bit ISA instructions."""
+    """Explicit-bank low-level builder emitting Velta 128-bit ISA instructions."""
 
     def __init__(self, cfg: TileConfig = RTL_EXACT_CFG, *, dram_base: int = 0) -> None:
         self.cfg, self._bsz, self._sram_total = cfg, cfg.sram_bank_bytes, cfg.sram_kb * 1024
@@ -207,7 +207,7 @@ class CompiledKernel:
 
 
 def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:
-    """Decorator compiling a Python kernel function into a verified Velta v0.2 CompiledKernel."""
+    """Decorator compiling a Python kernel function into a verified Velta CompiledKernel."""
     def wrap(f: Callable[..., Any]) -> Callable[..., CompiledKernel]:
         def build(*args: Any, cfg: TileConfig = cfg, **kwargs: Any) -> CompiledKernel:
             kb = KernelBuilder(cfg=cfg)

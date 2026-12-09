@@ -1,4 +1,4 @@
-"""Velta v0.2 minimal 8-opcode, fixed 128-bit (16-byte) ISA."""
+"""Velta minimal 8-opcode, fixed 128-bit (16-byte) ISA."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
 
 @dataclass(frozen=True, slots=True)
 class Inst:
-    """Single 128-bit Velta v0.2 instruction."""
+    """Single 128-bit Velta instruction."""
 
     op: Op
     flags: int = 0

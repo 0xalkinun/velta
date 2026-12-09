@@ -1,4 +1,4 @@
-"""Bit-exact functional + cycle-accurate simulator for Velta's v0.2 8-opcode ISA."""
+"""Bit-exact functional + cycle-accurate simulator for Velta's 8-opcode ISA."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from velta.quant import (
 
 @dataclass(frozen=True)
 class TileConfig:
-    """Hardware timing & energy parameters for a single Velta v0.2 tile [sim]."""
+    """Hardware timing & energy parameters for a single Velta tile [sim]."""
 
     name: str = "Velta-Edge-LPDDR5X"
     clock_ghz: float = 1.0
@@ -137,7 +137,7 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
 
 
 class TileSim:
-    """Single-tile Velta v0.2 bit-exact functional + cycle-accurate simulator."""
+    """Single-tile Velta bit-exact functional + cycle-accurate simulator."""
 
     def __init__(self, dram_mb: int = 64, sram_kb: int | None = None, cfg: TileConfig | None = None):
         if dram_mb < 0:

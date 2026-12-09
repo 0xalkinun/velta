@@ -1,4 +1,4 @@
-"""Minimal data-driven autoregressive LLM runner for Velta v0.2 (pure-NumPy core)."""
+"""Minimal data-driven autoregressive LLM runner for Velta (pure-NumPy core)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""End-to-end tests for Velta v0.2 autoregressive runner, zero-recompile KV-cache, and `velta run` CLI."""
+"""End-to-end tests for Velta autoregressive runner, zero-recompile KV-cache, and `velta run` CLI."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Comprehensive pure-NumPy test suite for Velta v0.2 (M6.1)."""
+"""Comprehensive pure-NumPy test suite for Velta core ISA, quantizer, simulator, and runtime."""
 
 from __future__ import annotations
 
@@ -721,11 +721,11 @@ def test_public_api_exports() -> None:
 
 
 def test_adversarial_review_regressions() -> None:
-    # P1 #1: pyproject.toml version and restored [project.scripts] CLI entrypoint in M6.2
+    # pyproject.toml version and [project.scripts] CLI entrypoint
     pp = Path("pyproject.toml").read_text(encoding="utf-8")
     assert 'version = "0.2.0"' in pp and "[project.scripts]" in pp and 'velta = "velta.__main__:main"' in pp
 
-    # P1 #2 & P3 #9: zero-block pack/unpack and 0D rejection across all formats
+    # Zero-block pack/unpack and 0D rejection across all formats
     for fmt in FORMATS:
         empty = np.zeros((0, 32), dtype=np.float32)
         qt = quantize(empty, fmt)
@@ -734,7 +734,7 @@ def test_adversarial_review_regressions() -> None:
         assert unpack_blocks(raw, fmt, (0, 32)).shape == (0, 32)
         _expect_exc(ValueError, lambda f=fmt: quantize(np.array(1.0, dtype=np.float32), f))
 
-    # P2 #5: reserved non-zero header bits rejected in encode() and decode()
+    # Reserved non-zero header bits rejected in encode() and decode()
     bad_hdrs = [
         Inst(Op.DMA, flags=1, subop=DmaOp.LOAD_1D),
         Inst(Op.LOOP, flags=1, dst=0, dim0=1),
@@ -757,11 +757,11 @@ def test_adversarial_review_regressions() -> None:
 
     sim = TileSim(dram_mb=4, cfg=KINTEX7_480T_CFG)
 
-    # P1 #3: LOOP rejects forward jumps (ValueError) while OOB target_pc raises IndexError
+    # LOOP rejects forward jumps (ValueError) while OOB target_pc raises IndexError
     _expect_exc(ValueError, lambda: sim.run([loop(1, 2), halt()]))
     _expect_exc(IndexError, lambda: sim.run([loop(5, 2), halt()]))
 
-    # P1 #4: FP32 overflow in ALU/GEMM/REDUCE emits zero warnings under -W error
+    # FP32 overflow in ALU/GEMM/REDUCE emits zero warnings under -W error
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         huge = np.full((2, 32), 1e38, dtype=np.float32)
@@ -779,12 +779,12 @@ def test_adversarial_review_regressions() -> None:
         assert np.all(np.isposinf(sim.sram_read_fp32(0x2000, (2,))))
         assert np.all(np.isposinf(sim.sram_read_fp32(0x3000, (2, 2))))
 
-    # P2 #6: _exec_wait validates unencoded Inst flags and slot
+    # _exec_wait validates unencoded Inst flags and slot
     _expect_exc(ValueError, lambda: sim.run([Inst(Op.WAIT, flags=0), halt()]))
     _expect_exc(ValueError, lambda: sim.run([Inst(Op.WAIT, flags=4), halt()]))
     _expect_exc(ValueError, lambda: sim.run([Inst(Op.WAIT, flags=1, slot=16), halt()]))
 
-    # P2 #7 & P3 #10: zero-byte DMA checks DRAM/SRAM bounds and charges 0 DMA cycles; GATHER accounts index SRAM bytes
+    # Zero-byte DMA checks DRAM/SRAM bounds and charges 0 DMA cycles; GATHER accounts index SRAM bytes
     _expect_exc(IndexError, lambda: sim.run([dma_load(0, len(sim.dram) + 1, 0), halt()]))
     _expect_exc(IndexError, lambda: sim.run([dma_load_2d(0, len(sim.dram) + 1, 0, 16, 16), halt()]))
     _expect_exc(IndexError, lambda: sim.run([dma_gather(0, len(sim.dram) + 1, 0, 16, 0), halt()]))
@@ -796,7 +796,7 @@ def test_adversarial_review_regressions() -> None:
     expected_pj = 64 * sim.cfg.dram_pj_per_byte + (64 + 16) * sim.cfg.sram_pj_per_byte
     assert abs(st_g.energy_pj - expected_pj) < 1e-6
 
-    # P2 #8: co-sim bundle output bounds checks & explicit ValueError (enforced even under python3 -O)
+    # Co-sim bundle output bounds checks & explicit ValueError (enforced even under python3 -O)
     with tempfile.TemporaryDirectory() as td:
         bdir = Path(td) / "b"
         prog = [dma_load(0, 0, 16), wait_dma(0), dma_store(0, 16, 16), wait_dma(0), halt()]

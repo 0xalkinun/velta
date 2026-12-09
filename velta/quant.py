@@ -1,4 +1,4 @@
-"""Exact G=32 block quantizer for Velta v0.2 (MX4, MX8, BF16 only)."""
+"""Exact G=32 block quantizer for Velta (MX4, MX8, BF16)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ _FP4_MIDPOINTS = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.floa
 
 @dataclass(frozen=True)
 class QuantTensor:
-    """Bit-packed tensor matching Velta v0.2 DRAM/SRAM block layout."""
+    """Bit-packed tensor matching Velta DRAM/SRAM block layout."""
 
     fmt: str
     shape: tuple[int, ...]
@@ -43,7 +43,7 @@ class QuantTensor:
 
 def _check_fmt(fmt: str) -> str:
     if fmt not in FORMATS:
-        raise ValueError(f"Unsupported Velta v0.2 format {fmt!r} (expected one of {FORMATS})")
+        raise ValueError(f"Unsupported Velta format {fmt!r} (expected one of {FORMATS})")
     return fmt
 
 
@@ -119,7 +119,7 @@ def _encode_fp4_e2m1(blocks: np.ndarray, scale: np.ndarray) -> tuple[np.ndarray,
 
 
 def quantize(w: np.ndarray, fmt: str) -> QuantTensor:
-    """Quantize a finite float array into Velta v0.2 format (mx4, mx8, or bf16)."""
+    """Quantize a finite float array into Velta format (mx4, mx8, or bf16)."""
     _check_fmt(fmt)
     arr = np.asarray(w, dtype=np.float32)
     if arr.ndim < 1:

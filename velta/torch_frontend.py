@@ -1,4 +1,4 @@
-"""Mechanical 1-to-1 PyTorch frontend for Velta v0.2 (torch.export + torch.compile)."""
+"""Mechanical 1-to-1 PyTorch frontend for Velta (torch.export + torch.compile)."""
 
 from __future__ import annotations
 

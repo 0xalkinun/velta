@@ -1,4 +1,4 @@
-"""End-to-end pure-NumPy tests for Velta v0.2 declarative Tensor-Parallel Compiler & MeshBackend."""
+"""End-to-end pure-NumPy tests for Velta declarative Tensor-Parallel Compiler & MeshBackend."""
 
 from __future__ import annotations
 
