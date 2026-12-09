@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import sys
 import numpy as np
 
@@ -11,16 +12,21 @@ from velta import __version__
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
-from velta.runtime import SimBackend
-from velta.sim import RTL_EXACT_CFG
+from velta.runner import load_model
+from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import SafetensorsStore, resolve_model_path
 
 
-def _has_torch() -> bool:
+def _has_mod(name: str) -> bool:
     try:
-        return importlib.util.find_spec("torch") is not None
-    except ModuleNotFoundError:
+        return importlib.util.find_spec(name) is not None
+    except (ModuleNotFoundError, ValueError):
         return False
+
+
+def _has_torch() -> bool:
+    return _has_mod("torch")
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -106,17 +112,67 @@ def _verify_torch(target: str) -> int:
     return 0 if (c > 0.99 and vm.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
+def _load_tokenizer(model_dir: object) -> tuple[object, object]:
+    if os.path.isfile(f"{model_dir}/tokenizer.json") and _has_mod("tokenizers"):
+        from tokenizers import Tokenizer
+        tok = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
+        return (lambda s: list(tok.encode(s).ids)), tok.decode
+    if _has_mod("transformers"):
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+        return (lambda s: list(tok.encode(s, add_special_tokens=False))), tok.decode
+    raise RuntimeError("Text --prompt requires `tokenizers` or `transformers`; use --token-ids for pure-NumPy mode")
+
+
+def _run_model(ns: argparse.Namespace) -> int:
+    be: VeltaBackend | None = None
+    if ns.backend == "verilator":
+        be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
+    elif ns.backend == "fpga":
+        be = FPGAMmioBackend(ns.ctrl_path or os.environ.get("VELTA_FPGA_CTRL", "/dev/uio0"), ns.dram_path or os.environ.get("VELTA_FPGA_DRAM", "/dev/mem"), dram_size=(ns.dram_mb or 256) * 1024 * 1024, cfg=KINTEX7_480T_CFG)
+    try:
+        model = load_model(ns.model, fmt=ns.fmt, backend=be, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb)
+        if ns.token_ids is not None:
+            pids = [int(t) for t in ns.token_ids.split(",") if t.strip()]
+            gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
+            print(f"tokens: {pids} -> {gen_ids}")
+        else:
+            prompt = ns.prompt if ns.prompt is not None else "The capital of France is"
+            enc, dec = _load_tokenizer(model.model_dir)
+            gen_ids, results = model.generate(enc(prompt), max_new_tokens=ns.max_tokens)
+            print(f"{prompt}{dec(gen_ids)}")
+        tot_cyc = sum(r.cycles for r in results)
+        cyc_tok = tot_cyc / max(1, len(results))
+        tok_s = (model.cfg.clock_ghz * 1e9) / cyc_tok if cyc_tok > 0 else 0.0
+        bw = (sum(r.eff_dram_bw_gbs * r.cycles for r in results) / tot_cyc) if tot_cyc > 0 else 0.0
+        bc = sum(r.bank_conflicts for r in results)
+        print(f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): {tok_s:.2f} tok/s | {cyc_tok:,.0f} cyc/tok | {bw:.2f} GB/s | bank_proof={model.bank_proof_verified} | bank_conflicts={bc}")
+        return 0 if (model.bank_proof_verified and bc == 0) else 1
+    finally:
+        if be is not None and hasattr(be, "close"):
+            be.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta v0.2 deterministic AI accelerator CLI")
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
-    vp = ap.add_subparsers(dest="cmd").add_parser("verify", help="Compile and verify a target workload on TileSim")
+    sub = ap.add_subparsers(dest="cmd")
+    vp = sub.add_parser("verify", help="Compile and verify a target workload on TileSim")
     vp.add_argument("--target", choices=("mlp", "cnn", "transformer", "deltanet", "smollm"), default="mlp")
+    rp = sub.add_parser("run", help="Run autoregressive inference on a cached HuggingFace model")
+    rp.add_argument("model"); rp.add_argument("--prompt", default=None); rp.add_argument("--token-ids", default=None)
+    rp.add_argument("--max-tokens", type=int, default=8); rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8")
+    rp.add_argument("--backend", choices=("sim", "verilator", "fpga"), default="sim"); rp.add_argument("--max-ctx", type=int, default=128)
+    rp.add_argument("--layers", type=int, default=None); rp.add_argument("--verilator-bin", default=None)
+    rp.add_argument("--dram-mb", type=int, default=None); rp.add_argument("--ctrl-path", default=None); rp.add_argument("--dram-path", default=None)
     ns = ap.parse_args(argv)
     if ns.version:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
         return 0
     if ns.cmd == "verify":
         return _verify_mlp() if ns.target == "mlp" else (_verify_smollm() if ns.target == "smollm" else _verify_torch(ns.target))
+    if ns.cmd == "run":
+        return _run_model(ns)
     ap.print_help()
     return 0
 

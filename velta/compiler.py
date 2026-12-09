@@ -162,6 +162,7 @@ class QuantizedGraph:
     outputs: list[str]
     states: list[str]
     state_updates: dict[str, str]
+    state_row_writes: list[tuple[str, str, int, int]]
     static_blobs: dict[str, bytes]
     init_state_blobs: dict[str, bytes]
     linear_fmts: dict[str, str]
@@ -178,15 +179,23 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
         if any(inp not in defined for inp in nd.inputs):
             raise ValueError(f"Node {nd.output!r} ({nd.op}) references undefined input")
         defined.add(nd.output)
-    if any(nm not in defined for nm in graph.outputs) or any(st not in graph.states or src not in defined for st, src in graph.state_updates.items()):
-        raise ValueError("Invalid graph outputs or state_updates")
+    if any(nm not in defined for nm in graph.outputs) or any(st not in graph.states or src not in defined for st, src in graph.state_updates.items()) or any(st not in graph.states or src not in defined or st in graph.state_updates for st, src, _, _ in graph.state_row_writes):
+        raise ValueError("Invalid graph outputs, state_updates, or state_row_writes")
 
-    # Dead-node pruning backward from outputs & state_updates
-    live = set(graph.outputs) | set(graph.state_updates.values())
+    # Dead-node pruning backward from outputs, state_updates & state_row_writes
+    live = set(graph.outputs) | set(graph.state_updates.values()) | {src for _, src, _, _ in graph.state_row_writes}
     for nd in reversed(graph.nodes):
         if nd.output in live:
             live.update(nd.inputs)
-    active_nodes = [nd for nd in graph.nodes if nd.output in live]
+    active_nodes, after_map, last_nv = [], [-1] * (len(graph.nodes) + 1), -1
+    for orig_i, nd in enumerate(graph.nodes):
+        after_map[orig_i] = last_nv
+        if nd.output in live:
+            if nd.op != "view":
+                last_nv = len(active_nodes)
+            active_nodes.append(nd)
+    after_map[len(graph.nodes)] = last_nv
+    mapped_row_writes = [(st, src, ax, after_map[min(max(ai, 0), len(graph.nodes))]) for st, src, ax, ai in graph.state_row_writes]
 
     overrides, tensors = dict(fmt_overrides or {}), dict(graph.tensors)
     static_blobs, init_state_blobs, linear_fmts = {}, {}, {}
@@ -241,7 +250,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             static_blobs[c] = _pack_arr(arr, tensors[c].dtype)
     for s, arr in graph.states.items():
         init_state_blobs[s] = _pack_arr(arr, tensors[s].dtype)
-    return QuantizedGraph(graph.name, tensors, new_nodes, list(graph.inputs), list(graph.outputs), list(graph.states), dict(graph.state_updates), static_blobs, init_state_blobs, linear_fmts, streamed_weights, gather_tables, gather_bounds, has_gather)
+    return QuantizedGraph(graph.name, tensors, new_nodes, list(graph.inputs), list(graph.outputs), list(graph.states), dict(graph.state_updates), mapped_row_writes, static_blobs, init_state_blobs, linear_fmts, streamed_weights, gather_tables, gather_bounds, has_gather)
 
 
 # --- Pass 2: Dynamic 8-Bank SRAM Allocator + Belady MIN Spilling ---
@@ -254,6 +263,9 @@ class MemOp:
     dram_addr: int
     size: int
     src_dram: int = 0
+    outer: int = 1
+    outer_stride: int = 0
+    max_pos: int = 1
 
 
 @dataclass
@@ -267,7 +279,9 @@ class AllocationPlan:
     dram_addrs: dict[str, int]
     output_addrs: dict[str, int]
     alias_of: dict[str, str]
+    init_ops: list[MemOp]
     node_pre: list[list[MemOp]]
+    node_post: list[list[MemOp]]
     node_locs: list[dict[str, tuple[str, int]]]
     post_ops: list[MemOp]
     weight_banks: tuple[int, ...]
@@ -347,12 +361,19 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
     for nm in qgraph.inputs:
         dram_addrs[nm] = alloc_dram(qgraph.tensors[nm].nbytes)
 
-    n_nodes, uses = len(qgraph.nodes), {}
+    n_nodes, uses, def_step = len(qgraph.nodes), {}, {}
     for i, nd in enumerate(qgraph.nodes):
         if nd.op != "view":
+            def_step[nd.output] = i
             for k, inp in enumerate(nd.inputs):
                 if not (nd.op == "linear" and k == 1):
                     uses.setdefault(alias_of[inp], []).append(i)
+    row_triggers: dict[int, list[tuple[str, str, int]]] = {}
+    for st, src, ax, mapped_after in qgraph.state_row_writes:
+        sroot = alias_of[src]
+        trig = max(def_step.get(sroot, -1), mapped_after)
+        row_triggers.setdefault(trig, []).append((st, sroot, ax))
+        uses.setdefault(sroot, []).append(max(trig, 0))
     for nm in (*qgraph.outputs, *qgraph.state_updates.values()):
         uses.setdefault(alias_of[nm], []).append(n_nodes)
 
@@ -363,9 +384,25 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
         return dram_addrs.setdefault(root, alloc_dram(qgraph.tensors[root].nbytes)) if root not in dram_addrs else dram_addrs[root]
 
     pool, resident = _FreePool(act_runs), {}
+    init_ops: list[MemOp] = []
     node_pre: list[list[MemOp]] = [[] for _ in range(n_nodes)]
+    node_post: list[list[MemOp]] = [[] for _ in range(n_nodes)]
     node_locs: list[dict[str, tuple[str, int]]] = [{} for _ in range(n_nodes)]
     num_spills = num_reloads = spill_bytes = 0
+
+    def emit_row_writes(trig: int, dst_ops: list[MemOp]) -> None:
+        for st, sroot, ax in row_triggers.get(trig, ()):
+            sp = qgraph.tensors[st]
+            outer, dim, inner = int(math.prod(sp.shape[:ax])), sp.shape[ax], int(math.prod(sp.shape[ax + 1 :]))
+            row_b, st_da = inner * sp.elem_bytes, dram_addrs[st]
+            if st in resident:
+                pool.release(*resident.pop(st)[:2])
+            if sroot in resident:
+                dst_ops.append(MemOp("store_row", st, resident[sroot][0], st_da, row_b, 0, outer, dim * row_b, dim))
+            else:
+                dst_ops.append(MemOp("dram_copy_row", st, 0, st_da, row_b, ensure_dram(sroot), outer, dim * row_b, dim))
+
+    emit_row_writes(-1, init_ops)
 
     def alloc_belady(size: int, step: int, pinned: set[str], pre: list[MemOp]) -> int | None:
         nonlocal num_spills, spill_bytes
@@ -415,6 +452,8 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
         else:
             locs[out] = ("dram", ensure_dram(out))
         node_locs[i] = locs
+        if i in row_triggers:
+            emit_row_writes(i, node_post[i])
 
     post_ops, output_addrs, mutated = [], {}, set(qgraph.state_updates)
     for out in qgraph.outputs:
@@ -447,7 +486,7 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
             src_da = staged.get(root, dram_addrs[root])
             if src_da != st_da:
                 post_ops.append(MemOp("dram_copy", st, 0, st_da, sz, src_da))
-    return AllocationPlan(qgraph, cfg, dram_base, static_end, state_end, cursor, dram_addrs, output_addrs, alias_of, node_pre, node_locs, post_ops, w_banks, g_bank, scratch_bank, num_spills, num_reloads, spill_bytes, pool.peak)
+    return AllocationPlan(qgraph, cfg, dram_base, static_end, state_end, cursor, dram_addrs, output_addrs, alias_of, init_ops, node_pre, node_post, node_locs, post_ops, w_banks, g_bank, scratch_bank, num_spills, num_reloads, spill_bytes, pool.peak)
 
 
 # --- Pass 3: Lowering to 8-Opcode Velta v0.2 ISA ---
@@ -458,6 +497,7 @@ class _Lowerer:
         self.scr, self.scr_q, self.scr_h = plan.scratch_bank * self.bsz, self.bsz // 4, self.bsz // 2
         self.scr_a, self.scr_b, self.scr_c = self.scr, self.scr + self.scr_q, self.scr + self.scr_h
         self.insts: list[Inst] = []
+        self.pos_patches: list[tuple[int, int, int, int]] = []
         self._dma_mask, self._comp = 0, False
 
     def emit_dma(self, inst: Inst) -> None:
@@ -500,6 +540,24 @@ class _Lowerer:
                 self.sync_dma(1)
                 self.emit_dma(dma_store(self.scr, op.dram_addr + off, c, slot=0))
                 self.sync_dma(1)
+        elif op.kind == "store_row":
+            self.sync_comp()
+            for o in range(op.outer):
+                da = op.dram_addr + o * op.outer_stride
+                self.pos_patches.append((len(self.insts), da, op.size, op.max_pos))
+                self.emit_dma(dma_store(op.sram_addr + o * op.size, da, op.size, slot=0))
+                self.sync_dma(1)
+        elif op.kind == "dram_copy_row":
+            for o in range(op.outer):
+                for off in range(0, op.size, self.bsz):
+                    c = min(self.bsz, op.size - off)
+                    self.sync_all()
+                    self.emit_dma(dma_load(self.scr, op.src_dram + o * op.size + off, c, slot=0))
+                    self.sync_dma(1)
+                    da = op.dram_addr + o * op.outer_stride + off
+                    self.pos_patches.append((len(self.insts), da, op.size, op.max_pos))
+                    self.emit_dma(dma_store(self.scr, da, c, slot=0))
+                    self.sync_dma(1)
 
     def _to_sram(self, loc: tuple[str, int], off: int, nb: int, dst: int) -> int:
         if loc[0] == "sram":
@@ -576,11 +634,15 @@ class _Lowerer:
                 self._from_sram(yl, off * oeb, cnt * oeb, d, wide32=(oeb == 4))
 
     def lower(self) -> list[Inst]:
+        for mop in self.plan.init_ops:
+            self._run_mem_op(mop)
         for i, nd in enumerate(self.qg.nodes):
             if nd.op != "view":
                 for mop in self.plan.node_pre[i]:
                     self._run_mem_op(mop)
                 getattr(self, f"_lower_{nd.op}")(nd, self.plan.node_locs[i])
+                for mop in self.plan.node_post[i]:
+                    self._run_mem_op(mop)
         self.sync_all()
         for mop in self.plan.post_ops:
             self._run_mem_op(mop)
@@ -711,8 +773,11 @@ class _Lowerer:
                                 self._cast_sram(self.scr_a + r * kc * 2, self._to_sram(al, ao + ((m0 + r) * k + k0) * 4, kc * 4, self.scr_b), kc, True, False)
                             else:
                                 self._copy_loc(("sram", self.scr_a), r * kc * 2, al, ao + ((m0 + r) * k + k0) * 2, kc * 2, False)
-                        for r in range(nc if ir_tb else kc):
-                            self._copy_loc(("sram", self.scr_b), r * (kc if ir_tb else nc) * beb, bl, bo + (((n0 + r) * k + k0) if ir_tb else ((k0 + r) * n + n0)) * beb, (kc if ir_tb else nc) * beb, bf)
+                        if (ir_tb and kc == k) or (not ir_tb and nc == n):
+                            self._copy_loc(("sram", self.scr_b), 0, bl, bo + (n0 * k if ir_tb else k0 * n) * beb, nc * kc * beb, bf)
+                        else:
+                            for r in range(nc if ir_tb else kc):
+                                self._copy_loc(("sram", self.scr_b), r * (kc if ir_tb else nc) * beb, bl, bo + (((n0 + r) * k + k0) if ir_tb else ((k0 + r) * n + n0)) * beb, (kc if ir_tb else nc) * beb, bf)
                         self.emit_comp(gemm(self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, int(base_fl | GemmFlag.OUT_FP32 | (GemmFlag.ACCUMULATE if ki > 0 else 0))))
                     src_out = self.scr_c if cf else self.scr_b
                     if not cf:
@@ -969,6 +1034,8 @@ class CompiledGraph:
     static_end: int
     state_end: int
     dram_used: int
+    pos_patches: tuple[tuple[int, int, int, int], ...] = ()
+    pos: int = 0
 
     def stats(self) -> dict[str, Any]:
         return {
@@ -1019,7 +1086,39 @@ class CompiledGraph:
         if was_res:
             _KNOWN_SEQ[backend] = backend._dram_write_seq
 
-    def execute(self, backend: VeltaBackend, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def reset_states(self, backend: VeltaBackend) -> None:
+        qg, was_res = self.plan.qgraph, self._is_resident(backend)
+        for nm, blob in qg.init_state_blobs.items():
+            backend.write_dram(self.plan.dram_addrs[nm], blob)
+        if was_res:
+            _KNOWN_SEQ[backend] = backend._dram_write_seq
+        if self.pos_patches:
+            self.set_pos(0)
+        else:
+            self.pos = 0
+
+    def set_pos(self, pos: int) -> None:
+        """Patch dynamic row-write DMA DRAM addresses in-place for decode step `pos` (zero recompile)."""
+        if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
+            raise ValueError(f"pos must be a non-negative int, got {pos!r}")
+        if not self.pos_patches or pos == self.pos:
+            self.pos = pos
+            return
+        for _, _, _, max_pos in self.pos_patches:
+            if pos >= max_pos:
+                raise IndexError(f"pos={pos} out of bounds for max_pos={max_pos} in graph {self.name!r}")
+        prog = bytearray(self.program)
+        for idx, base_da, step_b, _ in self.pos_patches:
+            orig = self.insts[idx]
+            patched = dma_store(orig.sram_addr, base_da + pos * step_b, orig.size, slot=orig.slot)
+            self.insts[idx] = patched
+            prog[idx * 16 : (idx + 1) * 16] = patched.encode()
+        self.program = bytes(prog)
+        self.pos = pos
+
+    def execute(
+        self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *, dram_top: int | None = None, read_outputs: bool = True
+    ) -> tuple[dict[str, np.ndarray], ExecResult]:
         qg = self.plan.qgraph
         for inp_nm in qg.inputs:
             if inp_nm not in inputs:
@@ -1043,8 +1142,15 @@ class CompiledGraph:
         for inp_nm, raw in packed_inputs:
             backend.write_dram(self.plan.dram_addrs[inp_nm], raw)
         _KNOWN_SEQ[backend] = backend._dram_write_seq
-        res = backend.execute(self.program, self.dram_used)
-        return {nm: _unpack_arr(backend.read_dram(self.plan.output_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.outputs}, res
+        exec_dram = max(self.dram_used, 0 if dram_top is None else int(dram_top))
+        res = backend.execute(self.program, exec_dram)
+        if (reg := _RESIDENT_MAP.get(backend)) is not None:
+            for cg, (_, hi) in list(reg.items()):
+                if hi > exec_dram:
+                    del reg[cg]
+        _KNOWN_SEQ[backend] = backend._dram_write_seq
+        outs = {nm: _unpack_arr(backend.read_dram(self.plan.output_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.outputs} if read_outputs else {}
+        return outs, res
 
 
 def compile_graph(
@@ -1053,8 +1159,9 @@ def compile_graph(
     """Compile an IRGraph through Pass 1 (quantize), Pass 2 (Belady SRAM), Pass 3 (lower + bank proof)."""
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
     plan = pass_allocate_sram(qg, cfg, dram_base=dram_base)
-    insts = _Lowerer(plan).lower()
+    low = _Lowerer(plan)
+    insts = low.lower()
     proof = verify_zero_bank_conflicts(insts, cfg)
     if not proof.verified:
         raise RuntimeError(f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}")
-    return CompiledGraph(graph.name, cfg, encode_program(insts), insts, proof, plan, plan.dram_base, plan.static_end, plan.state_end, plan.dram_used)
+    return CompiledGraph(graph.name, cfg, encode_program(insts), insts, proof, plan, plan.dram_base, plan.static_end, plan.state_end, plan.dram_used, tuple(low.pos_patches))

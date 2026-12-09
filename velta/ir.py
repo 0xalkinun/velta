@@ -91,6 +91,7 @@ class IRGraph:
         self.consts: dict[str, np.ndarray] = {}
         self.states: dict[str, np.ndarray] = {}
         self.state_updates: dict[str, str] = {}
+        self.state_row_writes: list[tuple[str, str, int, int]] = []
         self._next_id = 0
         self._scalar_cache: dict[tuple[str, float | int], str] = {}
 
@@ -157,6 +158,19 @@ class IRGraph:
         if st.role != "state" or st.shape != src.shape:
             raise ValueError(f"Invalid update_state({state_name!r}, {src_name!r}): {st} vs {src}")
         self.state_updates[state_name] = src_name if st.dtype == src.dtype else self.alu("cast", src_name, out_dtype=st.dtype)
+
+    def write_state_row(self, state_name: str, src_name: str, *, axis: int = 0) -> None:
+        """Write a single slice into a persistent state tensor at dynamic runtime pos along `axis`."""
+        st, src = self.spec(state_name), self.spec(src_name)
+        ax = axis if axis >= 0 else st.ndim + axis
+        if st.role != "state" or not (0 <= ax < st.ndim):
+            raise ValueError(f"Invalid write_state_row({state_name!r}, axis={axis}): {st}")
+        exp1 = (*st.shape[:ax], 1, *st.shape[ax + 1 :])
+        exp0 = (*st.shape[:ax], *st.shape[ax + 1 :])
+        if src.shape != exp1 and src.shape != exp0:
+            raise ValueError(f"write_state_row shape mismatch for {state_name!r} axis={ax}: expected {exp1} or {exp0}, got {src.shape}")
+        val = src_name if st.dtype == src.dtype else self.alu("cast", src_name, out_dtype=st.dtype)
+        self.state_row_writes.append((state_name, val, ax, len(self.nodes)))
 
     # --- 10 Canonical Algebraic Primitives ---
 
@@ -277,6 +291,16 @@ class IRGraph:
 
     def silu(self, x: str, *, out_dtype: str | None = None) -> str:
         return self.alu("mul", x, self.sigmoid(x, out_dtype="fp32"), out_dtype=out_dtype or self.spec(x).dtype)
+
+    def softplus(self, x: str, *, out_dtype: str | None = None) -> str:
+        t = self.exp(self.alu("neg", self.alu("abs", x, out_dtype="fp32"), out_dtype="fp32"), out_dtype="fp32")
+        s = self.alu("mul", t, self.sfu("recip", self.alu("add", t, self.scalar(2.0, "fp32"), out_dtype="fp32"), out_dtype="fp32"), out_dtype="fp32")
+        s2, p = self.alu("mul", s, s, out_dtype="fp32"), self.scalar(1.0 / 9.0, "fp32")
+        for c in (1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0):
+            p = self.alu("add", self.alu("mul", p, s2, out_dtype="fp32"), self.scalar(c, "fp32"), out_dtype="fp32")
+        y = self.alu("add", self.alu("max", x, self.scalar(0.0, "fp32"), out_dtype="fp32"), self.alu("mul", self.alu("mul", s, self.scalar(2.0, "fp32"), out_dtype="fp32"), p, out_dtype="fp32"), out_dtype="fp32")
+        dt = out_dtype or self.spec(x).dtype
+        return y if dt == "fp32" else self.alu("cast", y, out_dtype=dt)
 
     def tanh(self, x: str, *, out_dtype: str | None = None) -> str:
         s = self.sigmoid(self.alu("mul", x, self.scalar(2.0, "fp32"), out_dtype="fp32"), out_dtype="fp32")

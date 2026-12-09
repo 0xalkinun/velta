@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from velta import compiler, ir, isa, kernel as kernel_mod, native, quant, runtime, sim, weights
+from velta import compiler, ir, isa, kernel as kernel_mod, native, quant, runner, runtime, sim, weights
 from velta.compiler import BankProof, CompiledGraph, compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph, IRNode, TensorSpec
 from velta.isa import (
@@ -17,6 +17,7 @@ from velta.sim import (
     EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, SimStats, TileConfig, TileSim,
     TraceEvent, export_cosim_bundle, verify_cosim_bundle,
 )
+from velta.runner import VeltaModel, load_model
 from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
 
 __version__ = "0.2.0"
@@ -45,5 +46,5 @@ __all__ = [
     "TraceEvent", "KINTEX7_480T_CFG", "EDGE_LPDDR5X_CFG", "RTL_EXACT_CFG",
     "export_cosim_bundle", "verify_cosim_bundle", "ExecResult", "VeltaBackend", "SimBackend",
     "VerilatorAXIBackend", "FPGAMmioBackend", "NativeBackend", "ensure_libvelta",
-    "SafetensorsStore", "GGUFStore", "resolve_model_path",
+    "runner", "VeltaModel", "load_model", "SafetensorsStore", "GGUFStore", "resolve_model_path",
 ]
