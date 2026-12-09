@@ -6,4 +6,4 @@
 4. **Always Green:** `python3 test.py` must pass on every commit.
 5. **Single Source of Truth:** Plans, milestones, and issues live in Linear (`Velta Compute` / `VEL` / `P-VEL-1`). Do not add roadmap or plan `.md` files to this repo.
 6. **Strict Metric Provenance:** Never mix `[analytical]`, `[published-ref]`, `[rtx3090]`, `[sim]`, `[verilator]`, `[verilator-axi4]`, `[verilator-axi4-ddr4]`, `[verilator-axi4-lpddr5x]`, `[eda]`, or `[fpga]` numbers.
-7. **Public Repo Hygiene (`Apache-2.0`):** Never commit proprietary RTL, FPGA scripts, or EDA files into this public repository.
+7. **Public Repo Hygiene (`AGPL-3.0` / Commercial):** Never commit proprietary RTL, FPGA scripts, or EDA files into this public repository.

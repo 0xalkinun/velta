@@ -1,6 +1,6 @@
 # Velta
 
-Velta is an open, compiler-first AI accelerator stack (`Apache-2.0`) for deterministic, low-power edge, robotics, VLA, and local LLM inference. It pairs a minimal 8-opcode, 128-bit ISA and 10-op algebraic IR with a cycle-accurate simulator, zero-rewrite PyTorch frontend, custom kernel DSL, and multi-tile tensor-parallel mesh compiler.
+Velta is an open, compiler-first AI accelerator stack for deterministic, low-power edge, robotics, VLA, and local LLM inference. It pairs a minimal 8-opcode, 128-bit ISA and 10-op algebraic IR with a cycle-accurate simulator, zero-rewrite PyTorch frontend, custom kernel DSL, and multi-tile tensor-parallel mesh compiler.
 
 ```text
 PyTorch / HuggingFace / @velta.kernel
@@ -154,3 +154,10 @@ The entire stack is ~5.2K LOC of pure-NumPy Python plus ~900 LOC of zero-depende
 
 - [ISA Specification](docs/isa.md)
 - [Developer Guide](docs/guide.md)
+
+## Licensing
+
+Velta is dual-licensed:
+
+- **Open Source (`AGPL-3.0`):** Free to use, study, modify, and contribute under the [GNU Affero General Public License v3.0](LICENSE) for open-source projects, research, and evaluation.
+- **Commercial & Hardware IP License:** For proprietary products, commercial silicon/FPGA deployments, or licensing the Velta RTL IP, contact [hello@veltacompute.com](mailto:hello@veltacompute.com).
