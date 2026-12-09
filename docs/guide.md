@@ -1,6 +1,6 @@
 # Velta `v0.2` Developer Guide
 
-Workflows for compiling PyTorch models, building 10-op algebraic IR graphs, writing custom SRAM-tiled `@velta.kernel` programs, loading weights without PyTorch, and driving the C++17 `libvelta` runtime.
+Workflows for compiling PyTorch models, building 10-op algebraic IR graphs, writing custom SRAM-tiled `@velta.kernel` programs, running full autoregressive LLMs (`velta run`), sharding graphs across `2x`/`4x` tensor-parallel meshes (`velta.compile_mesh`), loading weights without PyTorch, and driving the C++17 `libvelta` runtime.
 
 ## 1. Zero-Rewrite PyTorch (`velta.compile` & `torch.compile`)
 
@@ -113,7 +113,50 @@ assert ck.bank_proof.verified and res.bank_conflicts == 0 and res.overlap_cycles
 assert out["y"].shape == (4, 64)
 ```
 
-## 4. Zero-Dependency Weights, Co-Sim Bundles & C++17 Runtime (`libvelta`)
+## 4. Autoregressive LLM Runner (`velta.load_model` & `velta run`)
+
+`velta.load_model(model_id, ...)` compiles every layer and LM head of a cached HuggingFace `.safetensors` model onto a single shared-DRAM `VeltaBackend` (`SimBackend`, `VerilatorAXIBackend`, or `FPGAMmioBackend`) with **zero-recompile KV-cache stepping** (`cg.set_pos(pos)` patches DMA store addresses in-place without recompiling). Both dense GQA Transformers (`SmolLM-135M`, 30 layers) and hybrid `GatedDeltaNet` + `GQA` architectures (`Qwen3.5-0.8B`, 24 layers) run natively in pure NumPy.
+
+```python
+import velta
+
+model = velta.load_model("HuggingFaceTB/SmolLM-135M", fmt="mx8", max_ctx=64, n_layers=1, compute_logits=False)
+hidden, res = model.step(504)
+assert model.bank_proof_verified and res.bank_conflicts == 0 and hidden.shape == (model.hidden_size,)
+```
+
+From the CLI, `velta run` executes full-model autoregressive generation (pass `--prompt` with `tokenizers`/`transformers` installed, or `--token-ids` for pure-NumPy mode):
+
+```bash
+velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 16 --fmt mx8
+velta run Qwen/Qwen3.5-0.8B --prompt "The capital of France is" --max-tokens 5 --fmt mx8
+velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 --fmt mx4 --backend sim
+```
+
+## 5. Declarative `2x`/`4x` Tensor-Parallel Mesh (`velta.compile_mesh`)
+
+`velta.compile_mesh(graph, n_tiles, shard, cfg=...)` shards an `IRGraph` across `1`, `2`, or `4` tiles using Megatron-style `"col"` (column-parallel) and `"row"` (row-parallel) weight annotations. The compiler automatically partitions each stage, verifies static zero-bank-conflict proofs on every tile, and inserts direct-SRAM Ring NoC `AllReduce(SUM)` barriers after row-parallel projections. Execute the compiled mesh identically on `SimMeshBackend` (`[sim-mesh-2x]`/`[sim-mesh-4x]`) or `VerilatorMeshBackend` (`[verilator-mesh-2x]`/`[verilator-mesh-4x]`).
+
+```python
+import numpy as np
+import velta
+
+rng = np.random.default_rng(0)
+g = velta.IRGraph("tp_swiglu")
+x = g.input("x", (1, 128), "bf16")
+wg = g.weight("wg", rng.standard_normal((256, 128)).astype(np.float32) * 0.1, "mx4")
+wu = g.weight("wu", rng.standard_normal((256, 128)).astype(np.float32) * 0.1, "mx4")
+wd = g.weight("wd", rng.standard_normal((128, 256)).astype(np.float32) * 0.1, "mx4")
+y = g.swiglu(x, wg, wu, wd, fmt="mx4")
+g.mark_output(y)
+
+cm = velta.compile_mesh(g, n_tiles=4, shard={"wg": "col", "wu": "col", "wd": "row"})
+outs, res = cm.execute(velta.SimMeshBackend(n_tiles=4, dram_mb=32), {"x": rng.standard_normal((1, 128)).astype(np.float32)})
+assert cm.bank_proof_verified and cm.num_allreduces == 1
+assert res.tag == "[sim-mesh-4x]" and res.bank_conflicts == 0 and res.noc_cycles > 0 and outs[y].shape == (1, 128)
+```
+
+## 6. Zero-Dependency Weights, Co-Sim Bundles & C++17 Runtime (`libvelta`)
 
 - **Weight Loaders (`velta/weights.py`):** `velta.SafetensorsStore.open(path)` (single or sharded `.safetensors`, lazy per-tensor `BF16`/`FP16`/`FP32`), `velta.GGUFStore.open(path)` (`.gguf` v2/v3 including `Q4_0`/`Q8_0`), and `velta.resolve_model_path(repo_or_path)` (local path or cached HuggingFace snapshot) require only stdlib + NumPy.
 - **Golden Co-Sim Bundles (`velta/sim.py`):** `velta.export_cosim_bundle(...)` and `velta.verify_cosim_bundle(...)` emit and validate `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json` (`"isa_version": "v0.2"`).
@@ -146,7 +189,7 @@ with velta.NativeBackend(kind="sim", dram_mb=16, cfg=ck.cfg) as be:
 assert res.tag == "[sim]" and res.bank_conflicts == 0 and np.allclose(out["y"], -x_arr, atol=2e-2)
 ```
 
-## 5. CLI Verification (`velta verify`)
+## 7. CLI Verification (`velta verify`)
 
 Run end-to-end compilation and `TileSim` accuracy + zero-bank-conflict checks from the command line:
 
