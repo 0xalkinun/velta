@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from velta import compiler, ir, isa, kernel as kernel_mod, native, quant, runner, runtime, sim, weights
+from velta import compiler, ir, isa, kernel as kernel_mod, mesh, native, quant, runner, runtime, sim, weights
 from velta.compiler import BankProof, CompiledGraph, compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph, IRNode, TensorSpec
 from velta.isa import (
@@ -10,6 +10,7 @@ from velta.isa import (
     VecFlag, WaitFlag, decode_program, encode_program,
 )
 from velta.kernel import CompiledKernel, DramArg, KernelBuilder, SramBuf, kernel
+from velta.mesh import CompiledMesh, MeshStage, SimMeshBackend, VerilatorMeshBackend, compile_mesh
 from velta.native import NativeBackend, ensure_libvelta
 from velta.quant import QuantTensor, dequantize, pack_blocks, quantize, unpack_blocks
 from velta.runtime import ExecResult, FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
@@ -46,5 +47,6 @@ __all__ = [
     "TraceEvent", "KINTEX7_480T_CFG", "EDGE_LPDDR5X_CFG", "RTL_EXACT_CFG",
     "export_cosim_bundle", "verify_cosim_bundle", "ExecResult", "VeltaBackend", "SimBackend",
     "VerilatorAXIBackend", "FPGAMmioBackend", "NativeBackend", "ensure_libvelta",
+    "mesh", "MeshStage", "CompiledMesh", "SimMeshBackend", "VerilatorMeshBackend", "compile_mesh",
     "runner", "VeltaModel", "load_model", "SafetensorsStore", "GGUFStore", "resolve_model_path",
 ]

@@ -105,6 +105,7 @@ class ExecResult:
     icache_misses: int = 0
     axi_wr_bursts: int = 0
     axi_wr_avg_beats: float = 0.0
+    noc_cycles: int = 0
 
 
 class VeltaBackend:
