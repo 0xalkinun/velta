@@ -64,8 +64,11 @@ def _check_timeout_ms(timeout_ms: float) -> float:
 
 
 def check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
-    """Raise ValueError if `backend` runs a TileConfig with other values than `compiled`."""
-    params = [f.name for f in fields(TileConfig) if f.name != "name"]
+    """Raise ValueError if `backend` runs a TileConfig with other values than `compiled`.
+
+    `name` and `numerics` may differ: neither changes the program or its cycles.
+    """
+    params = [f.name for f in fields(TileConfig) if f.name not in ("name", "numerics")]
     diff = [p for p in params if getattr(backend.cfg, p) != getattr(compiled, p)]
     if diff:
         raise ValueError(

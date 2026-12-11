@@ -597,9 +597,10 @@ def test_execute_rejects_backend_with_other_cfg(compiled, backend, field: str) -
     assert field in msg
 
 
-def test_execute_ignores_cfg_name() -> None:
+@pytest.mark.parametrize("field", [{"name": "my-rtl"}, {"numerics": "fast"}], ids=["name", "numerics"])
+def test_execute_ignores_cfg_name_and_numerics(field: dict) -> None:
     cg = compile_graph(_neg_graph(), cfg=RTL_EXACT_CFG)
-    outs, _ = cg.execute(_backend(replace(RTL_EXACT_CFG, name="my-rtl")), NEG_INPUT)
+    outs, _ = cg.execute(_backend(replace(RTL_EXACT_CFG, **field)), NEG_INPUT)
     assert np.array_equal(next(iter(outs.values())), -NEG_INPUT["x"])
 
 
