@@ -99,8 +99,31 @@ def test_run_prompt_without_tokenizer_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(cli, "_has_mod", lambda name: False)
+    (tmp_path / "tokenizer.json").write_text("{}")
     assert main(["run", str(tmp_path), "--prompt", "hi"]) == 2
-    assert "pip install tokenizers" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "cannot tokenize --prompt" in err
+    assert "pip install tokenizers" in err
+
+
+def test_run_default_prompt_without_tokenizer_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "_has_mod", lambda name: False)
+    assert main(["run", str(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    assert "cannot tokenize the default prompt" in err
+    assert "no tokenizer.json" in err
+    assert "--prompt" not in err
+
+
+def test_run_model_dir_without_safetensors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["run", str(tmp_path), "--token-ids", "1"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert "No .safetensors files found" in err
 
 
 def _snapshot(repo: Path, name: str, mtime: float) -> Path:

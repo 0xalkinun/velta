@@ -127,17 +127,23 @@ def _verify_torch(target: str) -> int:
     return 0 if (c > 0.99 and vm.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
-def _load_tokenizer(model_dir: object) -> tuple[object, object] | None:
-    """Return (encode, decode), or None if neither tokenizers nor transformers can load it."""
-    if os.path.isfile(f"{model_dir}/tokenizer.json") and _has_mod("tokenizers"):
+def _load_tokenizer(model_dir: object) -> tuple[object, object] | str:
+    """Return (encode, decode), or a short reason why no tokenizer could be loaded."""
+    tok_file = f"{model_dir}/tokenizer.json"
+    has_file = os.path.isfile(tok_file)
+    if has_file and _has_mod("tokenizers"):
         from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
+        tok = Tokenizer.from_file(tok_file)
         return (lambda s: list(tok.encode(s).ids)), tok.decode
-    if _has_mod("transformers"):
+    # transformers builds a dummy tokenizer for a dir without tokenizer files, so check.
+    has_config = os.path.isfile(f"{model_dir}/tokenizer_config.json")
+    if (has_file or has_config) and _has_mod("transformers"):
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         return (lambda s: list(tok.encode(s, add_special_tokens=False))), tok.decode
-    return None
+    if not has_file:
+        return f"there is no tokenizer.json in {model_dir}"
+    return "tokenizers is not installed (pip install tokenizers)"
 
 
 def _run_model(ns: argparse.Namespace) -> int:
@@ -149,12 +155,10 @@ def _run_model(ns: argparse.Namespace) -> int:
     tokenizer = None
     if ns.token_ids is None:
         tokenizer = _load_tokenizer(model_dir)
-        if tokenizer is None:
-            print(
-                "velta: --prompt needs tokenizers (pip install tokenizers), "
-                "or pass --token-ids",
-                file=sys.stderr,
-            )
+        if isinstance(tokenizer, str):
+            what = "--prompt" if ns.prompt is not None else "the default prompt"
+            reason = f"cannot tokenize {what}: {tokenizer}"
+            print(f"velta: {reason}. Or pass --token-ids.", file=sys.stderr)
             return 2
     be: VeltaBackend | None = None
     if ns.backend == "verilator":
@@ -164,10 +168,14 @@ def _run_model(ns: argparse.Namespace) -> int:
         be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
-        model = load_model(
-            ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx,
-            n_layers=ns.layers, dram_mb=ns.dram_mb,
-        )
+        try:
+            model = load_model(
+                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx,
+                n_layers=ns.layers, dram_mb=ns.dram_mb,
+            )
+        except FileNotFoundError as exc:
+            print(f"velta: {exc}", file=sys.stderr)
+            return 2
         if ns.token_ids is not None:
             pids = [int(t) for t in ns.token_ids.split(",") if t.strip()]
             gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
