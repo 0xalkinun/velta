@@ -13,6 +13,7 @@ from velta import __version__
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
+from velta.quant import FORMATS
 from velta.runner import load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
@@ -218,7 +219,8 @@ def _run_model(ns: argparse.Namespace) -> int:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
         try:
             model = load_model(
-                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb
+                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb,
+                head_fmt=ns.head_fmt,
             )
         except FileNotFoundError as exc:
             print(f"velta: {exc}", file=sys.stderr)
@@ -240,7 +242,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         kind = f"at {model.cfg.clock_ghz * 1000:g} MHz, from cycle counters" if ns.backend == "fpga" else "simulated"
         print(f"cfg: {_cfg_label(model.cfg)}")
         print(
-            f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): "
+            f"run {ns.model} {model.backend.tag} ({model.fmt}, head {model.head_fmt}, {model.num_layers}L): "
             f"{tok_s:.2f} tok/s {kind} | {cyc_tok:,.0f} cyc/tok | {bw:.2f} GB/s | "
             f"bank_proof={model.bank_proof_verified} | bank_conflicts={bc}"
         )
@@ -264,7 +266,10 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
     rp.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
     rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
-    rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8", help="linear weight format (default: mx8)")
+    rp.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
+    rp.add_argument(
+        "--head-fmt", choices=FORMATS, default=None, help="output head format (default: --fmt, but mx8 for mx4)",
+    )
     rp.add_argument(
         "--backend", choices=("sim", "verilator", "fpga"), default="sim", help="where to run (default: sim)"
     )

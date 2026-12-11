@@ -10,7 +10,7 @@ import pytest
 from helpers import QWEN35, SMOLLM, align64, cosine
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
-from velta.runner import load_model
+from velta.runner import default_head_fmt, load_model
 from velta.runtime import SimBackend
 from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
 
@@ -207,6 +207,22 @@ def test_load_model_defaults_to_rtl_exact_cfg() -> None:
     model = load_model(SMOLLM, fmt="mx8", max_ctx=16, **ONE_LAYER)
     assert model.cfg is RTL_EXACT_CFG
     assert model.backend.cfg is RTL_EXACT_CFG
+
+
+def test_default_head_fmt_is_mx8_for_mx4() -> None:
+    assert default_head_fmt("mx4") == "mx8"
+    assert default_head_fmt("mx4", "mx4") == "mx4"
+    assert default_head_fmt("mx8") == "mx8"
+    assert default_head_fmt("bf16") == "bf16"
+
+
+@pytest.mark.hf(SMOLLM)
+@pytest.mark.parametrize(("head_fmt", "expected"), [(None, "mx8"), ("mx4", "mx4")])
+def test_mx4_model_head_format(head_fmt, expected) -> None:
+    model = load_model(SMOLLM, fmt="mx4", head_fmt=head_fmt, max_ctx=16, n_layers=1)
+    assert model.head_fmt == expected
+    assert set(model.head.plan.qgraph.linear_fmts.values()) == {expected}
+    assert set(model.layers[0][1].plan.qgraph.linear_fmts.values()) == {"mx4"}
 
 
 @pytest.mark.hf(SMOLLM)

@@ -263,6 +263,14 @@ def _build_head_graph(spec: _ModelSpec, st: SafetensorsStore, embed_w: np.ndarra
     return g
 
 
+def default_head_fmt(fmt: str, head_fmt: str | None = None) -> str:
+    """The output head's format: head_fmt if given, else fmt, except mx8 for mx4.
+
+    An MX4 head costs SmolLM-135M much more accuracy than MX4 in the layers (see `velta accuracy`).
+    """
+    return head_fmt or ("mx8" if fmt == "mx4" else fmt)
+
+
 def _agg_exec(results: list[ExecResult], cfg: TileConfig) -> ExecResult:
     """One ExecResult for a token: counts add up, rates are cycle-weighted means."""
     cycles = sum(r.cycles for r in results)
@@ -287,14 +295,15 @@ class VeltaModel:
     """Compiled autoregressive LLM executing on a shared-DRAM VeltaBackend."""
 
     def __init__(
-        self, model_id: str, model_dir: Path, spec: _ModelSpec, fmt: str, max_ctx: int, embed_weight: np.ndarray,
-        layers: list[tuple[str, CompiledGraph]], head: CompiledGraph | None, backend: VeltaBackend, dram_top: int,
+        self, model_id: str, model_dir: Path, spec: _ModelSpec, fmts: tuple[str, str], max_ctx: int,
+        embed_weight: np.ndarray, layers: list[tuple[str, CompiledGraph]], head: CompiledGraph | None,
+        backend: VeltaBackend, dram_top: int,
     ) -> None:
         self.model_id = model_id
         self.model_dir = model_dir
         self.spec = spec
         self.arch = spec.arch
-        self.fmt = fmt
+        self.fmt, self.head_fmt = fmts
         self.max_ctx = max_ctx
         self.hidden_size = spec.hidden_size
         self.vocab_size = spec.vocab_size
@@ -393,8 +402,13 @@ class VeltaModel:
 def load_model(
     model_id: str | Path, *, fmt: str = "mx8", backend: VeltaBackend | None = None, cfg: TileConfig | None = None,
     max_ctx: int = 128, n_layers: int | None = None, compute_logits: bool = True, dram_mb: int | None = None,
+    head_fmt: str | None = None,
 ) -> VeltaModel:
-    """Load a cached HF safetensors model and compile all layers onto a single VeltaBackend."""
+    """Load a cached HF safetensors model and compile all layers onto a single VeltaBackend.
+
+    head_fmt is the output head's weight format. By default it is fmt, except mx8 when fmt is mx4.
+    """
+    head_fmt = default_head_fmt(fmt, head_fmt)
     if max_ctx <= 0:
         raise ValueError(f"max_ctx must be positive, got {max_ctx}")
     bad_dram_mb = isinstance(dram_mb, bool) or not isinstance(dram_mb, int) or dram_mb <= 0
@@ -425,7 +439,7 @@ def load_model(
         max_prog = max(max_prog, len(cg.program))
     head = None
     if compute_logits:
-        head_graph = _build_head_graph(spec, st, embed_w, fmt)
+        head_graph = _build_head_graph(spec, st, embed_w, head_fmt)
         head = compile_graph(head_graph, cfg=eff_cfg, dram_base=cursor)
         cursor = align(head.dram_used)
         max_prog = max(max_prog, len(head.program))
@@ -442,4 +456,4 @@ def load_model(
             raise MemoryError(
                 f"Backend DRAM ({backend_bytes / _MB:.1f} MB) < required {need_bytes / _MB:.1f} MB for {model_id}"
             )
-    return VeltaModel(str(model_id), model_dir, spec, fmt, max_ctx, embed_w, layers, head, backend, cursor)
+    return VeltaModel(str(model_id), model_dir, spec, (fmt, head_fmt), max_ctx, embed_w, layers, head, backend, cursor)
