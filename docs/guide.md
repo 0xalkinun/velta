@@ -443,8 +443,10 @@ say what a test needs:
 
 The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. The tests that
 compare against Hugging Face `transformers` also need `pip install -e '.[torch,hf]'`, and
-the Qwen3.5 comparison needs a `transformers` version that has `qwen3_5`. The multi-tile tests run
-once with random weights and once more with SmolLM-135M weights when they are cached.
+the Qwen3.5 comparison needs a `transformers` version that has `qwen3_5`. In
+`tests/test_mesh.py`, the SwiGLU and transformer block tests run once with random weights
+and once more with SmolLM-135M weights when they are cached. The other multi-tile tests
+use random weights only.
 
 Pick tests with `-m` and `-k`:
 
