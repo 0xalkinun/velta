@@ -9,10 +9,10 @@ import math
 from pathlib import Path
 import numpy as np
 
-from velta.compiler import CompiledGraph, _check_backend_cfg, compile_graph
+from velta.compiler import CompiledGraph, compile_graph
 from velta.helpers import align
 from velta.ir import IRGraph
-from velta.runtime import ExecResult, SimBackend, VeltaBackend
+from velta.runtime import ExecResult, SimBackend, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
 
@@ -257,7 +257,7 @@ def load_model(
     if dram_mb is not None and (isinstance(dram_mb, bool) or not isinstance(dram_mb, int) or dram_mb <= 0):
         raise ValueError(f"dram_mb must be a positive int, got {dram_mb!r}")
     if backend is not None and cfg is not None:
-        _check_backend_cfg(cfg, backend)
+        check_backend_cfg(cfg, backend)
     model_dir = resolve_model_path(model_id)
     assert model_dir is not None
     st = SafetensorsStore.open(model_dir)

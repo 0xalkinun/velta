@@ -78,6 +78,28 @@ def bf16_bytes_to_f32(raw: bytes | bytearray | memoryview, shape: tuple[int, ...
     return bf16_u16_to_f32(np.frombuffer(raw, dtype="<u2", count=count).reshape(shape).copy())
 
 
+_RAW_DTYPES = {"fp32": "<f4", "u32": "<u4"}
+
+
+def pack_array(arr: np.ndarray, dtype: str) -> bytes:
+    """Pack an array as little-endian bf16, fp32, or u32 bytes."""
+    if dtype == "bf16":
+        return f32_to_bf16_bytes(arr)
+    if dtype not in _RAW_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype!r}")
+    return np.ascontiguousarray(arr, dtype=_RAW_DTYPES[dtype]).tobytes()
+
+
+def unpack_array(raw: bytes, shape: tuple[int, ...], dtype: str) -> np.ndarray:
+    """Read an array that pack_array wrote. bf16 comes back as float32."""
+    if dtype == "bf16":
+        return bf16_bytes_to_f32(raw, shape)
+    if dtype not in _RAW_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype!r}")
+    count = int(math.prod(shape))
+    return np.frombuffer(raw, dtype=_RAW_DTYPES[dtype], count=count).reshape(shape).copy()
+
+
 def row_bytes(k: int, fmt: str) -> int:
     _check_fmt(fmt)
     if k < 0:

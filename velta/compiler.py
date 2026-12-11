@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 import itertools
 import math
 from typing import Any
@@ -17,8 +17,10 @@ from velta.isa import (
     WaitFlag, alu, decode_program, dma_gather, dma_load, dma_load_2d, dma_store,
     dma_store_2d, encode_program, gemm, halt, reduce, sfu, wait_all, wait_comp, wait_dma,
 )
-from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks, quantize, row_bytes, tensor_nbytes
-from velta.runtime import ExecResult, VeltaBackend
+from velta.quant import (
+    GROUP_SIZE, pack_array, pack_blocks, quantize, row_bytes, tensor_nbytes, unpack_array,
+)
+from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
 _ALIGN = 64
@@ -29,38 +31,11 @@ _FMT_MAP = {"mx4": GemmFmt.MX4, "mx8": GemmFmt.MX8, "bf16": GemmFmt.BF16}
 _COMMUTATIVE = {"add", "mul", "max", "min"}
 
 
-def _pack_arr(arr: np.ndarray, dtype: str) -> bytes:
-    if dtype == "bf16":
-        return f32_to_bf16_bytes(arr)
-    if dtype in ("fp32", "u32"):
-        return np.ascontiguousarray(arr, dtype="<f4" if dtype == "fp32" else "<u4").tobytes()
-    raise ValueError(f"Unsupported dtype {dtype!r}")
-
-
-def _unpack_arr(raw: bytes, shape: tuple[int, ...], dtype: str) -> np.ndarray:
-    if dtype == "bf16":
-        return bf16_bytes_to_f32(raw, shape)
-    if dtype in ("fp32", "u32"):
-        return np.frombuffer(raw, dtype="<f4" if dtype == "fp32" else "<u4", count=int(math.prod(shape))).reshape(shape).copy()
-    raise ValueError(f"Unsupported dtype {dtype!r}")
-
-
-def _check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
-    """Raise ValueError if `backend` runs a TileConfig with other values than `compiled`."""
-    params = [f.name for f in fields(TileConfig) if f.name != "name"]
-    diff = [p for p in params if getattr(backend.cfg, p) != getattr(compiled, p)]
-    if diff:
-        raise ValueError(
-            f"Backend config {backend.cfg.name!r} differs from compiled config "
-            f"{compiled.name!r} in {', '.join(diff)}; pass the same cfg= to both"
-        )
-
-
 def _float_or_bool(arr: np.ndarray) -> bool:
     return np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_)
 
 
-def _pack_inputs(
+def pack_inputs(
     graph_name: str, names: Sequence[str], specs: dict[str, TensorSpec],
     gather_bounds: Sequence[tuple[str, int]], inputs: dict[str, np.ndarray],
 ) -> dict[str, bytes]:
@@ -84,7 +59,7 @@ def _pack_inputs(
         sp, arr = specs[nm], np.asarray(inputs[nm])
         if sp.dtype == "u32" and (_float_or_bool(arr) or (arr.size and int(arr.min()) < 0)):
             raise ValueError(f"u32 input {nm!r} must be non-negative integers")
-        packed[nm] = _pack_arr(arr, sp.dtype)
+        packed[nm] = pack_array(arr, sp.dtype)
     return packed
 
 
@@ -289,12 +264,12 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
 
     for w, arr in graph.weights.items():
         if w in live and (w not in streamed_weights or w in non_lin):
-            static_blobs[w] = _pack_arr(arr, tensors[w].dtype)
+            static_blobs[w] = pack_array(arr, tensors[w].dtype)
     for c, arr in graph.consts.items():
         if c in live:
-            static_blobs[c] = _pack_arr(arr, tensors[c].dtype)
+            static_blobs[c] = pack_array(arr, tensors[c].dtype)
     for s, arr in graph.states.items():
-        init_state_blobs[s] = _pack_arr(arr, tensors[s].dtype)
+        init_state_blobs[s] = pack_array(arr, tensors[s].dtype)
     return QuantizedGraph(
         graph.name,
         tensors,
@@ -1120,7 +1095,7 @@ class CompiledGraph:
 
         Raises ValueError if the backend's config differs from the compiled one.
         """
-        _check_backend_cfg(self.cfg, backend)
+        check_backend_cfg(self.cfg, backend)
         if not force and self._is_resident(backend):
             return False
         if _KNOWN_SEQ.get(backend) != backend._dram_write_seq:
@@ -1138,7 +1113,7 @@ class CompiledGraph:
 
     def read_states(self, backend: VeltaBackend) -> dict[str, np.ndarray]:
         qg = self.plan.qgraph
-        return {nm: _unpack_arr(backend.read_dram(self.plan.dram_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.states}
+        return {nm: unpack_array(backend.read_dram(self.plan.dram_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.states}
 
     def write_states(self, backend: VeltaBackend, states: dict[str, np.ndarray]) -> None:
         qg, was_res = self.plan.qgraph, self._is_resident(backend)
@@ -1147,7 +1122,7 @@ class CompiledGraph:
                 raise KeyError(f"Unknown state {nm!r} for graph {self.name!r}")
         for nm, arr in states.items():
             sp = qg.tensors[nm]
-            backend.write_dram(self.plan.dram_addrs[nm], _pack_arr(np.asarray(arr).reshape(sp.shape), sp.dtype))
+            backend.write_dram(self.plan.dram_addrs[nm], pack_array(np.asarray(arr).reshape(sp.shape), sp.dtype))
         if was_res:
             _KNOWN_SEQ[backend] = backend._dram_write_seq
 
@@ -1185,7 +1160,7 @@ class CompiledGraph:
         self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *, dram_top: int | None = None, read_outputs: bool = True
     ) -> tuple[dict[str, np.ndarray], ExecResult]:
         qg = self.plan.qgraph
-        packed = _pack_inputs(self.name, qg.inputs, qg.tensors, qg.gather_bounds, inputs)
+        packed = pack_inputs(self.name, qg.inputs, qg.tensors, qg.gather_bounds, inputs)
         self.load_into(backend)
         for inp_nm, raw in packed.items():
             backend.write_dram(self.plan.dram_addrs[inp_nm], raw)
@@ -1197,7 +1172,7 @@ class CompiledGraph:
                 if hi > exec_dram:
                     del reg[cg]
         _KNOWN_SEQ[backend] = backend._dram_write_seq
-        outs = {nm: _unpack_arr(backend.read_dram(self.plan.output_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.outputs} if read_outputs else {}
+        outs = {nm: unpack_array(backend.read_dram(self.plan.output_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.outputs} if read_outputs else {}
         return outs, res
 
 

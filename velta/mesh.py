@@ -9,14 +9,13 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import (
-    BankProof, CompiledGraph, _check_backend_cfg, _pack_inputs, _unpack_arr,
-    compile_graph, verify_zero_bank_conflicts,
+    BankProof, CompiledGraph, compile_graph, pack_inputs, verify_zero_bank_conflicts,
 )
 from velta.helpers import align, is_int
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
-from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes
-from velta.runtime import ExecResult, VeltaBackend
+from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, unpack_array
+from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 _slice_ax = lambda a, ax, r, nt: np.ascontiguousarray(a[(slice(None),) * ax + (slice(r * (a.shape[ax] // nt), (r + 1) * (a.shape[ax] // nt)),)])
@@ -61,19 +60,19 @@ class CompiledMesh:
             raws = [reader(t, self.output_addrs[nm], int(math.prod(tsh)) * sp.elem_bytes) for t in range(self.n_tiles)]
             if ax is None:
                 if any(r != raws[0] for r in raws[1:]): raise RuntimeError(f"Tile output divergence on replicated {nm!r}")
-                outs[nm] = _unpack_arr(raws[0], sp.shape, sp.dtype)
-            else: outs[nm] = np.concatenate([_unpack_arr(r, tsh, sp.dtype) for r in raws], axis=ax)
+                outs[nm] = unpack_array(raws[0], sp.shape, sp.dtype)
+            else: outs[nm] = np.concatenate([unpack_array(r, tsh, sp.dtype) for r in raws], axis=ax)
         return outs
 
     def execute(self, backend: Any, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], ExecResult]:
         if isinstance(backend, (VeltaBackend, SimMeshBackend, VerilatorMeshBackend)):
-            _check_backend_cfg(self.cfg, backend)
+            check_backend_cfg(self.cfg, backend)
         if self.n_tiles == 1 and isinstance(backend, VeltaBackend):
             assert self._single is not None
             return self._single.execute(backend, inputs)
         if not isinstance(backend, (SimMeshBackend, VerilatorMeshBackend)): raise TypeError(f"Unsupported backend {type(backend).__name__}")
         if backend.n_tiles != self.n_tiles: raise ValueError(f"Backend n_tiles={backend.n_tiles} != compiled {self.n_tiles}")
-        packed = _pack_inputs(self.name, self.inputs, self.specs, self.gather_bounds, inputs)
+        packed = pack_inputs(self.name, self.inputs, self.specs, self.gather_bounds, inputs)
         return backend.run_compiled_mesh(self, packed)
 
 

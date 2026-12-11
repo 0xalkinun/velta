@@ -9,9 +9,7 @@ import math
 from typing import Any
 import numpy as np
 
-from velta.compiler import (
-    BankProof, _check_backend_cfg, _pack_arr, _unpack_arr, verify_zero_bank_conflicts,
-)
+from velta.compiler import BankProof, verify_zero_bank_conflicts
 from velta.helpers import align, check_shape
 from velta.ir import DTYPES
 from velta.isa import (
@@ -19,8 +17,8 @@ from velta.isa import (
     dma_load, dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, halt, loop,
     reduce, sfu, wait_all, wait_comp, wait_dma,
 )
-from velta.quant import FORMATS, QuantTensor, pack_blocks, tensor_nbytes
-from velta.runtime import ExecResult, VeltaBackend
+from velta.quant import FORMATS, QuantTensor, pack_array, pack_blocks, tensor_nbytes, unpack_array
+from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
 _ALU_OPS = {op.name.lower(): op for op in AluOp}
@@ -188,19 +186,19 @@ class CompiledKernel:
     dram_used: int
 
     def run(self, backend: VeltaBackend, **kwargs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
-        _check_backend_cfg(self.cfg, backend)
+        check_backend_cfg(self.cfg, backend)
         for nm, arg in self.args.items():
             if arg.is_output:
                 continue
             if nm not in kwargs:
                 raise KeyError(f"Missing kernel argument {nm!r} for {self.name!r}")
             val = kwargs[nm]
-            raw = bytes(val) if isinstance(val, (bytes, bytearray, memoryview)) else (pack_blocks(val) if isinstance(val, QuantTensor) else _pack_arr(np.asarray(val), arg.dtype))
+            raw = bytes(val) if isinstance(val, (bytes, bytearray, memoryview)) else (pack_blocks(val) if isinstance(val, QuantTensor) else pack_array(np.asarray(val), arg.dtype))
             if len(raw) != arg.nbytes:
                 raise ValueError(f"Kernel arg {nm!r} byte length {len(raw)} != expected {arg.nbytes}")
             backend.write_dram(arg.dram_addr, raw)
         res = backend.execute(self.program, self.dram_used)
-        return {nm: _unpack_arr(backend.read_dram(a.dram_addr, a.nbytes), a.shape, a.dtype) for nm, a in self.args.items() if a.is_output}, res
+        return {nm: unpack_array(backend.read_dram(a.dram_addr, a.nbytes), a.shape, a.dtype) for nm, a in self.args.items() if a.is_output}, res
 
 
 def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:

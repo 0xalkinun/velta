@@ -8,7 +8,7 @@ Supports three drop-in backends behind one minimal interface:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import math
 import os
 from pathlib import Path
@@ -59,6 +59,17 @@ def _check_timeout_ms(timeout_ms: float) -> float:
     if val > 0xFFFFFFFF:
         raise ValueError(f"timeout_ms must be <= 2^32-1 (got {timeout_ms})")
     return val
+
+
+def check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
+    """Raise ValueError if `backend` runs a TileConfig with other values than `compiled`."""
+    params = [f.name for f in fields(TileConfig) if f.name != "name"]
+    diff = [p for p in params if getattr(backend.cfg, p) != getattr(compiled, p)]
+    if diff:
+        raise ValueError(
+            f"Backend config {backend.cfg.name!r} differs from compiled config "
+            f"{compiled.name!r} in {', '.join(diff)}; pass the same cfg= to both"
+        )
 
 
 @dataclass(frozen=True)
