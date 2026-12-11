@@ -202,13 +202,17 @@ class _TorchLowerer:
                 self._lower_node(nd)
 
         by_fqn = {fqn: ir_nm for ir_nm, fqn in self.state_fqns.items()}
-        user_outs: list[str] = []
+        nodes = {nd.name: nd for nd in self.ep.graph.nodes}
+        # IR tensors have at least one dim, so keep the PyTorch shape to restore 0-d outputs.
+        user_outs: list[tuple[str, tuple[int, ...]]] = []
         for o in sig.output_specs:
             if o.kind == OutputKind.BUFFER_MUTATION:
                 self.g.update_state(by_fqn[o.target], self._get(o.arg.name))
             elif o.kind == OutputKind.USER_OUTPUT:
-                self.g.mark_output(self._get(o.arg.name))
-                user_outs.append(self._get(o.arg.name))
+                ir_nm = self._get(o.arg.name)
+                self.g.mark_output(ir_nm)
+                shape = tuple(int(d) for d in nodes[o.arg.name].meta["val"].shape)
+                user_outs.append((ir_nm, shape))
         return self.g, self.user_inputs, self.state_fqns, user_outs
 
     def _lower_node(self, nd: torch.fx.Node) -> None:
@@ -602,7 +606,12 @@ class _TorchLowerer:
 class VeltaModule:
     """Compiled PyTorch module that runs on a VeltaBackend."""
 
-    def __init__(self, module: nn.Module, ir_graph: IRGraph, compiled: CompiledGraph, backend: VeltaBackend, user_inputs: list[tuple[str, torch.dtype]], user_outputs: list[str], out_spec: Any, state_fqns: dict[str, str]) -> None:
+    def __init__(
+        self, module: nn.Module, ir_graph: IRGraph, compiled: CompiledGraph,
+        backend: VeltaBackend, user_inputs: list[tuple[str, torch.dtype]],
+        user_outputs: list[tuple[str, tuple[int, ...]]], out_spec: Any,
+        state_fqns: dict[str, str],
+    ) -> None:
         self.module, self.ir_graph, self.compiled, self.backend = module, ir_graph, compiled, backend
         self._user_inputs, self._user_outputs, self._out_spec, self._state_fqns = user_inputs, user_outputs, out_spec, state_fqns
         self.last_result: ExecResult | None = None
@@ -629,7 +638,8 @@ class VeltaModule:
             feed[nm] = arr.reshape(1) if arr.ndim == 0 else arr
         outs, res = self.compiled.execute(self.backend, feed)
         self.last_result = res
-        return pytree.tree_unflatten([torch.from_numpy(outs[nm]) for nm in self._user_outputs], self._out_spec)
+        flat = [torch.from_numpy(outs[nm]).reshape(shape) for nm, shape in self._user_outputs]
+        return pytree.tree_unflatten(flat, self._out_spec)
 
 
 def compile(

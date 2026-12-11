@@ -460,6 +460,8 @@ def test_rms_norm_default_eps_matches_pytorch() -> None:
         pytest.param(
             lambda x: torch.softmax(x, -1, dtype=torch.float64), id="softmax-dtype-float64"
         ),
+        pytest.param(lambda x: x.sum(), id="full-sum-is-0d"),
+        pytest.param(lambda x: x.mean(), id="full-mean-is-0d"),
     ],
 )
 def test_one_op_matches_pytorch(fn) -> None:
