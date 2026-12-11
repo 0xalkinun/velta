@@ -28,13 +28,17 @@ the order of DRAM reads and writes. It unrolls each `LOOP` at most twice.
 
 ## 2. Number formats
 
-MX4 and MX8 follow the OCP Microscaling (MX) layout: blocks of 32 values with one shared
-8-bit power-of-two scale, stored as `[scale | data]`.
+MX4 and MX8 follow the idea of the OCP Microscaling (MX) formats: blocks of 32 values
+share one 8-bit power-of-two scale (E8M0, bias 127). MX4 elements are FP4 E2M1. MX8
+elements are plain INT8 in [-127, 127], with no implied fraction bits. An element's value
+is its FP4 or INT8 value times 2^(scale - 127). Each block is stored as `[scale | data]`.
+This byte layout is Velta's own. Do not expect the bytes to match other MX
+implementations. `velta/quant.py` is the reference.
 
 | Format | Bytes per 32 values | Bits per value | Layout |
 | :--- | :--- | :--- | :--- |
-| `mx4` (MXFP4) | 17 | 4.25 | 1 byte E8M0 scale (bias 127), then 16 bytes of FP4 E2M1 values, two per byte (low nibble = even index) |
-| `mx8` (MXINT8) | 33 | 8.25 | 1 byte E8M0 scale (bias 127), then 32 signed INT8 values in [-127, 127] |
+| `mx4` | 17 | 4.25 | 1 byte E8M0 scale (bias 127), then 16 bytes of FP4 E2M1 values, two per byte (low nibble = even index) |
+| `mx8` | 33 | 8.25 | 1 byte E8M0 scale (bias 127), then 32 signed INT8 values in [-127, 127] |
 | `bf16` | 64 | 16 | Little-endian 16-bit BF16, rounded to nearest even |
 
 ## 3. Instruction encoding (little-endian, 16 bytes)
@@ -68,8 +72,8 @@ and how `TileSim` counts cycles.
 
 | Config | Clock | DRAM bandwidth | SRAM | Vector lanes | Cost model | What it stands for |
 | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
-| `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | 1 MB | 8 | Fitted to the RTL | The commercial RTL with a 128-bit AXI memory bus |
-| `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | 1 MB | 32 | Idealized | Planning numbers for a Kintex-7 480T FPGA board. Its 32 vector lanes do not match the 8-lane RTL. |
+| `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | 1 MB | 8 | Compute fitted to the RTL | The commercial RTL with a 128-bit AXI memory bus |
+| `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | 1 MB | 32 | Idealized | A what-if for a Kintex-7 480T FPGA board. It has 32 vector lanes, the RTL has 8. It does not predict the RTL on that board. |
 | `EDGE_LPDDR5X_CFG` | 1 GHz | 68 GB/s | 4 MB | 32 | Idealized | Hypothetical. A chip with LPDDR5X memory. No RTL or silicon implements it. |
 
 All three move DMA data at the configured bandwidth, after a fixed startup cost per
@@ -80,8 +84,9 @@ The cost model depends on the number of vector lanes:
 - **8 lanes or fewer (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
   GEMM and vector units. Cost depends on the operation, the format, and the tile shape.
   For example, a 1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56
-  cycles per 8 BF16 values (see the snippet below). The fit to the RTL cannot be checked
-  with this repo alone.
+  cycles per 8 BF16 values (see the snippet below). DMA uses the same bandwidth formula
+  as the other configs. No fit error is published, and the fit cannot be checked with
+  this repo alone.
 - **More than 8 lanes (the other two).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
   `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the
   operation.
@@ -92,10 +97,13 @@ To see the difference yourself:
 from velta.isa import GemmFmt, SfuOp, gemm, halt, sfu
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
 
-for name, cfg in [("rtl", RTL_EXACT_CFG), ("kintex7", KINTEX7_480T_CFG), ("edge", EDGE_LPDDR5X_CFG)]:
-    gemv = TileSim(dram_mb=1, cfg=cfg).run([gemm(0, 400_000, 200_000, 1, 576, 576, fmt=GemmFmt.MX8), halt()])
-    exp2 = TileSim(dram_mb=1, cfg=cfg).run([sfu(SfuOp.EXP2, 0, 4096, rows=1, cols=1024), halt()])
-    print(name, "1x576x576 MX8 GEMV:", gemv.total_cycles, "cycles; exp2 x1024:", exp2.total_cycles, "cycles")
+cfgs = [("rtl", RTL_EXACT_CFG), ("kintex7", KINTEX7_480T_CFG), ("edge", EDGE_LPDDR5X_CFG)]
+for name, cfg in cfgs:
+    gemv_prog = [gemm(0, 400_000, 200_000, 1, 576, 576, fmt=GemmFmt.MX8), halt()]
+    exp2_prog = [sfu(SfuOp.EXP2, 0, 4096, rows=1, cols=1024), halt()]
+    gemv = TileSim(dram_mb=1, cfg=cfg).run(gemv_prog).total_cycles
+    exp2 = TileSim(dram_mb=1, cfg=cfg).run(exp2_prog).total_cycles
+    print(name, "1x576x576 MX8 GEMV:", gemv, "cycles; exp2 x1024:", exp2, "cycles")
 ```
 
 ```text
@@ -124,6 +132,7 @@ compares them within a small ULP tolerance.
 
 `velta.export_cosim_bundle(...)` writes `program.vbin`, `dram_init.bin`,
 `dram_golden.bin`, and `manifest.json` (with `"isa_version": "v0.2"`). This is the input
-format for co-simulation against the commercial RTL. `velta.verify_cosim_bundle(...)` re-runs the bundle on a
-fresh `TileSim` and checks that the DRAM bytes and cycle count match the golden files.
+format for co-simulation against the commercial RTL. `velta.verify_cosim_bundle(...)`
+re-runs the bundle on a fresh `TileSim` and checks that the DRAM bytes and cycle count
+match the golden files.
 That checks the simulator against itself, not against RTL.
