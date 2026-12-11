@@ -625,8 +625,9 @@ class _Allocator:
         for k, inp in enumerate(nd.inputs):
             root = self.alias_of[inp]
             size = self.qg.tensors[root].nbytes
-            if _is_linear_weight(nd, k) or nd.op == "gather" or (nd.op == "slice" and root not in self.resident):
-                # DMA reads these from DRAM, so DRAM must hold the latest values. A slice of a tensor that is not in
+            state_slice = nd.op == "slice" and root in self.qg.init_state_blobs and root not in self.resident
+            if _is_linear_weight(nd, k) or nd.op == "gather" or state_slice:
+                # DMA reads these from DRAM, so DRAM must hold the latest values. A slice of a state that is not in
                 # SRAM loads only its part, as when attention reads the live part of a KV cache.
                 addr = self.dram_addr(root)
                 self.clean(root, addr, pre)
