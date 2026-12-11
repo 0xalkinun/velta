@@ -314,11 +314,16 @@ def hf_logits(
         return hf(torch.tensor([list(ids)])).logits[0].numpy(), bits / numel
 
 
+def _log_softmax(logits: np.ndarray) -> np.ndarray:
+    z = logits.astype(np.float64)
+    z -= z.max(-1, keepdims=True)
+    return z - np.log(np.exp(z).sum(-1, keepdims=True))
+
+
 def accuracy_stats(ref: np.ndarray, logits: np.ndarray, ids: Sequence[int]) -> dict[str, float]:
     """Perplexity of ids under logits, then top-1 agreement and mean KL(ref || logits) over all positions."""
-    lp, lq = (z - z.max(-1, keepdims=True) for z in (ref.astype(np.float64), logits.astype(np.float64)))
-    lp -= np.log(np.exp(lp).sum(-1, keepdims=True))
-    lq -= np.log(np.exp(lq).sum(-1, keepdims=True))
+    lp = _log_softmax(ref)
+    lq = _log_softmax(logits)
     nll = -lq[np.arange(len(ids) - 1), np.asarray(ids[1:])].mean()
     kl = (np.exp(lp) * (lp - lq)).sum(-1).mean()
     return {"ppl": float(np.exp(nll)), "top1": float((ref.argmax(-1) == logits.argmax(-1)).mean()), "kl": float(kl)}
