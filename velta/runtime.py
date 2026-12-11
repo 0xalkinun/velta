@@ -241,9 +241,8 @@ class VerilatorAXIBackend(_NativeWrapper):
 class FPGAMmioBackend(_NativeWrapper):
     """Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
 
-    Maps the registers and DRAM of a Zynq/Kria UIO device (`/dev/uio0`) with a reserved
-    DDR4 buffer, a PCIe XDMA BAR (`/dev/xdma0_user`), or plain files. Needs the
-    commercial bitstream on a board.
+    Maps the registers and DRAM of a Zynq/Kria UIO device (`/dev/uio0`) with a reserved DDR4 buffer, a PCIe XDMA BAR
+    (`/dev/xdma0_user`), or plain files. Needs the commercial bitstream on a board.
     """
 
     def __init__(

@@ -1,8 +1,7 @@
 """TileSim: a functional and cycle-level simulator for Velta's 8-opcode ISA.
 
-Compute timing uses formulas fitted to the commercial RTL for `timing="rtl"` and an
-idealized model for `timing="ideal"`. Numerics come from NumPy, so they are close to
-the RTL but not bit-exact.
+Compute timing uses formulas fitted to the commercial RTL for `timing="rtl"` and an idealized model for
+`timing="ideal"`. Numerics come from NumPy, so they are close to the RTL but not bit-exact.
 """
 
 from __future__ import annotations

@@ -61,7 +61,6 @@ def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
 
 
 def bf16_u16_to_f32(bits: np.ndarray) -> np.ndarray:
-    """Exact BF16 (uint16) -> FP32 conversion."""
     u32 = np.ascontiguousarray(bits, dtype=np.uint16).astype(np.uint32)
     return (u32 << np.uint32(16)).view(np.float32)
 
@@ -181,7 +180,6 @@ def quantize(w: np.ndarray, fmt: str) -> QuantTensor:
 
 
 def dequantize(qt: QuantTensor) -> np.ndarray:
-    """Bit-exact dequantization of a QuantTensor to float32."""
     _check_fmt(qt.fmt)
     if qt.fmt == "bf16":
         return bf16_u16_to_f32(qt.data).reshape(qt.shape)

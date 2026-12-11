@@ -208,8 +208,7 @@ class IRGraph:
         self, x: str, w: str, bias: str | None = None, *, fmt: str | None = None,
         out_dtype: str = "bf16", name: str | None = None,
     ) -> str:
-        """x @ w.T (+ bias). w is a weight, streamed from DRAM in format fmt (default:
-        the weight's own)."""
+        """x @ w.T (+ bias). w is a weight, streamed from DRAM in format fmt (default: the weight's own)."""
         _check_float_dt(out_dtype, "linear")
         xs, ws = self.spec(x), self.spec(w)
         if xs.dtype == "u32" or ws.dtype == "u32" or ws.ndim != 2 or xs.shape[-1] != ws.shape[1]:

@@ -174,7 +174,6 @@ class Inst:
     stride: int = 0
 
     def encode(self) -> bytes:
-        """Encode instruction into exact 16-byte little-endian hardware word."""
         lbl = getattr(self.op, "name", self.op)
         op_e = Op(_u("op", self.op, 0x7, lbl))
         name = op_e.name
@@ -207,7 +206,6 @@ class Inst:
 
     @classmethod
     def decode(cls, raw: bytes | bytearray | memoryview) -> Inst:
-        """Decode a 16-byte little-endian hardware instruction word."""
         b = bytes(raw)
         if len(b) != INST_BYTES:
             raise ValueError(f"Expected {INST_BYTES}-byte instruction, got {len(b)}")

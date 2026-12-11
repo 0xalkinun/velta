@@ -405,8 +405,7 @@ def _propagate_axis(
 def _fusable_bias(g: IRGraph, nodes: list[IRNode], i: int, uses: dict[str, int]) -> IRNode | None:
     """The node after the row-split linear nodes[i], if all it does is add a bias.
 
-    The linear's output must have no other use, and the bias must be a const or weight
-    of shape [N] or [1, N].
+    The linear's output must have no other use, and the bias must be a const or weight of shape [N] or [1, N].
     """
     nd = nodes[i]
     if i + 1 >= len(nodes) or uses.get(nd.output, 0) != 1 or nd.output in g.outputs:

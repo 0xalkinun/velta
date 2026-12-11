@@ -179,9 +179,8 @@ def _build_attn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str
 def _build_gdn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str) -> IRGraph:
     """One Gated DeltaNet (linear attention) layer for one token, as in Qwen3.5.
 
-    The recurrent state S (one [dv, dk] matrix per value head) decays by
-    exp(-exp(A_log) * softplus(a + dt_bias)), then takes a delta-rule update:
-    S += beta * (v - S k) k^T. The output is S q, normed, gated by silu(z).
+    The recurrent state S (one [dv, dk] matrix per value head) decays by exp(-exp(A_log) * softplus(a + dt_bias)), then
+    takes a delta-rule update: S += beta * (v - S k) k^T. The output is S q, normed, gated by silu(z).
     """
     lp, eps = f"{spec.prefix}layers.{idx}.", spec.rms_norm_eps
     nk, nv, dk, dv, ck = spec.lin_nk, spec.lin_nv, spec.lin_dk, spec.lin_dv, spec.conv_k

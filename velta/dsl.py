@@ -1,7 +1,6 @@
 """The @velta.kernel DSL: write Velta programs by hand, one instruction per call.
 
-The builder checks shapes, banks, and dtypes as you go, and the bank-conflict check runs
-on the finished program.
+The builder checks shapes, banks, and dtypes as you go, and the bank-conflict check runs on the finished program.
 """
 
 from __future__ import annotations
@@ -294,9 +293,8 @@ class CompiledKernel:
 def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:
     """Decorator compiling a Python kernel function into a verified Velta CompiledKernel.
 
-    Use it as @velta.kernel or @velta.kernel(cfg=..., verify=...). The decorated
-    fn(k, *args) becomes a function of *args (and an optional cfg=) that runs fn on a
-    fresh KernelBuilder, appends HALT, and runs the bank-conflict check.
+    Use it as @velta.kernel or @velta.kernel(cfg=..., verify=...). The decorated fn(k, *args) becomes a function of
+    *args (and an optional cfg=) that runs fn on a fresh KernelBuilder, appends HALT, and runs the bank-conflict check.
     """
 
     def wrap(f: Callable[..., Any]) -> Callable[..., CompiledKernel]:

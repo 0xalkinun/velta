@@ -1,10 +1,10 @@
 """The Velta compiler: IRGraph to instructions in three passes, then a bank-conflict check.
 
 Pass 1, pass_quantize: check the graph, drop dead nodes, quantize and pack the weights.
-Pass 2, pass_allocate_sram: lay out DRAM and give tensors SRAM space. When SRAM is full,
-spill the tensor whose next use is furthest away (Belady's rule).
-Pass 3, _Lowerer: emit instructions, tiling work to fit the 12- and 16-bit fields and the
-scratch bank. verify_zero_bank_conflicts then checks the program.
+Pass 2, pass_allocate_sram: lay out DRAM and give tensors SRAM space. When SRAM is full, spill the tensor whose next
+use is furthest away (Belady's rule).
+Pass 3, _Lowerer: emit instructions, tiling work to fit the 12- and 16-bit fields and the scratch bank.
+verify_zero_bank_conflicts then checks the program.
 """
 
 from __future__ import annotations
@@ -121,8 +121,6 @@ def pack_inputs(
 
 @dataclass(frozen=True)
 class BankProof:
-    """Result of verify_zero_bank_conflicts."""
-
     verified: bool
     conflicts: int
     oob_errors: int
@@ -203,9 +201,8 @@ def _bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, boo
 def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG) -> BankProof:
     """Check a program statically for SRAM bank conflicts, OOB accesses, and a missing HALT.
 
-    A conflict is a DMA and a compute instruction that may use the same SRAM bank between
-    WAITs. Two DMAs are not checked against each other, and LOOP bodies are walked at
-    most twice.
+    A conflict is a DMA and a compute instruction that may use the same SRAM bank between WAITs. Two DMAs are not
+    checked against each other, and LOOP bodies are walked at most twice.
     """
     insts = decode_program(program) if isinstance(program, (bytes, bytearray, memoryview)) else list(program)
     if not insts:
@@ -730,8 +727,7 @@ class _Allocator:
 def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: int = 0) -> AllocationPlan:
     """Pass 2: partition the banks, lay out DRAM, and place tensors in SRAM.
 
-    DRAM holds weights and consts, then states, then inputs, then other tensors as
-    they first need a DRAM home.
+    DRAM holds weights and consts, then states, then inputs, then other tensors as they first need a DRAM home.
     """
     if dram_base < 0 or dram_base % 64 != 0:
         raise ValueError(f"dram_base must be non-negative 64B-aligned, got {dram_base}")
@@ -916,7 +912,6 @@ class _Lowerer:
             self.sync_comp()
 
     def _dma_wait(self, inst: Inst) -> None:
-        """Emit a DMA on slot 0 and wait for it."""
         self.emit_dma(inst)
         self.sync_dma(1)
 
