@@ -55,9 +55,11 @@ class _VeltaExecResult(ctypes.Structure):
     ]
 
 
+# int sim_fn(user_data, dram, dram_size, program, program_size, dram_used, result)
 _SIM_EXEC_CB = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult),
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64,
+    ctypes.POINTER(_VeltaExecResult),
 )
 
 
@@ -78,28 +80,38 @@ class _VeltaOpenOpts(ctypes.Structure):
     ]
 
 
+_CTX = ctypes.c_void_p
+_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
+# name -> (argtypes, restype), as declared in velta.h.
 _API_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
-    "velta_open": ([ctypes.POINTER(_VeltaOpenOpts), ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
-    "velta_write_dram": ([ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
-    "velta_read_dram": ([ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_open": ([ctypes.POINTER(_VeltaOpenOpts), ctypes.POINTER(_CTX)], ctypes.c_int),
+    "velta_write_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_read_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
     "velta_execute": (
-        [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult)],
+        [
+            _CTX, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64,
+            ctypes.POINTER(_VeltaExecResult),
+        ],
         ctypes.c_int,
     ),
-    "velta_mmio_load_imem": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
-    "velta_set_timeout_ms": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int),
-    "velta_dram_ptr": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)], ctypes.POINTER(ctypes.c_uint8)),
-    "velta_last_error": ([ctypes.c_void_p], ctypes.c_char_p),
-    "velta_close": ([ctypes.c_void_p], None),
+    "velta_mmio_load_imem": ([_CTX, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+    "velta_set_timeout_ms": ([_CTX, ctypes.c_uint32], ctypes.c_int),
+    "velta_dram_ptr": ([_CTX, ctypes.POINTER(ctypes.c_size_t)], _U8_PTR),
+    "velta_last_error": ([_CTX], ctypes.c_char_p),
+    "velta_close": ([_CTX], None),
 }
 
 _LIB_LOCK = threading.Lock()
 _LIB_CACHE: ctypes.CDLL | None = None
 
 
-def _check_u64(val: int, name: str, *, positive: bool = False, overflow_exc: type[Exception] = MemoryError) -> None:
-    if (val <= 0) if positive else (val < 0):
-        raise ValueError(f"{name} must be {'positive' if positive else 'non-negative'} (got {val})")
+def _check_u64(
+    val: int, name: str, *, positive: bool = False, overflow_exc: type[Exception] = MemoryError
+) -> None:
+    too_small = val <= 0 if positive else val < 0
+    if too_small:
+        what = "positive" if positive else "non-negative"
+        raise ValueError(f"{name} must be {what} (got {val})")
     if val >= (1 << 64):
         raise overflow_exc(f"{name} 0x{val:x} exceeds 64-bit range")
 
@@ -110,9 +122,13 @@ def _select_so_path(csrc_dir: Path, src_mtime: float, rebuild: bool) -> tuple[Pa
         return pkg_so, False
     if os.access(csrc_dir, os.W_OK):
         return pkg_so, True
+    # The package directory is read-only: build into a user cache directory instead.
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     xdg_path = Path(xdg).expanduser() if xdg else None
-    cache_root = xdg_path if (xdg_path is not None and xdg_path.is_absolute()) else (Path.home() / ".cache")
+    if xdg_path is not None and xdg_path.is_absolute():
+        cache_root = xdg_path
+    else:
+        cache_root = Path.home() / ".cache"
     cache_base = cache_root / "velta"
     uid_dir = f"velta_lib_{os.getuid()}" if hasattr(os, "getuid") else "velta_lib"
     for cand in (cache_base, Path(tempfile.gettempdir()) / uid_dir):
@@ -124,7 +140,9 @@ def _select_so_path(csrc_dir: Path, src_mtime: float, rebuild: bool) -> tuple[Pa
                 return so_path, needs
         except OSError:
             continue
-    raise PermissionError(f"Neither {csrc_dir} nor fallback cache directories are writable for libvelta.so")
+    raise PermissionError(
+        f"Neither {csrc_dir} nor fallback cache directories are writable for libvelta.so"
+    )
 
 
 def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
@@ -145,7 +163,9 @@ def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
             cxx_cmd = [found] if found else []
         if not cxx_cmd:
             raise RuntimeError("No C++17 compiler found (set CXX or install g++/clang++)")
-        tmp_so = so_path.parent / f".libvelta.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.so"
+        # Build to a unique name, then rename, so concurrent builds never see a partial file.
+        unique = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        tmp_so = so_path.parent / f".libvelta.{unique}.tmp.so"
         cmd = [
             *cxx_cmd, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-o", str(tmp_so), str(cpp_path),
@@ -153,7 +173,9 @@ def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(f"Failed to compile libvelta.so ({proc.returncode}): {proc.stderr.strip()}")
+                raise RuntimeError(
+                    f"Failed to compile libvelta.so ({proc.returncode}): {proc.stderr.strip()}"
+                )
             os.replace(tmp_so, so_path)
         finally:
             tmp_so.unlink(missing_ok=True)
@@ -214,9 +236,13 @@ class NativeBackend(VeltaBackend):
         self.last_sim_stats = None
 
         if kind not in _KIND_MAP:
-            raise ValueError(f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')")
+            raise ValueError(
+                f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')"
+            )
         if not isinstance(dram_mode, str) or dram_mode not in _VALID_DRAM_MODES:
-            raise ValueError(f"Unknown dram_mode {dram_mode!r} (expected one of {_VALID_DRAM_MODES})")
+            raise ValueError(
+                f"Unknown dram_mode {dram_mode!r} (expected one of {_VALID_DRAM_MODES})"
+            )
         if dram_size is None:
             if dram_mb <= 0:
                 raise ValueError(f"dram_mb must be positive (got {dram_mb})")
@@ -233,10 +259,14 @@ class NativeBackend(VeltaBackend):
         self.kind = kind
         self.dram_size = int(dram_size)
         self.cfg = cfg or RTL_EXACT_CFG
-        if kind == "verilator":
-            self.tag = "[verilator-axi4]" if dram_mode == "fixed" else f"[verilator-axi4-{dram_mode}]"
+        if kind == "verilator" and dram_mode == "fixed":
+            self.tag = "[verilator-axi4]"
+        elif kind == "verilator":
+            self.tag = f"[verilator-axi4-{dram_mode}]"
+        elif kind == "sim":
+            self.tag = "[sim]"
         else:
-            self.tag = "[sim]" if kind == "sim" else "[fpga]"
+            self.tag = "[fpga]"
 
         lib = _load_libvelta()
         opts = _VeltaOpenOpts(
@@ -256,9 +286,14 @@ class NativeBackend(VeltaBackend):
             self._sim = TileSim(dram_mb=0, cfg=self.cfg)
             self_ref = weakref.ref(self)
 
-            def _sim_trampoline(_ud: Any, d_ptr: Any, d_sz: int, p_ptr: Any, p_sz: int, _used: int, r_ptr: Any) -> int:
+            # libvelta calls this to run a program. A weak reference lets the backend be freed.
+            def _sim_trampoline(
+                _ud: Any, d_ptr: Any, d_sz: int, p_ptr: Any, p_sz: int, _used: int, r_ptr: Any
+            ) -> int:
                 owner = self_ref()
-                return _VELTA_ERR_EXEC if owner is None else owner._run_sim_callback(d_ptr, d_sz, p_ptr, p_sz, r_ptr)
+                if owner is None:
+                    return _VELTA_ERR_EXEC
+                return owner._run_sim_callback(d_ptr, d_sz, p_ptr, p_sz, r_ptr)
 
             self._sim_cb = _SIM_EXEC_CB(_sim_trampoline)
             opts.sim_fn = self._sim_cb

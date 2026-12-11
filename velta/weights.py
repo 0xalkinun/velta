@@ -78,7 +78,10 @@ _ST_DTYPE = {
 class SafetensorsStore:
     """Lazy reader over one or more HuggingFace `.safetensors` files."""
 
-    def __init__(self, root: Path, config: dict[str, Any], index: dict[str, tuple[Path, dict[str, Any], int]]):
+    def __init__(
+        self, root: Path, config: dict[str, Any],
+        index: dict[str, tuple[Path, dict[str, Any], int]],
+    ):
         self.root = root
         self.config = config
         self._index = index
@@ -135,7 +138,9 @@ class SafetensorsStore:
             f.seek(data_start + start)
             raw = f.read(expected)
         if len(raw) != expected:
-            raise EOFError(f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}")
+            raise EOFError(
+                f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}"
+            )
         arr = np.frombuffer(raw, dtype=np_dt).reshape(tuple(meta["shape"])).copy()
         if dtype_name == "BF16":
             return bf16_u16_to_f32(arr) if as_fp32 else arr
@@ -194,7 +199,10 @@ def _gguf_nbytes(ggml_type: int, numel: int) -> int:
 class GGUFStore:
     """Lazy reader for GGUF v2/v3 model files (F32, F16, BF16, Q4_0, Q8_0)."""
 
-    def __init__(self, path: Path, metadata: dict[str, Any], tensors: dict[str, tuple[tuple[int, ...], int, int]], data_offset: int):
+    def __init__(
+        self, path: Path, metadata: dict[str, Any],
+        tensors: dict[str, tuple[tuple[int, ...], int, int]], data_offset: int,
+    ):
         self.path = path
         self.metadata = metadata
         self._tensors = tensors
@@ -245,7 +253,9 @@ class GGUFStore:
             f.seek(self._data_offset + offset)
             raw = f.read(nbytes)
         if len(raw) != nbytes:
-            raise EOFError(f"Truncated GGUF tensor {name!r}: expected {nbytes} bytes, got {len(raw)}")
+            raise EOFError(
+                f"Truncated GGUF tensor {name!r}: expected {nbytes} bytes, got {len(raw)}"
+            )
 
         if ggml_type == _GGUF_TYPE_F32:
             return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()

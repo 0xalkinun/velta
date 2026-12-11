@@ -28,12 +28,16 @@ def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> N
     if addr < 0 or size < 0:
         raise ValueError(f"{name} range must be non-negative (got addr={addr}, size={size})")
     if addr + size > limit:
-        raise MemoryError(f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)")
+        raise MemoryError(
+            f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)"
+        )
 
 
 def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
     if len(program) == 0 or len(program) % 16 != 0:
-        raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
+        raise ValueError(
+            f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)"
+        )
     n_insts = len(program) // 16
     if n_insts > max_insts:
         raise ValueError(f"Program has {n_insts} instructions, exceeding limit of {max_insts}")
@@ -41,14 +45,18 @@ def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
 
 
 def _align_prog_base(dram_used: int, prog_len: int, dram_limit: int | None = None) -> int:
+    """Where the program goes in DRAM: just above the data, 64-byte aligned."""
     prog_base = align(dram_used)
     end = prog_base + prog_len
     if dram_limit is not None and end > dram_limit:
         raise MemoryError(
-            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({dram_limit} bytes)"
+            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size "
+            f"({dram_limit} bytes)"
         )
     if end > DRAM_ADDR_LIMIT:
-        raise ValueError(f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})")
+        raise ValueError(
+            f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
+        )
     return prog_base
 
 
@@ -227,7 +235,8 @@ class VerilatorAXIBackend(_NativeWrapper):
         bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
         if not bin_path or not Path(bin_path).is_file():
             raise FileNotFoundError(
-                f"Verilator AXI4 binary not found: {bin_path!r} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
+                f"Verilator AXI4 binary not found: {bin_path!r} "
+                "(pass axi_bin=... or set VELTA_VERILATOR_BIN)"
             )
         if not os.access(bin_path, os.X_OK):
             raise PermissionError(f"Verilator AXI4 binary is not executable: {bin_path!r}")
@@ -304,7 +313,10 @@ class FPGAMmioBackend(_NativeWrapper):
     def load_program(self, program: bytes) -> None:
         self._native.load_program(program)
 
-    def execute(self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None) -> ExecResult:
+    def execute(
+        self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None
+    ) -> ExecResult:
+        """Run a program. timeout_ms overrides the backend's timeout for this run only."""
         _check_program(program, max_insts=PROG_LEN_MAX)
         _check_dram_range(0, dram_used, self.dram_size)
         _align_prog_base(dram_used, len(program), dram_limit=self.dram_size)

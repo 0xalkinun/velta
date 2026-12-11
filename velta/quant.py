@@ -54,13 +54,16 @@ def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
     lsb = (u32 >> np.uint32(16)) & np.uint32(1)
     bits = ((u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
     if np.any(is_nan):
-        bits = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), bits)
+        # Keep NaNs NaN: truncate, and set a mantissa bit so the result cannot be Inf.
+        quiet_nan = ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16)
+        bits = np.where(is_nan, quiet_nan, bits)
     return bits
 
 
 def bf16_u16_to_f32(bits: np.ndarray) -> np.ndarray:
     """Exact BF16 (uint16) -> FP32 conversion."""
-    return (np.ascontiguousarray(bits, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+    u32 = np.ascontiguousarray(bits, dtype=np.uint16).astype(np.uint32)
+    return (u32 << np.uint32(16)).view(np.float32)
 
 
 def bf16_round(x: np.ndarray) -> np.ndarray:
@@ -126,7 +129,9 @@ def _e8m0_from_amax(amax: np.ndarray, max_val: float) -> tuple[np.ndarray, np.nd
     nz = amax > 0.0
     exp = np.zeros(amax.shape, dtype=np.uint8)
     if np.any(nz):
-        raw = np.ceil(np.log2(amax[nz].astype(np.float64) / float(max_val))).astype(np.int32) + E8M0_BIAS
+        # The smallest power-of-two scale that fits amax into max_val.
+        log2_ratio = np.log2(amax[nz].astype(np.float64) / float(max_val))
+        raw = np.ceil(log2_ratio).astype(np.int32) + E8M0_BIAS
         max_exp = 255 - int(math.ceil(math.log2(max_val)))
         exp[nz] = np.clip(raw, 1, max_exp).astype(np.uint8)
     return exp, np.where(nz, _e8m0_to_scale(exp), np.float32(1.0)).astype(np.float32)
@@ -160,9 +165,13 @@ def quantize(w: np.ndarray, fmt: str) -> QuantTensor:
         exp_lo = np.where(exp_hi > 1, exp_hi - np.uint8(1), exp_hi)
         scale_lo = np.where(exp_lo > 0, _e8m0_to_scale(exp_lo), np.float32(1.0))
         codes_lo, dq_lo = _encode_fp4_e2m1(blocks, scale_lo)
-        use_lo = (exp_hi > 1) & (np.sum(((blocks - dq_lo) / scale_hi[..., None]) ** 2, axis=-1) < np.sum(((blocks - dq_hi) / scale_hi[..., None]) ** 2, axis=-1))
+        # Use the next smaller scale where it gives a smaller squared error.
+        err_lo = np.sum(((blocks - dq_lo) / scale_hi[..., None]) ** 2, axis=-1)
+        err_hi = np.sum(((blocks - dq_hi) / scale_hi[..., None]) ** 2, axis=-1)
+        use_lo = (exp_hi > 1) & (err_lo < err_hi)
         exp = np.where(use_lo, exp_lo, exp_hi).astype(np.uint8)
-        codes = np.where((amax > 0.0)[..., None], np.where(use_lo[..., None], codes_lo, codes_hi), np.uint8(0))
+        best = np.where(use_lo[..., None], codes_lo, codes_hi)
+        codes = np.where((amax > 0.0)[..., None], best, np.uint8(0))
         c = codes.astype(np.uint8) & np.uint8(0x0F)
         packed = (c[..., 0::2] | (c[..., 1::2] << np.uint8(4))).astype(np.uint8)
         return QuantTensor("mx4", arr.shape, packed, exp, GROUP_SIZE)
@@ -193,20 +202,27 @@ def pack_blocks(qt: QuantTensor) -> bytes:
         return np.ascontiguousarray(qt.data, dtype="<u2").tobytes()
     assert qt.scales is not None
     scales = np.ascontiguousarray(qt.scales, dtype=np.uint8).reshape(-1, 1)
-    data = np.ascontiguousarray(qt.data, dtype=np.uint8).reshape(scales.shape[0], BLOCK_BYTES[qt.fmt] - 1)
+    data_bytes = BLOCK_BYTES[qt.fmt] - 1
+    data = np.ascontiguousarray(qt.data, dtype=np.uint8).reshape(scales.shape[0], data_bytes)
     out = np.empty((scales.shape[0], 1 + data.shape[1]), dtype=np.uint8)
     out[:, :1], out[:, 1:] = scales, data
     return out.tobytes()
 
 
-def unpack_blocks(raw: bytes | bytearray | memoryview, fmt: str, shape: tuple[int, ...]) -> QuantTensor:
+def unpack_blocks(
+    raw: bytes | bytearray | memoryview, fmt: str, shape: tuple[int, ...]
+) -> QuantTensor:
     """Deserialize contiguous [scale | data] bytes (exact count, padded-buffer safe)."""
     nbytes = tensor_nbytes(shape, fmt)
     if len(raw) < nbytes:
         raise ValueError(f"Buffer too short for {fmt} {shape}: need {nbytes} bytes, got {len(raw)}")
     if fmt == "bf16":
-        return QuantTensor("bf16", shape, np.frombuffer(raw, dtype="<u2", count=int(math.prod(shape))).reshape(shape).copy(), None, 1)
+        count = int(math.prod(shape))
+        bits = np.frombuffer(raw, dtype="<u2", count=count).reshape(shape).copy()
+        return QuantTensor("bf16", shape, bits, None, 1)
     bbytes = BLOCK_BYTES[fmt]
     buf = np.frombuffer(raw, dtype=np.uint8, count=nbytes).reshape(nbytes // bbytes, bbytes)
     sshape = (*shape[:-1], shape[-1] // GROUP_SIZE)
-    return QuantTensor(fmt, shape, buf[:, 1:].copy().reshape(*sshape, bbytes - 1), buf[:, 0].copy().reshape(sshape), GROUP_SIZE)
+    data = buf[:, 1:].copy().reshape(*sshape, bbytes - 1)
+    scales = buf[:, 0].copy().reshape(sshape)
+    return QuantTensor(fmt, shape, data, scales, GROUP_SIZE)
