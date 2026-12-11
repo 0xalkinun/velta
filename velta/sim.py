@@ -18,7 +18,7 @@ import numpy as np
 from velta import numerics
 from velta.isa import (
     ALU_UNARY, ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag,
-    decode_program, encode_program, sram_ranges,
+    decode_program, encode_program,
 )
 from velta.quant import (
     bf16_u16_to_f32, dequantize, f32_to_bf16_bytes, tensor_nbytes, unpack_blocks,
@@ -167,6 +167,57 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
     _check_bounds(len(buf), addr, len(raw), name)
     buf[addr : addr + len(raw)] = raw
     return len(raw)
+
+
+def _dma_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    sub = DmaOp(inst.subop)
+    if sub in (DmaOp.LOAD_1D, DmaOp.STORE_1D):
+        return [(inst.sram_addr, inst.size)] if inst.size > 0 else []
+    rows = (inst.size >> 12) & 0xFFF
+    nbytes = rows * (inst.size & 0xFFF)
+    if nbytes == 0:
+        return []
+    if sub == DmaOp.GATHER:
+        # The gather's index list sits in SRAM at `stride`, 4 bytes per row.
+        return [(inst.sram_addr, nbytes), (inst.stride, rows * 4)]
+    return [(inst.sram_addr, nbytes)]
+
+
+def _gemm_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    m, n, k = inst.dim0, inst.dim1, inst.dim2
+    fmt = GemmFmt(inst.subop)
+    if fmt == GemmFmt.BF16:
+        w_bytes = n * k * (4 if inst.flags & GemmFlag.SRC1_FP32 else 2)
+    else:
+        w_bytes = tensor_nbytes((n, k), fmt.name.lower())
+    out_fp32 = inst.flags & (GemmFlag.OUT_FP32 | GemmFlag.ACCUMULATE)
+    out_bytes = m * n * (4 if out_fp32 else 2)
+    return [(inst.src0, m * k * 2), (inst.src1, w_bytes), (inst.dst, out_bytes)]
+
+
+def _vec_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    rows, cols = inst.dim0, inst.dim1
+    src0_bytes = 4 if inst.flags & VecFlag.SRC0_FP32 else 2
+    out_bytes = 4 if inst.flags & VecFlag.OUT_FP32 else 2
+    out_count = rows if inst.op == Op.REDUCE else rows * cols
+    ranges = [(inst.src0, rows * cols * src0_bytes), (inst.dst, out_count * out_bytes)]
+    if inst.op == Op.ALU and AluOp(inst.subop) not in ALU_UNARY:
+        bcast = Bcast(inst.dim2)
+        counts = {Bcast.ELEM: rows * cols, Bcast.SCALAR: 1, Bcast.ROW: rows, Bcast.COL: cols}
+        src1_bytes = 4 if inst.flags & VecFlag.SRC1_FP32 else 2
+        ranges.append((inst.src1, counts[bcast] * src1_bytes))
+    return ranges
+
+
+def sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    """The (address, bytes) SRAM ranges an instruction reads or writes."""
+    if inst.op == Op.DMA:
+        return _dma_sram_ranges(inst)
+    if inst.op == Op.GEMM:
+        return _gemm_sram_ranges(inst)
+    if inst.op in (Op.ALU, Op.SFU, Op.REDUCE):
+        return _vec_sram_ranges(inst)
+    return []
 
 
 def bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, bool]:
@@ -370,7 +421,7 @@ class TileSim:
         transfer = math.ceil(nbytes / self.cfg.dram_bytes_per_cyc)
         dur = self.cfg.dram_startup_cyc + extra_cyc + transfer
         self.stats.dma_busy_cycles += dur
-        dma_mask = bank_mask(sram_ranges(inst), self.cfg)[0]
+        dma_mask, _ = bank_mask(sram_ranges(inst), self.cfg)
         end, conflicts = self._account_dma_vs_comp(start, start + dur, dma_mask)
         self._dma_bus_free = self._dma_slot_done[slot] = end
         trace_idx = len(self._trace) if self._trace is not None else -1
@@ -393,7 +444,7 @@ class TileSim:
             self.stats.vec_busy_cycles += dur
             self.stats.vec_ops += ops
         ranges = sram_ranges(inst)
-        comp_mask = bank_mask(ranges, self.cfg)[0]
+        comp_mask, _ = bank_mask(ranges, self.cfg)
         conflicts = self._account_comp_vs_dma(start, end, comp_mask)
         self._comp_windows.append((start, end, comp_mask))
         if self._trace is not None:

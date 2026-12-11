@@ -21,12 +21,12 @@ from velta.helpers import align
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import (
     AluOp, Bcast, GemmFmt, Inst, Op, ReduceOp, SfuOp, WaitFlag, alu, decode_program, dma_gather, dma_load,
-    dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, gemm_flags, halt, reduce, sfu, sram_ranges, vec_flags,
+    dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, gemm_flags, halt, reduce, sfu, vec_flags,
     wait_all, wait_comp, wait_dma,
 )
 from velta.quant import GROUP_SIZE, pack_array, pack_blocks, quantize, row_bytes, unpack_array
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
-from velta.sim import RTL_EXACT_CFG, TileConfig, bank_mask
+from velta.sim import RTL_EXACT_CFG, TileConfig, bank_mask, sram_ranges
 
 _DIM_MAX = 4095  # 12-bit fields: GEMM N and K, vector cols, 2-D DMA rows and row bytes
 _ROWS_MAX = 65535  # 16-bit dim0: GEMM M and vector rows

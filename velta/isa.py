@@ -7,8 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 
-from velta.quant import tensor_nbytes
-
 ISA_VERSION = "v0.2"
 INST_BYTES = 16
 
@@ -312,54 +310,3 @@ def loop(target_pc: int, count: int) -> Inst:
 
 def halt() -> Inst:
     return Inst(Op.HALT)
-
-
-def _dma_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    sub = DmaOp(inst.subop)
-    if sub in (DmaOp.LOAD_1D, DmaOp.STORE_1D):
-        return [(inst.sram_addr, inst.size)] if inst.size > 0 else []
-    rows = (inst.size >> 12) & 0xFFF
-    nbytes = rows * (inst.size & 0xFFF)
-    if nbytes == 0:
-        return []
-    if sub == DmaOp.GATHER:
-        # The gather's index list sits in SRAM at `stride`, 4 bytes per row.
-        return [(inst.sram_addr, nbytes), (inst.stride, rows * 4)]
-    return [(inst.sram_addr, nbytes)]
-
-
-def _gemm_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    m, n, k = inst.dim0, inst.dim1, inst.dim2
-    fmt = GemmFmt(inst.subop)
-    if fmt == GemmFmt.BF16:
-        w_bytes = n * k * (4 if inst.flags & GemmFlag.SRC1_FP32 else 2)
-    else:
-        w_bytes = tensor_nbytes((n, k), fmt.name.lower())
-    out_fp32 = inst.flags & (GemmFlag.OUT_FP32 | GemmFlag.ACCUMULATE)
-    out_bytes = m * n * (4 if out_fp32 else 2)
-    return [(inst.src0, m * k * 2), (inst.src1, w_bytes), (inst.dst, out_bytes)]
-
-
-def _vec_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    rows, cols = inst.dim0, inst.dim1
-    src0_bytes = 4 if inst.flags & VecFlag.SRC0_FP32 else 2
-    out_bytes = 4 if inst.flags & VecFlag.OUT_FP32 else 2
-    out_count = rows if inst.op == Op.REDUCE else rows * cols
-    ranges = [(inst.src0, rows * cols * src0_bytes), (inst.dst, out_count * out_bytes)]
-    if inst.op == Op.ALU and AluOp(inst.subop) not in ALU_UNARY:
-        bcast = Bcast(inst.dim2)
-        counts = {Bcast.ELEM: rows * cols, Bcast.SCALAR: 1, Bcast.ROW: rows, Bcast.COL: cols}
-        src1_bytes = 4 if inst.flags & VecFlag.SRC1_FP32 else 2
-        ranges.append((inst.src1, counts[bcast] * src1_bytes))
-    return ranges
-
-
-def sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    """The (address, bytes) SRAM ranges an instruction reads or writes."""
-    if inst.op == Op.DMA:
-        return _dma_sram_ranges(inst)
-    if inst.op == Op.GEMM:
-        return _gemm_sram_ranges(inst)
-    if inst.op in (Op.ALU, Op.SFU, Op.REDUCE):
-        return _vec_sram_ranges(inst)
-    return []
