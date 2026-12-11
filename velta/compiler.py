@@ -169,7 +169,6 @@ class QuantizedGraph:
     streamed_weights: set[str]
     gather_tables: set[str]
     gather_bounds: list[tuple[str, int]]
-    has_gather: bool
 
 
 def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -> QuantizedGraph:
@@ -203,7 +202,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
     non_lin = {inp for nd in active_nodes for k, inp in enumerate(nd.inputs) if not (nd.op == "linear" and k == 1)}
     alias_of = {nm: nm for nm in tensors}
     u32_sources: dict[str, set[str]] = {nm: {nm} for nm, sp in tensors.items() if sp.dtype == "u32" and sp.role in ("input", "const", "state")}
-    new_nodes, w_clones, has_gather = [], {}, False
+    new_nodes, w_clones = [], {}
 
     for nd in active_nodes:
         if nd.op == "view":
@@ -229,7 +228,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             static_blobs.setdefault(wn, pack_blocks(quantize(graph.weights[w], fmt)))
             new_nodes.append(IRNode("linear", (x, wn), nd.output, {"fmt": fmt}))
         elif nd.op == "gather":
-            has_gather, (tbl, idx) = True, nd.inputs
+            tbl, idx = nd.inputs
             gather_tables.add(tbl)
             v_rows = tensors[tbl].shape[0]
             idx_root = alias_of.get(idx, idx)
@@ -250,7 +249,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             static_blobs[c] = _pack_arr(arr, tensors[c].dtype)
     for s, arr in graph.states.items():
         init_state_blobs[s] = _pack_arr(arr, tensors[s].dtype)
-    return QuantizedGraph(graph.name, tensors, new_nodes, list(graph.inputs), list(graph.outputs), list(graph.states), dict(graph.state_updates), mapped_row_writes, static_blobs, init_state_blobs, linear_fmts, streamed_weights, gather_tables, gather_bounds, has_gather)
+    return QuantizedGraph(graph.name, tensors, new_nodes, list(graph.inputs), list(graph.outputs), list(graph.states), dict(graph.state_updates), mapped_row_writes, static_blobs, init_state_blobs, linear_fmts, streamed_weights, gather_tables, gather_bounds)
 
 
 # --- Pass 2: Dynamic 8-Bank SRAM Allocator + Belady MIN Spilling ---
@@ -327,7 +326,7 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
         raise ValueError(f"dram_base must be non-negative {_ALIGN}B-aligned, got {dram_base}")
     bsz, nb = cfg.sram_bank_bytes, cfg.sram_banks
     w_banks: tuple[int, ...] = (4, 5) if qgraph.streamed_weights else ()
-    g_bank: int | None = 3 if qgraph.has_gather else None
+    g_bank: int | None = 3 if qgraph.gather_tables else None
     avail = [b for b in range(nb) if b not in set(w_banks) and b != g_bank]
     if len(avail) < 2:
         raise RuntimeError(f"Need >= 2 free SRAM banks, got {avail}")

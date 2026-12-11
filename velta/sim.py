@@ -169,12 +169,10 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
 class TileSim:
     """Single-tile Velta bit-exact functional + cycle-accurate simulator."""
 
-    def __init__(self, dram_mb: int = 64, sram_kb: int | None = None, cfg: TileConfig | None = None):
+    def __init__(self, dram_mb: int = 64, cfg: TileConfig | None = None):
         if dram_mb < 0:
             raise ValueError(f"dram_mb must be non-negative (got {dram_mb})")
-        self.cfg = cfg or TileConfig(sram_kb=sram_kb or 4096)
-        if sram_kb is not None and self.cfg.sram_kb != sram_kb:
-            self.cfg = replace(self.cfg, sram_kb=sram_kb)
+        self.cfg = cfg or TileConfig()
         self._sram_banks = self.cfg.sram_banks
         self._sram_bank_bytes = self.cfg.sram_bank_bytes
         self.dram: bytearray | memoryview = bytearray(dram_mb * 1024 * 1024)
@@ -557,14 +555,12 @@ class TileSim:
         if inst.flags & WaitFlag.WAIT_DMA:
             mask = inst.slot if inst.slot else 0xF
             target = max([self._issue_cyc] + [self._dma_slot_done[s] for s in range(4) if mask & (1 << s)])
-            if target > self._issue_cyc:
-                self.stats.wait_dma_cycles += target - self._issue_cyc
-                self._issue_cyc = target
+            self.stats.wait_dma_cycles += target - self._issue_cyc
+            self._issue_cyc = target
         if inst.flags & WaitFlag.WAIT_COMP:
             target = max(self._issue_cyc, self._mac_free, self._vec_free)
-            if target > self._issue_cyc:
-                self.stats.wait_comp_cycles += target - self._issue_cyc
-                self._issue_cyc = target
+            self.stats.wait_comp_cycles += target - self._issue_cyc
+            self._issue_cyc = target
         if self._trace is not None and self._issue_cyc > w_start:
             self._trace.append(TraceEvent(self._cur_pc, self._cur_op, "WAIT", w_start, self._issue_cyc))
 

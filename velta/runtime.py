@@ -18,32 +18,7 @@ import numpy as np
 from velta.quant import QuantTensor, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, TileConfig, TileSim
 
-# Frozen AXI4-Lite register map (matches velta_axi_top hardware interface)
-REG_CTRL           = 0x00
-REG_STATUS         = 0x04
-REG_CYCLE_COUNT    = 0x08
-REG_INST_COUNT     = 0x0C
-REG_DMA_BUSY_CYC   = 0x10
-REG_MAC_BUSY_CYC   = 0x14
-REG_VEC_BUSY_CYC   = 0x18
-REG_OVERLAP_CYC    = 0x1C
-REG_BANK_CONFLICTS = 0x20
-REG_AXI_RD_BEATS   = 0x24
-REG_AXI_RD_BURSTS  = 0x28
-REG_IMEM_WR_PC     = 0x30
-REG_IMEM_W0        = 0x34
-REG_IMEM_W1        = 0x38
-REG_IMEM_W2        = 0x3C
-REG_IMEM_W3        = 0x40
-REG_PROG_BASE_LO   = 0x44
-REG_PROG_BASE_HI   = 0x48
-REG_PROG_LEN       = 0x4C
-REG_ICACHE_MISSES  = 0x50
-REG_AXI_WR_BEATS   = 0x54
-REG_AXI_WR_BURSTS  = 0x58
-
-# Hardware address & program capacity limits (match velta_axi_top hardware interface)
-IMEM_MAX_INSTS = 4096
+# Program and address limits of the hardware interface (velta.h has the same).
 PROG_LEN_MAX = 0xFFFFFF
 DRAM_ADDR_LIMIT = 1 << 40
 
