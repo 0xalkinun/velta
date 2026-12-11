@@ -120,8 +120,10 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 
 A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
 `CompiledKernel.run`, and `CompiledMesh.execute` raise a `ValueError` if the backend
-uses a config with other values. This example runs the `velta verify --target mlp`
-graph on a matching backend, then on an `EDGE_LPDDR5X_CFG` backend:
+uses a config with other values. `load_model(cfg=, backend=)` and
+`velta.compile(backend=)` raise the same error. This example runs the
+`velta verify --target mlp` graph on a matching backend, then on an `EDGE_LPDDR5X_CFG`
+backend:
 
 ```python
 import numpy as np
