@@ -13,7 +13,8 @@ are commercial and live elsewhere.
 4. Write in plain English. Short sentences, no marketing words, no em dashes.
 5. No code golf: one idea per line, lines under 120 characters.
 6. Prefer deleting code to adding it. Keep the core to Python and NumPy. PyTorch stays
-   optional.
+   optional. CI caps the line count of `velta/` (`ci.yml`). Lower the cap after deletions.
+   Raise it only with a reason in the commit message.
 7. Keep the ISA small. Add an instruction only if a real model shows it helps.
 8. Never commit RTL, FPGA, or EDA files, bitstreams, binaries, or model weights.
 9. Commit subjects: conventional (`fix:`, `docs:`, `feat:`), at most 72 characters,
