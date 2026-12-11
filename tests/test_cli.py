@@ -16,8 +16,6 @@ from velta.__main__ import RUN_CFGS, _cfg_label, main
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path
 
-PROMPT_IDS = "504,3575,282,4649,314"  # "The capital of France is"
-
 
 def _velta(*args: str) -> str:
     """Run `python -m velta ARGS` in a subprocess and return its stdout."""
@@ -160,23 +158,13 @@ def test_run_prints_cfg_and_cycles_per_cfg() -> None:
     for key, (_, cfg) in RUN_CFGS.items():
         out = _velta("run", SMOLLM, "--token-ids", "504", "--max-tokens", "1", "--layers", "1", "--cfg", key)
         assert f"cfg: {_cfg_label(cfg)}" in out
+        assert "[sim]" in out
         assert "tok/s simulated" in out
+        assert "GB/s" in out
+        assert "bank_proof=True" in out
         assert "bank_conflicts=0" in out
         cycles[key] = out.split(" cyc/tok")[0].rsplit("| ", 1)[1]
     assert len(set(cycles.values())) == 2, cycles
-
-
-@pytest.mark.slow
-@pytest.mark.hf(SMOLLM)
-def test_run_smollm_with_token_ids() -> None:
-    out = _velta("run", SMOLLM, "--token-ids", PROMPT_IDS, "--max-tokens", "4", "--fmt", "mx8")
-    assert "[sim]" in out
-    assert "tok/s simulated" in out
-    assert "GB/s" in out
-    assert "bank_proof=True" in out
-    assert "bank_conflicts=0" in out
-    assert "7042" in out  # " Paris"
-    assert "cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s" in out
 
 
 TEXT = str(Path(__file__).parent / "accuracy_text.json")

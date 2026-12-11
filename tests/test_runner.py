@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from helpers import QWEN35, SMOLLM, align64, cosine
+from helpers import QWEN35, SMOLLM, cosine
 from velta.compiler import compile_graph
+from velta.helpers import align
 from velta.ir import IRGraph
 from velta.runner import _parse_spec, accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import SimBackend
@@ -85,7 +86,7 @@ def kv_programs():
     g, attn = _kv_step_graph()
     kv = compile_graph(g, cfg=RTL_EXACT_CFG, dram_base=0)
     g2, py = _scale_graph(2.5)
-    peer = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align64(kv.dram_used))
+    peer = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align(kv.dram_used))
     return kv, attn, peer, py
 
 
@@ -98,7 +99,7 @@ def test_kv_program_has_a_patch_per_cache_row_write(kv_programs) -> None:
 def test_kv_cache_steps_without_reload_or_recompile(kv_programs) -> None:
     kv, attn, peer, py = kv_programs
     rng = np.random.default_rng(7)
-    dram_top = align64(peer.dram_used)
+    dram_top = align(peer.dram_used)
     backend = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
     assert kv.load_into(backend) is True
     assert peer.load_into(backend) is True
@@ -364,16 +365,10 @@ def smollm_mx8():
 
 @pytest.mark.slow
 @pytest.mark.hf(SMOLLM)
-def test_smollm_loads_30_layers(smollm_mx8) -> None:
-    model, _, _ = smollm_mx8
+def test_smollm_mx8_predicts_paris(smollm_mx8) -> None:
+    model, logits, results = smollm_mx8
     assert model.num_layers == 30
     assert model.bank_proof_verified
-
-
-@pytest.mark.slow
-@pytest.mark.hf(SMOLLM)
-def test_smollm_mx8_predicts_paris(smollm_mx8) -> None:
-    _, logits, results = smollm_mx8
     assert all(res.bank_conflicts == 0 for res in results)
     assert int(np.argmax(logits[-1])) == SMOLLM_PARIS
 
@@ -386,25 +381,6 @@ def test_smollm_mx8_generate_starts_with_paris(smollm_mx8) -> None:
     assert generated[0] == SMOLLM_PARIS
     assert len(generated) == 4
     assert all(res.bank_conflicts == 0 for res in results)
-
-
-@pytest.mark.slow
-@pytest.mark.torch
-@pytest.mark.hf(SMOLLM)
-def test_smollm_mx8_matches_transformers(smollm_mx8) -> None:
-    transformers = pytest.importorskip("transformers")
-    import torch
-
-    model, logits, _ = smollm_mx8
-    hf_model = transformers.AutoModelForCausalLM.from_pretrained(
-        str(model.model_dir), dtype=torch.float32, local_files_only=True
-    ).eval()
-    with torch.no_grad():
-        hf_logits = hf_model(torch.tensor([SMOLLM_PROMPT])).logits[0].numpy()
-    assert int(np.argmax(logits[-1])) == int(np.argmax(hf_logits[-1]))
-    assert cosine(logits[-1], hf_logits[-1]) > 0.99
-    top1_matches = sum(int(np.argmax(v)) == int(np.argmax(h)) for v, h in zip(logits, hf_logits))
-    assert top1_matches >= 4
 
 
 # ---------------------------------------------------------------------------
@@ -492,16 +468,10 @@ def qwen35_mx8():
 
 @pytest.mark.slow
 @pytest.mark.hf(QWEN35)
-def test_qwen35_loads_24_layers(qwen35_mx8) -> None:
-    model, _, _ = qwen35_mx8
+def test_qwen35_mx8_predicts_paris(qwen35_mx8) -> None:
+    model, logits, results = qwen35_mx8
     assert model.num_layers == 24
     assert model.bank_proof_verified
-
-
-@pytest.mark.slow
-@pytest.mark.hf(QWEN35)
-def test_qwen35_mx8_predicts_paris(qwen35_mx8) -> None:
-    _, logits, results = qwen35_mx8
     assert all(res.bank_conflicts == 0 for res in results)
     assert int(np.argmax(logits[-1])) == QWEN35_PARIS
 

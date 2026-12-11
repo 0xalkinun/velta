@@ -16,11 +16,6 @@ ALL_FP32 = VecFlag.SRC0_FP32 | VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
 FP32_IN_OUT = VecFlag.SRC0_FP32 | VecFlag.OUT_FP32
 
 
-def align64(n: int) -> int:
-    """Round n up to a multiple of 64 bytes."""
-    return (n + 63) // 64 * 64
-
-
 def swiglu(x: np.ndarray, wg: np.ndarray, wu: np.ndarray, wd: np.ndarray) -> np.ndarray:
     """NumPy reference for a SwiGLU MLP: (silu(x @ wg.T) * (x @ wu.T)) @ wd.T."""
     gate = x @ wg.T

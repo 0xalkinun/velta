@@ -5,7 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from helpers import ALL_FP32, FP32_IN_OUT, align64, cosine, swiglu
+from helpers import ALL_FP32, FP32_IN_OUT, cosine, swiglu
+from velta.helpers import align
 from velta.isa import (
     AluOp, Bcast, GemmFmt, ReduceOp, SfuOp, VecFlag, alu, dma_load, dma_store, encode_program, gemm, halt, reduce, sfu,
     wait_all, wait_comp, wait_dma,
@@ -125,9 +126,9 @@ def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
 
     # DRAM layout.
     d_x, d_const, d_wg = 0x0000, 0x1000, 0x2000
-    d_wu = d_wg + align64(w_gate.nbytes)
-    d_wd = d_wu + align64(w_up.nbytes)
-    d_out = d_wd + align64(w_down.nbytes)
+    d_wu = d_wg + align(w_gate.nbytes)
+    d_wd = d_wu + align(w_up.nbytes)
+    d_out = d_wd + align(w_down.nbytes)
     sim.dram_write_bf16(d_x, x)
     sim.dram_write_fp32(d_const, np.array([-LOG2E, 1.0], dtype=np.float32))
     sim.dram_write(d_wg, pack_blocks(w_gate))

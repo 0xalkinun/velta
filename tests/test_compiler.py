@@ -8,8 +8,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from helpers import SMOLLM, align64, cosine, swiglu
+from helpers import SMOLLM, cosine, swiglu
 from velta.compiler import compile_graph, verify_zero_bank_conflicts
+from velta.helpers import align
 from velta.ir import CANONICAL_OPS, IRGraph
 from velta.isa import dma_load, halt, loop
 from velta.runtime import SimBackend
@@ -499,7 +500,7 @@ def test_programs_at_disjoint_dram_stay_resident(gather_state_graph) -> None:
     g2 = IRGraph("peer")
     px = g2.input("x", (1, 16), "bf16")
     g2.mark_output(g2.alu("neg", px))
-    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align64(cg.dram_used))
+    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align(cg.dram_used))
     assert cg2.load_into(backend) is True
     assert cg.load_into(backend) is False  # still resident
     assert cg2.load_into(backend) is False

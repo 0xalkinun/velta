@@ -1,4 +1,4 @@
-"""Run every ```python block in README.md and docs/guide.md.
+"""Run every ```python block in README.md, docs/guide.md and docs/isa.md.
 
 What a snippet needs is read from its code: `import torch` adds the torch marker,
 `import ... transformers` needs transformers, `load_model("<repo>")` adds
@@ -19,10 +19,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DOCS = ["README.md", "docs/guide.md"]
-
-# Snippets that take more than about 5 seconds, by id. Each id must still exist.
-SLOW: set[str] = set()
+DOCS = ["README.md", "docs/guide.md", "docs/isa.md"]
 
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```\n", re.DOTALL | re.MULTILINE)
 HEADING = re.compile(r"^#+ (.+)$", re.MULTILINE)
@@ -81,20 +78,6 @@ def _marks(code: str) -> list[pytest.MarkDecorator]:
 ALL_SNIPPETS = [s for doc in DOCS for s in _snippets(doc)]
 
 
-def _params() -> list:
-    params = []
-    for snippet in ALL_SNIPPETS:
-        marks = _marks(snippet.code)
-        if snippet.id in SLOW:
-            marks.append(pytest.mark.slow)
-        params.append(pytest.param(snippet, id=snippet.id, marks=marks))
-    return params
-
-
-def test_slow_ids_exist() -> None:
-    assert SLOW <= {s.id for s in ALL_SNIPPETS}
-
-
 def test_every_fence_is_parsed() -> None:
     """No fenced block escapes FENCE, for example an indented fence or ```py."""
     for doc in DOCS:
@@ -104,7 +87,7 @@ def test_every_fence_is_parsed() -> None:
         assert {lang for lang, _ in fences} <= {"python", "text", "bash"}, doc
 
 
-@pytest.mark.parametrize("snippet", _params())
+@pytest.mark.parametrize("snippet", [pytest.param(s, id=s.id, marks=_marks(s.code)) for s in ALL_SNIPPETS])
 def test_doc_snippet_runs(snippet: Snippet, tmp_path: Path, monkeypatch) -> None:
     if re.search(r"^\s*(import|from) transformers\b", snippet.code, re.MULTILINE):
         if importlib.util.find_spec("transformers") is None:
