@@ -9,6 +9,7 @@ follows a snippet, the snippet's stdout must match it exactly.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import re
 import runpy
@@ -98,15 +99,32 @@ def test_slow_ids_exist() -> None:
     assert SLOW <= {s.id for s in ALL_SNIPPETS}
 
 
+def test_every_fence_is_parsed() -> None:
+    """No fenced block escapes FENCE, for example an indented fence or ```py."""
+    for doc in DOCS:
+        text = (REPO_ROOT / doc).read_text(encoding="utf-8")
+        fences = FENCE.findall(text)
+        assert len(re.findall(r"^\s*```", text, re.MULTILINE)) == 2 * len(fences), doc
+        assert {lang for lang, _ in fences} <= {"python", "text", "bash"}, doc
+
+
 @pytest.mark.parametrize("snippet", _params())
 def test_doc_snippet_runs(snippet: Snippet, tmp_path: Path, monkeypatch) -> None:
     if re.search(r"^\s*(import|from) transformers\b", snippet.code, re.MULTILINE):
-        pytest.importorskip("transformers")
+        if importlib.util.find_spec("transformers") is None:
+            pytest.skip(f"{snippet.id}: transformers not installed; run: pip install -e '.[hf]'")
     monkeypatch.chdir(tmp_path)
     script = tmp_path / "snippet.py"
     script.write_text(snippet.code, encoding="utf-8")
     stdout = io.StringIO()
-    with contextlib.redirect_stdout(stdout):
-        runpy.run_path(str(script), run_name="__main__")
+    try:
+        with contextlib.redirect_stdout(stdout):
+            runpy.run_path(str(script), run_name="__main__")
+    finally:
+        if "torch.compile(" in snippet.code:
+            # Drop the snippet's compiled frames so later torch tests start clean.
+            import torch
+
+            torch._dynamo.reset()
     if snippet.expected_output is not None:
         assert stdout.getvalue() == snippet.expected_output

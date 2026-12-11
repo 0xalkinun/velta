@@ -70,4 +70,6 @@ filterwarnings = [
     "ignore:Can't initialize NVML:UserWarning",
     # SWIG-built modules that transformers may import warn on Python 3.14.
     "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+    # Resetting torch.compile state imports torch modules that warn on Python 3.14.
+    "ignore:`torch.jit.script_method` is not supported:DeprecationWarning",
 ]
