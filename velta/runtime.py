@@ -30,10 +30,11 @@ def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> N
 
 
 def _check_program(program: bytes) -> None:
+    n_insts = len(program) // 16
     if len(program) == 0 or len(program) % 16 != 0:
         raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
-    if len(program) // 16 > PROG_LEN_MAX:
-        raise ValueError(f"Program has {len(program) // 16} instructions, exceeding limit of {PROG_LEN_MAX}")
+    if n_insts > PROG_LEN_MAX:
+        raise ValueError(f"Program has {n_insts} instructions, exceeding limit of {PROG_LEN_MAX}")
 
 
 def check_verilator_bin(path: str | Path | None, hint: str) -> None:

@@ -10,7 +10,7 @@ import pytest
 from velta.isa import GemmFmt, dma_load, dma_store, encode_program, gemm, halt, wait_comp, wait_dma
 from velta.native import NativeBackend, ensure_libvelta
 from velta.quant import bf16_bytes_to_f32, bf16_round, dequantize, f32_to_bf16_bytes, pack_blocks, quantize
-from velta.runtime import SimBackend, VerilatorAXIBackend
+from velta.runtime import FPGAMmioBackend, SimBackend, VerilatorAXIBackend
 from velta.sim import KINTEX7_480T_CFG
 
 pytestmark = pytest.mark.native
@@ -66,3 +66,20 @@ def test_missing_verilator_binary_names_path_and_env_var(tmp_path, monkeypatch) 
     monkeypatch.delenv("VELTA_VERILATOR_BIN", raising=False)
     with pytest.raises(FileNotFoundError, match="No Verilator binary given.*VELTA_VERILATOR_BIN"):
         VerilatorAXIBackend()
+
+
+def test_mmio_on_plain_files_checks_programs_in_libvelta(tmp_path) -> None:
+    ctrl, dram = tmp_path / "ctrl", tmp_path / "dram"
+    ctrl.write_bytes(bytes(4096))
+    dram.write_bytes(bytes(64 * 1024))
+    with FPGAMmioBackend(ctrl, dram, dram_size=64 * 1024, timeout_ms=200) as be:
+        assert be.tag == "[fpga]"
+        with pytest.raises(ValueError, match="multiple of 16 bytes"):
+            be.execute(bytes(15), 0)
+        with pytest.raises(MemoryError, match="dram_used exceeds DRAM size"):
+            be.execute(bytes(16), 64 * 1024 + 1)
+        with pytest.raises(MemoryError, match="exceeds mapped DRAM size"):
+            be.execute(bytes(32), 64 * 1024 - 16)
+        # The control file never sets STATUS.halted.
+        with pytest.raises(TimeoutError, match="timed out"):
+            be.execute(bytes(16), 0)
