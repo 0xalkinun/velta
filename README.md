@@ -240,6 +240,7 @@ How to read this table:
 pip install -e '.[dev]'
 pytest                # everything your setup can run
 pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
+ruff check .          # lint; the rules are in pyproject.toml
 ```
 
 Pytest skips tests that need PyTorch, cached model weights, or a C++ compiler when those
@@ -261,8 +262,10 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/mesh.py` | Multi-tile compiler and backends |
 | `velta/runtime.py`, `velta/native.py` | Backends and the `ctypes` bridge to `libvelta` |
 | `velta/weights.py` | safetensors and GGUF readers, HF cache lookup |
+| `velta/helpers.py` | Small helpers shared by the modules above |
 | `velta/csrc/` | `libvelta` C/C++ runtime |
 | `velta/__main__.py` | `velta` command line |
+| `scripts/sz.py` | Prints the line count of each module (CI runs it) |
 
 ## Docs
 
