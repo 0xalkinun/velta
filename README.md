@@ -110,7 +110,7 @@ the clock rate divided by the average simulated cycles per token.
 An attention layer has one program per cache length: 16, 32, 64, and so on up to
 `--max-ctx` slots. All of them use the layer's weights and KV cache in the same DRAM.
 Each token runs the shortest one that holds its position, so attention reads only the
-slots up to the position, rounded up to a power of two.
+slots up to the position, rounded up to a power of two, or to `--max-ctx`.
 
 Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers and 6 attention layers, so each
 token runs 25 programs. The download is about 1.8 GB. A run takes about a minute on a
@@ -126,6 +126,8 @@ These two are the only models tested.
 ### Accuracy
 
 This table is for SmolLM-135M on a 519-token English text, `tests/accuracy_text.json`.
+The text is one genre, and the top-1 match has a standard error of about 1 point for MX8
+and 2 points for MX4. So the table is a regression check, not a general accuracy claim.
 Tool: float32 Hugging Face `transformers` on a CPU, with each linear weight set to the
 value Velta stores after quantizing it. Top-1 match is the share of positions where the
 top token equals the float32 top token. KL is the mean KL divergence from the float32
@@ -161,7 +163,20 @@ mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | K
 The table comes from `transformers` because it runs the whole text in seconds. `TileSim`
 agrees with it. On the first 64 tokens of the text, with MX8 and `RTL_EXACT_CFG`, the mean
 cosine similarity of the logits is 0.9998, and the top token matches at 63 of 64
-positions. `pytest tests/test_runner.py -k simulator_matches_transformers` checks this.
+positions. `--check-sim 64` runs those tokens on `TileSim` and prints the last line. It
+takes about 20 seconds on a desktop CPU.
+
+```bash
+velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
+```
+
+```text
+fp32, 519 tokens: perplexity 9.99
+mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | KL 0.0059
+TileSim, first 64 tokens: mean logit cosine 0.9998 | same top-1 at 63 of 64 positions
+```
+
+`pytest tests/test_runner.py -k simulator_matches_transformers` checks the same tokens.
 
 ## Compile a PyTorch module
 

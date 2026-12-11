@@ -330,8 +330,9 @@ velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-toke
     --max-ctx 16
 ```
 
-Host work is not counted: embedding, RoPE and mask setup, moving activations between per-layer programs, and argmax. `--backend verilator`
-and `--backend fpga` need commercial binaries or a bitstream. `--backend fpga` also needs
+Host work is not counted: embedding, RoPE and mask setup, moving activations between
+per-layer programs, and argmax. `--backend verilator` and `--backend fpga` need
+commercial binaries or a bitstream. `--backend fpga` also needs
 `--ctrl-path` and `--dram-path`. It reads cycles from the board's cycle counters and
 labels `tok/s` with the clock it assumes, such as `tok/s at 250 MHz, from cycle counters`.
 
@@ -360,12 +361,15 @@ mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | K
 The [README](../README.md#accuracy) has the MX4 rows. With `fmt="mx4"`, `load_model` and
 `velta run` keep the output head at MX8, unless you pass `head_fmt` (`--head-fmt`).
 
-This path leaves out `TileSim`, so it does not round activations to bf16. A test runs the
-first 64 tokens of the text on `TileSim` with MX8 and compares the logits with this path.
-It needs a mean cosine similarity of at least 0.999 and the same top token at 90% of
-positions or more. Other tests in `tests/test_runner.py` hold the accuracy bounds: MX8
-perplexity at most 1.02 times float32 and a top-1 match of at least 95%, and regression
-bounds just past the measured MX4 numbers.
+This path leaves out `TileSim`, so it does not round activations to bf16.
+`--check-sim N` also runs the first N tokens on `TileSim` with the same weights and prints
+the mean cosine similarity of the logits and the number of positions with the same top
+token. A test does this for 64 tokens with MX8. It needs a mean cosine similarity of at
+least 0.999 and the same top token at 90% of positions or more. Other tests in
+`tests/test_runner.py` hold the accuracy bounds: MX8 perplexity at most 1.02 times float32
+and a top-1 match of at least 93%. Each top-1 bound sits about 3 points below the
+measured value, which is 1.5 to 3 standard errors on 519 tokens. The bounds catch
+regressions. They are not a general accuracy claim.
 
 ```bash
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
