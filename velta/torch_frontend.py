@@ -52,6 +52,12 @@ class _Unsupported:
         self.what = what
 
 
+def _with_unused_stats(op: str, y: str) -> tuple[Any, ...]:
+    """The (y, mean, rstd) result of a native norm op. Using mean or rstd raises."""
+    stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
+    return (y, stats, stats)
+
+
 class _TorchLowerer:
     """Mechanical 1-to-1 ATen -> Velta 10-op algebraic IR converter."""
 
@@ -288,8 +294,7 @@ class _TorchLowerer:
             eps = float(args[4]) if len(args) > 4 and args[4] is not None else 1e-5
             y = g.layernorm(args[0], weight, bias, eps=eps)
             if op == "aten.native_layer_norm":
-                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
-                y = (y, stats, stats)
+                y = _with_unused_stats(op, y)
             self.env[nd.name] = y
             return
         if op in ("aten.group_norm", "aten.native_group_norm"):
@@ -302,8 +307,7 @@ class _TorchLowerer:
                 y = g.alu("add", y, g.view(b, bsh), out_dtype="fp32")
             y = y if sx.dtype == "fp32" else g.alu("cast", y, out_dtype=sx.dtype)
             if op == "aten.native_group_norm":
-                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
-                y = (y, stats, stats)
+                y = _with_unused_stats(op, y)
             self.env[nd.name] = y
             return
         if op in ("aten.batch_norm", "aten._native_batch_norm_legit_no_training"):
@@ -319,8 +323,7 @@ class _TorchLowerer:
                 y = g.alu("add", y, g.view(b, bsh), out_dtype="fp32")
             y = y if sx.dtype == "fp32" else g.alu("cast", y, out_dtype=sx.dtype)
             if "legit" in op:
-                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
-                y = (y, stats, stats)
+                y = _with_unused_stats(op, y)
             self.env[nd.name] = y
             return
         if op in ("aten._softmax", "aten.softmax"):
