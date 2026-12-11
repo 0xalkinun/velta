@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 
 from velta.quant import QuantTensor, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, TileConfig, TileSim
+from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 # Program and address limits of the hardware interface (velta.h has the same).
 PROG_LEN_MAX = 0xFFFFFF
@@ -117,7 +117,7 @@ class VeltaBackend:
 class SimBackend(VeltaBackend):
     """Cycle-accurate Python TileSim backend [sim]."""
 
-    def __init__(self, dram_mb: int = 256, cfg: TileConfig = EDGE_LPDDR5X_CFG):
+    def __init__(self, dram_mb: int = 256, cfg: TileConfig = RTL_EXACT_CFG):
         if dram_mb <= 0:
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
         self.cfg = cfg
@@ -199,7 +199,7 @@ class VerilatorAXIBackend(_NativeWrapper):
         self,
         axi_bin: str | Path | None = None,
         dram_mb: int = 128,
-        cfg: TileConfig = KINTEX7_480T_CFG,
+        cfg: TileConfig = RTL_EXACT_CFG,
         *,
         dram_mode: str = "fixed",
         clk_mhz: float = 0.0,
@@ -258,7 +258,7 @@ class FPGAMmioBackend(_NativeWrapper):
         dram_size: int = 64 * 1024 * 1024,
         dram_offset: int = 0,
         timeout_ms: float = 30_000.0,
-        cfg: TileConfig = KINTEX7_480T_CFG,
+        cfg: TileConfig = RTL_EXACT_CFG,
     ) -> None:
         if ctrl_size <= 0:
             raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")

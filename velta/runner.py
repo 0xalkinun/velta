@@ -12,7 +12,7 @@ import numpy as np
 from velta.compiler import CompiledGraph, _check_backend_cfg, compile_graph
 from velta.ir import IRGraph
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
-from velta.sim import EDGE_LPDDR5X_CFG, TileConfig
+from velta.sim import RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
 
 _align = lambda n: ((n + 63) // 64) * 64
@@ -263,7 +263,7 @@ def load_model(
     assert model_dir is not None
     st = SafetensorsStore.open(model_dir)
     spec = _parse_spec(model_dir, st, n_layers)
-    eff_cfg = backend.cfg if backend is not None else (cfg or EDGE_LPDDR5X_CFG)
+    eff_cfg = backend.cfg if backend is not None else (cfg or RTL_EXACT_CFG)
     embed_w = st.load(spec.prefix + "embed_tokens.weight")
     layers, cursor, max_prog = [], 0, 0
     for i, ltype in enumerate(spec.layer_types):

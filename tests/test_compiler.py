@@ -17,7 +17,9 @@ from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileCon
 from velta.weights import SafetensorsStore, resolve_model_path
 
 # 32 KB of SRAM (4 KB per bank) forces spills and DRAM-streamed tensors.
-TIGHT_CFG = TileConfig(name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
+TIGHT_CFG = replace(
+    EDGE_LPDDR5X_CFG, name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32
+)
 
 
 def _backend(cfg: TileConfig = RTL_EXACT_CFG, dram_mb: int = 8) -> SimBackend:

@@ -206,6 +206,13 @@ def test_load_model_rejects_cfg_that_differs_from_backend() -> None:
 
 
 @pytest.mark.hf(SMOLLM)
+def test_load_model_defaults_to_rtl_exact_cfg() -> None:
+    model = load_model(SMOLLM, fmt="mx8", max_ctx=16, **ONE_LAYER)
+    assert model.cfg is RTL_EXACT_CFG
+    assert model.backend.cfg is RTL_EXACT_CFG
+
+
+@pytest.mark.hf(SMOLLM)
 def test_step_rejects_bool_token_id() -> None:
     model = load_model(SMOLLM, fmt="mx8", max_ctx=16, **ONE_LAYER)
     with pytest.raises(TypeError):

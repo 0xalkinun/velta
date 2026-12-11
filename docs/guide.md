@@ -249,9 +249,7 @@ instead of recompiling.
 Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and
 `Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet and 6 attention layers). Batch size is 1.
 
-**Warning:** `load_model` defaults to the hypothetical `EDGE_LPDDR5X_CFG`, while
-`velta run` defaults to `RTL_EXACT_CFG`. Nothing prints the chosen config unless you
-check `model.cfg`. Always pass `cfg=`:
+`load_model` defaults to `RTL_EXACT_CFG`. Pass `cfg=` to pick another config:
 
 ```python
 import velta
@@ -370,7 +368,6 @@ assert outs[y].shape == (1, 128)
   `libvelta.so`. `velta.NativeBackend` compiles it with `g++` or `clang++` on first use
   and loads it with `ctypes`. It has three kinds:
   - `kind="sim"`: host memory plus a callback into `TileSim`. Works with this repo.
-    Defaults to `EDGE_LPDDR5X_CFG`. Pass `cfg=`.
   - `kind="verilator"`: talks to an out-of-process Verilator binary over AXI4. Needs the
     commercial binary (`verilator_bin=...` or `VELTA_VERILATOR_BIN`).
   - `kind="mmio"`: maps an FPGA's AXI4-Lite registers and DRAM through `/dev/uio*`,

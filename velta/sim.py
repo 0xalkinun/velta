@@ -23,28 +23,31 @@ from velta.quant import (
 class TileConfig:
     """Clock, memory, and timing parameters for one simulated Velta tile.
 
+    The defaults are RTL_EXACT_CFG, the only config tied to real hardware (the
+    commercial RTL), so TileConfig() == RTL_EXACT_CFG.
+
     `timing` picks how TileSim counts compute cycles. "rtl" uses per-instruction
     formulas fitted to the commercial RTL. "ideal" charges a GEMM
     mac_pipe_lat + ceil(M*N*K / macs_per_cycle) cycles and every vector instruction
     vec_pipe_lat + ceil(rows*cols / vec_lanes) cycles. DMA timing is the same for both.
     """
 
-    name: str = "Velta-Edge-LPDDR5X"
-    clock_ghz: float = 1.0
-    dram_bw_gbs: float = 68.0
+    name: str = "Velta-RTL-AXI4"
+    clock_ghz: float = 0.25
+    dram_bw_gbs: float = 3.2
     dram_startup_cyc: int = 24
-    dram_gather_row_cyc: int = 12
+    dram_gather_row_cyc: int = 16
     macs_per_cycle: int = 128
     mac_pipe_lat: int = 8
-    vec_lanes: int = 32
+    vec_lanes: int = 8
     vec_pipe_lat: int = 4
-    sram_kb: int = 4096
+    sram_kb: int = 1024
     sram_banks: int = 8
-    dram_pj_per_byte: float = 40.0
+    dram_pj_per_byte: float = 120.0
     sram_pj_per_byte: float = 1.5
     mac_pj_per_op: float = 0.25
     vec_pj_per_op: float = 0.8
-    timing: Literal["rtl", "ideal"] = "ideal"
+    timing: Literal["rtl", "ideal"] = "rtl"
 
     def __post_init__(self) -> None:
         if self.timing not in ("rtl", "ideal"):
@@ -59,15 +62,18 @@ class TileConfig:
         return (self.sram_kb * 1024) // self.sram_banks
 
 
+# The commercial RTL: 128-bit AXI memory bus, 8 vector lanes, 1 MB SRAM.
+RTL_EXACT_CFG = TileConfig()
+# What-if: a Kintex-7 480T board with 32 vector lanes and idealized timing. The RTL has
+# 8 lanes, so this does not predict the RTL on that board.
 KINTEX7_480T_CFG = TileConfig(
-    name="Velta-Kintex7-480T", clock_ghz=0.2, dram_bw_gbs=12.8,
-    dram_startup_cyc=20, sram_kb=1024, dram_pj_per_byte=120.0,
+    name="Velta-Kintex7-480T", clock_ghz=0.2, dram_bw_gbs=12.8, dram_startup_cyc=20,
+    dram_gather_row_cyc=12, vec_lanes=32, timing="ideal",
 )
-EDGE_LPDDR5X_CFG = TileConfig()
-RTL_EXACT_CFG = TileConfig(
-    name="Velta-RTL-AXI4", clock_ghz=0.25, dram_bw_gbs=3.2,
-    dram_gather_row_cyc=16, vec_lanes=8, sram_kb=1024, dram_pj_per_byte=120.0,
-    timing="rtl",
+# Hypothetical: a 1 GHz chip with LPDDR5X memory. No RTL or silicon implements it.
+EDGE_LPDDR5X_CFG = TileConfig(
+    name="Velta-Edge-LPDDR5X", clock_ghz=1.0, dram_bw_gbs=68.0, dram_gather_row_cyc=12,
+    vec_lanes=32, sram_kb=4096, dram_pj_per_byte=40.0, timing="ideal",
 )
 
 # Constants for timing="rtl". All of them are fitted to cycle counts of the commercial
@@ -169,10 +175,10 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
 class TileSim:
     """Single-tile Velta bit-exact functional + cycle-accurate simulator."""
 
-    def __init__(self, dram_mb: int = 64, cfg: TileConfig | None = None):
+    def __init__(self, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG):
         if dram_mb < 0:
             raise ValueError(f"dram_mb must be non-negative (got {dram_mb})")
-        self.cfg = cfg or TileConfig()
+        self.cfg = cfg
         self._sram_banks = self.cfg.sram_banks
         self._sram_bank_bytes = self.cfg.sram_bank_bytes
         self.dram: bytearray | memoryview = bytearray(dram_mb * 1024 * 1024)
