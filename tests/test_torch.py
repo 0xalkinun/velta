@@ -405,10 +405,12 @@ def test_unsupported_op_raises_not_implemented(make_module, make_inputs) -> None
 
 def test_frontend_errors_name_the_fix() -> None:
     model, x = nn.Linear(8, 8, bias=False).eval(), torch.randn(2, 8)
-    with pytest.raises(ValueError, match=r"not one of \('mx4', 'mx8', 'bf16'\)"):
+    with pytest.raises(ValueError, match=r"formats are \('mx4', 'mx8', 'bf16'\)"):
         velta.compile(model, x, linear_fmt="int8")
-    with pytest.raises(TypeError, match="torch.from_numpy"):
+    with pytest.raises(TypeError, match="got ndarray; wrap it with torch.from_numpy"):
         velta.compile(model, x.numpy())
+    with pytest.raises(TypeError, match="expected a torch.Tensor, got list$"):
+        velta.compile(model, [[1.0] * 8])
     with pytest.raises(TypeError, match="torch.from_numpy"):
         velta.compile(model, x)(x.numpy())
     with pytest.raises(NotImplementedError, match=r"op in Velta torch frontend: aten\.sort\.default$"):

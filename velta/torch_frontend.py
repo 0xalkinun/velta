@@ -24,7 +24,6 @@ from torch.utils import _pytree as pytree
 from velta.compiler import BankProof, CompiledGraph, compile_graph
 from velta.helpers import align
 from velta.ir import IRGraph
-from velta.quant import FORMATS
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
@@ -43,9 +42,10 @@ _TRAIN_BATCH_NORM = ("aten._native_batch_norm_legit_functional", "aten._native_b
 
 
 def _check_tensors(xs: Sequence[Any]) -> None:
-    bad = [type(x).__name__ for x in xs if not isinstance(x, torch.Tensor)]
-    if bad:
-        raise TypeError(f"Velta takes torch.Tensor inputs, got {bad[0]}. Wrap NumPy arrays with torch.from_numpy.")
+    for x in xs:
+        if not isinstance(x, torch.Tensor):
+            fix = "; wrap it with torch.from_numpy" if isinstance(x, np.ndarray) else ""
+            raise TypeError(f"expected a torch.Tensor, got {type(x).__name__}{fix}")
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -847,8 +847,6 @@ def compile(
     dram_mb: int = 64, dram_base: int = 0,
 ) -> VeltaModule:
     """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
-    if linear_fmt not in FORMATS:
-        raise ValueError(f"linear_fmt={linear_fmt!r} is not one of {FORMATS}")
     ex = (example_inputs,) if isinstance(example_inputs, (torch.Tensor, np.ndarray)) else tuple(example_inputs)
     _check_tensors(ex)
     # Velta compiles inference only, so export without autograd.

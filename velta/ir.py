@@ -56,7 +56,8 @@ class TensorSpec:
         bad_fmt = self.fmt is not None and self.fmt not in FORMATS
         if self.dtype not in DTYPES or self.role not in ROLES or bad_fmt:
             raise ValueError(
-                f"Invalid TensorSpec({self.name!r}, dtype={self.dtype!r}, role={self.role!r}, fmt={self.fmt!r})"
+                f"Invalid TensorSpec({self.name!r}, dtype={self.dtype!r}, role={self.role!r}, fmt={self.fmt!r}); "
+                f"formats are {FORMATS}"
             )
 
     @property
