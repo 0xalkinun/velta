@@ -254,6 +254,7 @@ pip install -e '.[dev]'
 pytest                # everything your setup can run
 pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
 ruff check .          # lint; the rules are in pyproject.toml
+clang-format --dry-run -Werror velta/csrc/*.cpp velta/csrc/*.h  # C++ style; rules in .clang-format
 ```
 
 Pytest skips tests whose optional pieces are missing and lists what to install. See

@@ -23,11 +23,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      # The ruff version is pinned in the dev extra; rules and line length are in pyproject.toml.
-      - name: Ruff
+      # The ruff and clang-format versions are pinned in the dev extra. Their rules are in
+      # pyproject.toml and .clang-format.
+      - name: Ruff and clang-format
         run: |
           pip install -e ".[dev]"
           ruff check .
+          clang-format --dry-run -Werror velta/csrc/*.cpp velta/csrc/*.h
       # Print the size of each module, and fail if velta/ grows past the ceiling, like tinygrad.
       # Raise the ceiling only on purpose, in the change that needs the lines.
       - name: Count lines in velta/ (ceiling 7190)

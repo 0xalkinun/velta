@@ -504,5 +504,6 @@ pytest tests/test_mesh.py -k swiglu
 [isa.md](isa.md) and checks any following `text` block for an exact stdout match. CI
 (`.github/workflows/ci.yml`) runs tests on Python 3.10 and 3.14 with NumPy only, with CPU
 PyTorch, and from the sdist. It skips `hf` tests because CI has no weights. CI also runs
-`ruff check .` (rules in `pyproject.toml`) and fails if `velta/` exceeds `MAX_LINE_COUNT`
-in `ci.yml` (`python scripts/sz.py`).
+`ruff check .` (rules in `pyproject.toml`), checks `velta/csrc/` with `clang-format` (rules
+in `.clang-format`), and fails if `velta/` exceeds `MAX_LINE_COUNT` in `ci.yml`
+(`python scripts/sz.py`).

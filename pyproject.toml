@@ -34,8 +34,8 @@ torch = ["torch>=2.9"]
 # Text prompts for `velta run`, the `hf download` command, and accuracy checks
 # against transformers (those also need the torch extra).
 hf = ["transformers>=4.40", "tokenizers", "huggingface_hub>=0.34"]
-# Tests, lint, and packaging. CI installs ruff from here, so this is its only pin.
-dev = ["pytest>=8", "build", "ruff==0.15.17"]
+# Tests, lint, and packaging. CI installs ruff and clang-format from here, so these are their only pins.
+dev = ["pytest>=8", "build", "ruff==0.15.17", "clang-format==23.1.5"]
 
 [project.urls]
 Homepage = "https://github.com/0xalkinun/velta"
