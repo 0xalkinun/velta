@@ -59,6 +59,16 @@ def test_run_rejects_unknown_cfg(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--cfg" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("backend", ["verilator", "fpga"])
+def test_run_rejects_cfg_with_hardware_backend(
+    backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", "x", "--backend", backend, "--cfg", "rtl"])
+    assert exc_info.value.code == 2
+    assert "--cfg applies only to --backend sim" in capsys.readouterr().err
+
+
 @pytest.mark.hf(SMOLLM)
 def test_run_prints_cfg_and_cycles_per_cfg() -> None:
     cycles = {}

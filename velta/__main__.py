@@ -148,7 +148,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         dram_size = (ns.dram_mb or 256) * 1024 * 1024
         be = FPGAMmioBackend(ctrl, dram, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
-        cfg = RUN_CFGS[ns.cfg][1]
+        cfg = RUN_CFGS[ns.cfg or "rtl"][1]
         model = load_model(
             ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx,
             n_layers=ns.layers, dram_mb=ns.dram_mb,
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--max-tokens", type=int, default=8); rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8")
     rp.add_argument("--backend", choices=("sim", "verilator", "fpga"), default="sim"); rp.add_argument("--max-ctx", type=int, default=128)
     rp.add_argument(
-        "--cfg", choices=tuple(RUN_CFGS), default="rtl",
+        "--cfg", choices=tuple(RUN_CFGS), default=None,
         help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",
     )
     rp.add_argument("--layers", type=int, default=None); rp.add_argument("--verilator-bin", default=None)
@@ -203,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "verify":
         return _verify_mlp() if ns.target == "mlp" else (_verify_smollm() if ns.target == "smollm" else _verify_torch(ns.target))
     if ns.cmd == "run":
+        if ns.cfg is not None and ns.backend != "sim":
+            rp.error("--cfg applies only to --backend sim")
         return _run_model(ns)
     ap.print_help()
     return 0
