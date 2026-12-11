@@ -38,14 +38,25 @@ def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) ->
         hub_root = Path(os.environ["HF_HOME"]).expanduser() / "hub"
     else:
         hub_root = Path.home() / ".cache" / "huggingface" / "hub"
-    snaps = hub_root / slug / "snapshots"
-    if snaps.is_dir():
-        dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
-        if dirs:
-            return dirs[-1]
-    if missing_ok:
+    snap = _cached_snapshot(hub_root / slug)
+    if snap is not None or missing_ok:
+        return snap
+    fix = f'hf download {raw} --include "*.json" --include "*.safetensors"'
+    raise FileNotFoundError(f"{raw} is not a local path or in the HF cache. Run: {fix}")
+
+
+def _cached_snapshot(repo_dir: Path) -> Path | None:
+    """Return the snapshot that refs/main names, else the newest snapshot, else None."""
+    snaps = repo_dir / "snapshots"
+    ref = repo_dir / "refs" / "main"
+    if ref.is_file():
+        named = snaps / ref.read_text(encoding="utf-8").strip()
+        if named.is_dir():
+            return named
+    if not snaps.is_dir():
         return None
-    raise FileNotFoundError(f"Model path or cached HF repo not found: {raw}")
+    dirs = [d for d in snaps.iterdir() if d.is_dir()]
+    return max(dirs, key=lambda d: d.stat().st_mtime, default=None)
 
 
 # ---------------------------------------------------------------------------

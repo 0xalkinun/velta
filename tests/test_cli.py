@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
 from helpers import SMOLLM
+import velta.__main__ as cli
 from velta.__main__ import RUN_CFGS, _cfg_label, main
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG
+from velta.weights import resolve_model_path
 
 PROMPT_IDS = "504,3575,282,4649,314"  # "The capital of France is"
 
@@ -67,6 +71,70 @@ def test_run_rejects_cfg_with_hardware_backend(
         main(["run", "x", "--backend", backend, "--cfg", "rtl"])
     assert exc_info.value.code == 2
     assert "--cfg applies only to --backend sim" in capsys.readouterr().err
+
+
+def test_no_subcommand_prints_help_and_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == 2
+    assert capsys.readouterr().err.startswith("usage: velta")
+
+
+def test_run_fpga_needs_device_paths(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", "x", "--backend", "fpga", "--ctrl-path", "/dev/uio0"])
+    assert exc_info.value.code == 2
+    assert "--backend fpga needs --ctrl-path and --dram-path" in capsys.readouterr().err
+
+
+def test_run_missing_model_prints_download_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    assert main(["run", "org/missing", "--token-ids", "1"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert 'hf download org/missing --include "*.json" --include "*.safetensors"' in err
+
+
+def test_run_prompt_without_tokenizer_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "_has_mod", lambda name: False)
+    assert main(["run", str(tmp_path), "--prompt", "hi"]) == 2
+    assert "pip install tokenizers" in capsys.readouterr().err
+
+
+def _snapshot(repo: Path, name: str, mtime: float) -> Path:
+    snap = repo / "snapshots" / name
+    snap.mkdir(parents=True)
+    os.utime(snap, (mtime, mtime))
+    return snap
+
+
+def test_resolve_model_path_prefers_refs_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    repo = tmp_path / "models--org--name"
+    pinned = _snapshot(repo, "bbb", 1000)
+    _snapshot(repo, "aaa", 2000)
+    _snapshot(repo, "ccc", 3000)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("bbb\n")
+    assert resolve_model_path("org/name") == pinned
+
+
+def test_resolve_model_path_falls_back_to_newest_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    repo = tmp_path / "models--org--name"
+    newest = _snapshot(repo, "aaa", 2000)
+    _snapshot(repo, "zzz", 1000)
+    assert resolve_model_path("org/name") == newest
+    # A refs/main that names a missing snapshot also falls back.
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("gone")
+    assert resolve_model_path("org/name") == newest
 
 
 @pytest.mark.hf(SMOLLM)

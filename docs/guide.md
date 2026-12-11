@@ -286,7 +286,12 @@ velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-toke
 
 The 1024 run takes a few minutes. Host work is not counted: embedding, RoPE and mask
 setup, moving activations between per-layer programs, and argmax. `--backend verilator`
-and `--backend fpga` need commercial binaries or a bitstream.
+and `--backend fpga` need commercial binaries or a bitstream. `--backend fpga` also needs
+`--ctrl-path` and `--dram-path`. It reads cycles from the board's cycle counters and
+labels `tok/s` with the clock it assumes, such as `tok/s at 250 MHz, from cycle counters`.
+
+If the model is not in the Hugging Face cache, `velta run` prints the `hf download`
+command to fetch it and exits with status 2.
 
 ### Check accuracy against transformers
 

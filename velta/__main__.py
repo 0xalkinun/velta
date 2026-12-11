@@ -63,10 +63,11 @@ def _verify_mlp() -> int:
 
 
 def _verify_smollm() -> int:
-    path = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
-    if path is None:
-        print("HuggingFaceTB/SmolLM-135M not cached locally", file=sys.stderr)
-        return 1
+    try:
+        path = resolve_model_path("HuggingFaceTB/SmolLM-135M")
+    except FileNotFoundError as exc:
+        print(f"velta: {exc}", file=sys.stderr)
+        return 2
     st, p = SafetensorsStore.open(path), "model.layers.0."
     wn, wg, wu, wd = (st.load(p + k) for k in ("post_attention_layernorm.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"))
     xin, g = np.random.default_rng(1).standard_normal((1, wn.shape[0])).astype(np.float32), IRGraph("smollm_mlp")
@@ -126,7 +127,8 @@ def _verify_torch(target: str) -> int:
     return 0 if (c > 0.99 and vm.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
-def _load_tokenizer(model_dir: object) -> tuple[object, object]:
+def _load_tokenizer(model_dir: object) -> tuple[object, object] | None:
+    """Return (encode, decode), or None if neither tokenizers nor transformers can load it."""
     if os.path.isfile(f"{model_dir}/tokenizer.json") and _has_mod("tokenizers"):
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
@@ -135,18 +137,31 @@ def _load_tokenizer(model_dir: object) -> tuple[object, object]:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         return (lambda s: list(tok.encode(s, add_special_tokens=False))), tok.decode
-    raise RuntimeError("Text --prompt requires `tokenizers` or `transformers`; use --token-ids for pure-NumPy mode")
+    return None
 
 
 def _run_model(ns: argparse.Namespace) -> int:
+    try:
+        model_dir = resolve_model_path(ns.model)
+    except FileNotFoundError as exc:
+        print(f"velta: {exc}", file=sys.stderr)
+        return 2
+    tokenizer = None
+    if ns.token_ids is None:
+        tokenizer = _load_tokenizer(model_dir)
+        if tokenizer is None:
+            print(
+                "velta: --prompt needs tokenizers (pip install tokenizers), "
+                "or pass --token-ids",
+                file=sys.stderr,
+            )
+            return 2
     be: VeltaBackend | None = None
     if ns.backend == "verilator":
         be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
     elif ns.backend == "fpga":
-        ctrl = ns.ctrl_path or os.environ.get("VELTA_FPGA_CTRL", "/dev/uio0")
-        dram = ns.dram_path or os.environ.get("VELTA_FPGA_DRAM", "/dev/mem")
         dram_size = (ns.dram_mb or 256) * 1024 * 1024
-        be = FPGAMmioBackend(ctrl, dram, dram_size=dram_size, cfg=RTL_EXACT_CFG)
+        be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
         model = load_model(
@@ -159,7 +174,7 @@ def _run_model(ns: argparse.Namespace) -> int:
             print(f"tokens: {pids} -> {gen_ids}")
         else:
             prompt = ns.prompt if ns.prompt is not None else "The capital of France is"
-            enc, dec = _load_tokenizer(model.model_dir)
+            enc, dec = tokenizer
             gen_ids, results = model.generate(enc(prompt), max_new_tokens=ns.max_tokens)
             print(f"{prompt}{dec(gen_ids)}")
         tot_cyc = sum(r.cycles for r in results)
@@ -167,7 +182,10 @@ def _run_model(ns: argparse.Namespace) -> int:
         tok_s = (model.cfg.clock_ghz * 1e9) / cyc_tok if cyc_tok > 0 else 0.0
         bw = (sum(r.eff_dram_bw_gbs * r.cycles for r in results) / tot_cyc) if tot_cyc > 0 else 0.0
         bc = sum(r.bank_conflicts for r in results)
-        kind = "measured" if ns.backend == "fpga" else "simulated"
+        if ns.backend == "fpga":
+            kind = f"at {model.cfg.clock_ghz * 1000:g} MHz, from cycle counters"
+        else:
+            kind = "simulated"
         print(f"cfg: {_cfg_label(model.cfg)}")
         print(
             f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): "
@@ -185,17 +203,37 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
     sub = ap.add_subparsers(dest="cmd")
     vp = sub.add_parser("verify", help="Compile and verify a target workload on TileSim")
-    vp.add_argument("--target", choices=("mlp", "cnn", "transformer", "deltanet", "smollm"), default="mlp")
+    vp.add_argument(
+        "--target", choices=("mlp", "cnn", "transformer", "deltanet", "smollm"), default="mlp",
+        help="workload to verify (default: mlp)",
+    )
     rp = sub.add_parser("run", help="Run autoregressive inference on a cached HuggingFace model")
-    rp.add_argument("model"); rp.add_argument("--prompt", default=None); rp.add_argument("--token-ids", default=None)
-    rp.add_argument("--max-tokens", type=int, default=8); rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8")
-    rp.add_argument("--backend", choices=("sim", "verilator", "fpga"), default="sim"); rp.add_argument("--max-ctx", type=int, default=128)
+    rp.add_argument("model", help="HF repo id in the local cache, or a local model directory")
+    rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
+    rp.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
+    rp.add_argument(
+        "--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)"
+    )
+    rp.add_argument(
+        "--fmt", choices=("mx4", "mx8", "bf16"), default="mx8",
+        help="linear weight format (default: mx8)",
+    )
+    rp.add_argument(
+        "--backend", choices=("sim", "verilator", "fpga"), default="sim",
+        help="where to run (default: sim)",
+    )
+    rp.add_argument(
+        "--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)"
+    )
     rp.add_argument(
         "--cfg", choices=tuple(RUN_CFGS), default=None,
         help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",
     )
-    rp.add_argument("--layers", type=int, default=None); rp.add_argument("--verilator-bin", default=None)
-    rp.add_argument("--dram-mb", type=int, default=None); rp.add_argument("--ctrl-path", default=None); rp.add_argument("--dram-path", default=None)
+    rp.add_argument("--layers", type=int, default=None, help="run only the first N layers")
+    rp.add_argument("--verilator-bin", default=None, help="Verilator AXI model binary")
+    rp.add_argument("--dram-mb", type=int, default=None, help="device DRAM size in MB")
+    rp.add_argument("--ctrl-path", default=None, help="FPGA register device (needed for fpga)")
+    rp.add_argument("--dram-path", default=None, help="FPGA DRAM device (needed for fpga)")
     ns = ap.parse_args(argv)
     if ns.version:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
@@ -205,9 +243,11 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "run":
         if ns.cfg is not None and ns.backend != "sim":
             rp.error("--cfg applies only to --backend sim")
+        if ns.backend == "fpga" and (ns.ctrl_path is None or ns.dram_path is None):
+            rp.error("--backend fpga needs --ctrl-path and --dram-path")
         return _run_model(ns)
-    ap.print_help()
-    return 0
+    ap.print_help(sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
