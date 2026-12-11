@@ -525,8 +525,8 @@ def _stage_io(g: IRGraph, stages: list[_Stage]) -> tuple[list[list[str]], list[l
 
 
 def _emit_tile(
-    g: IRGraph, src: IRGraph, nd: IRNode, r: int, nt: int, shard: dict[str, str],
-    sh_ax: dict[str, int | None], cslice: dict[tuple[str, str], int],
+    g: IRGraph, src: IRGraph, nd: IRNode, r: int, n_tiles: int, shard: dict[str, str],
+    axes: dict[str, int | None], const_slices: dict[tuple[str, str], int],
 ) -> None:
     """Add node `nd` of `src` to tile r's graph `g`, slicing split weights and consts."""
     inps: list[str] = []
@@ -538,13 +538,13 @@ def _emit_tile(
         if split_weight:
             axis = 0 if shard[x] == "col" else 1
         else:
-            axis = cslice.get((nd.output, x))
+            axis = const_slices.get((nd.output, x))
         name = x if (split_weight or axis is None) else f"{x}__sh{axis}"
         if name not in g.tensors:
             spec = src.spec(x)
             data = src.weights[x] if spec.role == "weight" else src.consts[x]
             if axis is not None:
-                data = _shard_slice(data, axis, r, nt)
+                data = _shard_slice(data, axis, r, n_tiles)
             if spec.role == "weight":
                 g.weight(name, data, fmt=spec.fmt or "bf16", dtype=spec.dtype)
             else:
@@ -565,7 +565,7 @@ def _emit_tile(
     elif nd.op == "gather":
         g.gather(inps[0], inps[1], name=nm)
     elif nd.op == "view":
-        g.view(inps[0], _tile_shape(a["shape"], sh_ax[nm], nt), name=nm)
+        g.view(inps[0], _tile_shape(a["shape"], axes[nm], n_tiles), name=nm)
     elif nd.op == "slice":
         g.slice(inps[0], a["axis"], a["start"], a["end"], step=a["step"], name=nm)
     elif nd.op == "permute":
