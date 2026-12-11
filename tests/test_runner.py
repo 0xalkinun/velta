@@ -41,28 +41,47 @@ def test_softplus_is_stable_from_minus_50_to_50() -> None:
 N_HEADS, N_KV, MAX_CTX, HEAD_DIM = 4, 2, 8, 16
 
 
-@pytest.fixture
-def kv_programs():
-    """A KV-cache attention step and an unrelated peer program at disjoint DRAM."""
+def _kv_step_graph(live: int = MAX_CTX) -> tuple[IRGraph, str]:
+    """One attention step: write a row of a MAX_CTX-slot KV cache, then attend to its first `live` slots."""
     g = IRGraph("kv_step")
     q = g.input("q", (N_HEADS, 1, HEAD_DIM), "bf16")
     k = g.input("k", (N_KV, 1, HEAD_DIM), "bf16")
     v = g.input("v", (N_KV, 1, HEAD_DIM), "bf16")
-    mask = g.input("mask", (1, 1, MAX_CTX), "fp32")
+    mask = g.input("mask", (1, 1, live), "fp32")
     zeros = np.zeros((N_KV, MAX_CTX, HEAD_DIM), dtype=np.float32)
     k_cache = g.state("kc", zeros, dtype="bf16")
     v_cache = g.state("vc", zeros, dtype="bf16")
     g.write_state_row(k_cache, k, axis=1)
     g.write_state_row(v_cache, v, axis=1)
+    if live < MAX_CTX:
+        k_cache, v_cache = g.slice(k_cache, 1, 0, live), g.slice(v_cache, 1, 0, live)
     attn = g.sdpa(q, k_cache, v_cache, attn_mask=mask, out_dtype="fp32")
     g.mark_output(attn)
-    kv = compile_graph(g, cfg=RTL_EXACT_CFG, dram_base=0)
+    return g, attn
 
-    g2 = IRGraph("peer_scale")
-    px = g2.input("x", (1, HEAD_DIM), "fp32")
-    scale = g2.const("w", np.full((1, HEAD_DIM), 2.5, dtype=np.float32), "fp32")
-    py = g2.alu("mul", px, scale, out_dtype="fp32")
-    g2.mark_output(py)
+
+def _scale_graph(w: float) -> tuple[IRGraph, str]:
+    g = IRGraph("peer_scale")
+    x = g.input("x", (1, HEAD_DIM), "fp32")
+    y = g.alu("mul", x, g.const("w", np.full((1, HEAD_DIM), w, dtype=np.float32), "fp32"), out_dtype="fp32")
+    g.mark_output(y)
+    return g, y
+
+
+def _attn_ref(q: np.ndarray, k_hist: list[np.ndarray], v_hist: list[np.ndarray]) -> np.ndarray:
+    k_ref = np.repeat(np.concatenate(k_hist, axis=1), N_HEADS // N_KV, axis=0)
+    v_ref = np.repeat(np.concatenate(v_hist, axis=1), N_HEADS // N_KV, axis=0)
+    scores = (q @ np.swapaxes(k_ref, -1, -2)) / math.sqrt(HEAD_DIM)
+    probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    return probs / probs.sum(axis=-1, keepdims=True) @ v_ref
+
+
+@pytest.fixture
+def kv_programs():
+    """A KV-cache attention step and an unrelated peer program at disjoint DRAM."""
+    g, attn = _kv_step_graph()
+    kv = compile_graph(g, cfg=RTL_EXACT_CFG, dram_base=0)
+    g2, py = _scale_graph(2.5)
     peer = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align64(kv.dram_used))
     return kv, attn, peer, py
 
@@ -103,12 +122,37 @@ def test_kv_cache_steps_without_reload_or_recompile(kv_programs) -> None:
         assert kv.load_into(backend) is False
         assert peer.load_into(backend) is False
 
-        k_ref = np.repeat(np.concatenate(k_hist, axis=1), N_HEADS // N_KV, axis=0)
-        v_ref = np.repeat(np.concatenate(v_hist, axis=1), N_HEADS // N_KV, axis=0)
-        scores = (q_in @ np.swapaxes(k_ref, -1, -2)) / math.sqrt(HEAD_DIM)
-        probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
-        probs /= probs.sum(axis=-1, keepdims=True)
-        assert cosine(outs[attn], probs @ v_ref) > 0.999
+        assert cosine(outs[attn], _attn_ref(q_in, k_hist, v_hist)) > 0.999
+
+
+def test_short_program_runs_on_the_full_programs_kv_cache() -> None:
+    full = compile_graph(_kv_step_graph()[0], cfg=RTL_EXACT_CFG)
+    short_graph, attn = _kv_step_graph(live=4)
+    short = compile_graph(short_graph, cfg=RTL_EXACT_CFG, share=full)
+    assert short.owner is full
+    assert short.dram_base == full.dram_base and short.dram_used >= full.dram_used
+    backend = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
+    rng = np.random.default_rng(3)
+    k_hist, v_hist, cycles = [], [], []
+    for pos, cg in enumerate([full, short, short]):
+        q_in = rng.standard_normal((N_HEADS, 1, HEAD_DIM)).astype(np.float32) * 0.3
+        k_hist.append(rng.standard_normal((N_KV, 1, HEAD_DIM)).astype(np.float32) * 0.3)
+        v_hist.append(rng.standard_normal((N_KV, 1, HEAD_DIM)).astype(np.float32) * 0.3)
+        mask = np.full((1, 1, MAX_CTX if cg is full else 4), -1e9, dtype=np.float32)
+        mask[0, 0, : pos + 1] = 0.0
+        cg.set_pos(pos)
+        outs, res = cg.execute(backend, {"q": q_in, "k": k_hist[-1], "v": v_hist[-1], "mask": mask})
+        cycles.append(res.cycles)
+        # Neither program reloads the weights or resets the cache.
+        assert full.load_into(backend) is False and short.load_into(backend) is False
+    assert cosine(outs[attn], _attn_ref(q_in, k_hist, v_hist)) > 0.999
+    assert cycles[2] < cycles[0]
+
+
+def test_share_rejects_a_graph_with_other_data() -> None:
+    owner = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG)
+    with pytest.raises(ValueError, match="differs from 'peer_scale'"):
+        compile_graph(_scale_graph(3.0)[0], cfg=RTL_EXACT_CFG, share=owner)
 
 
 @pytest.mark.parametrize(
@@ -226,6 +270,19 @@ def test_mx4_model_head_format(head_fmt, expected) -> None:
     assert model.head_fmt == expected
     assert set(model.head.plan.qgraph.linear_fmts.values()) == {expected}
     assert set(model.layers[0][1].plan.qgraph.linear_fmts.values()) == {"mx4"}
+
+
+@pytest.mark.hf(SMOLLM)
+def test_attention_cycles_follow_the_position_not_max_ctx() -> None:
+    cycles = []
+    for max_ctx, lens in ((64, [16, 32, 64]), (1024, [16, 32, 64, 128, 256, 512, 1024])):
+        model = load_model(SMOLLM, fmt="mx8", max_ctx=max_ctx, **ONE_LAYER)
+        assert model.attn_lens == lens
+        assert sorted(model.layers[0][2]) == lens[:-1]
+        cycles.append([model.step(504)[1].cycles for _ in range(17)])
+    assert cycles[0] == cycles[1]
+    # Positions 0 to 15 run the 16-slot program, and position 16 the 32-slot one.
+    assert len(set(cycles[0][:16])) == 1 and cycles[0][16] > cycles[0][15]
 
 
 @pytest.mark.hf(SMOLLM)

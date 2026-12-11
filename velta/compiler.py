@@ -625,8 +625,9 @@ class _Allocator:
         for k, inp in enumerate(nd.inputs):
             root = self.alias_of[inp]
             size = self.qg.tensors[root].nbytes
-            if _is_linear_weight(nd, k) or nd.op == "gather":
-                # DMA reads these from DRAM, so DRAM must hold the latest values.
+            if _is_linear_weight(nd, k) or nd.op == "gather" or (nd.op == "slice" and root not in self.resident):
+                # DMA reads these from DRAM, so DRAM must hold the latest values. A slice of a tensor that is not in
+                # SRAM loads only its part, as when attention reads the live part of a KV cache.
                 addr = self.dram_addr(root)
                 self.clean(root, addr, pre)
                 locs[inp] = ("dram", addr)
@@ -1600,6 +1601,7 @@ class CompiledGraph:
     dram_used: int
     pos_patches: tuple[tuple[int, int, int, int], ...] = ()
     pos: int = 0
+    owner: CompiledGraph | None = None  # the graph whose DRAM data this one runs on (compile_graph share=)
 
     def stats(self) -> dict[str, Any]:
         plan, proof = self.plan, self.bank_proof
@@ -1617,13 +1619,15 @@ class CompiledGraph:
             _RESIDENT_MAP.pop(backend, None)
             return False
         reg = _RESIDENT_MAP.get(backend)
-        return reg is not None and self in reg
+        return reg is not None and (self.owner or self) in reg
 
     def load_into(self, backend: VeltaBackend, *, force: bool = False) -> bool:
         """Write weights and initial states to backend DRAM. execute() calls this too.
 
         Raises ValueError if the backend's config differs from the compiled one.
         """
+        if self.owner is not None:
+            return self.owner.load_into(backend, force=force)
         check_backend_cfg(self.cfg, backend)
         if not force and self._is_resident(backend):
             return False
@@ -1722,10 +1726,21 @@ class CompiledGraph:
 
 
 def compile_graph(
-    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None, *, dram_base: int = 0
+    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None, *, dram_base: int = 0,
+    share: CompiledGraph | None = None,
 ) -> CompiledGraph:
-    """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check."""
+    """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check.
+
+    With share, the program runs on share's weights, consts, and states in DRAM, so it must have the same ones, in the
+    same order. It is placed at share's dram_base, and its DRAM range covers share's.
+    """
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
+    if share is not None:
+        sq, dram_base = share.plan.qgraph, share.dram_base
+        for mine, theirs in ((qg.static_blobs, sq.static_blobs), (qg.init_state_blobs, sq.init_state_blobs)):
+            if list(mine.values()) != list(theirs.values()):
+                raise ValueError(f"{graph.name!r} differs from {share.name!r} in its weights, consts, or states")
+            mine.update(zip(list(mine), theirs.values()))  # keep one copy of the bytes
     plan = pass_allocate_sram(qg, cfg, dram_base=dram_base)
     lowerer = _Lowerer(plan)
     insts = lowerer.lower()
@@ -1734,6 +1749,7 @@ def compile_graph(
         raise RuntimeError(f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}")
     return CompiledGraph(
         name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts, bank_proof=proof, plan=plan,
-        dram_base=plan.dram_base, static_end=plan.static_end, state_end=plan.state_end, dram_used=plan.dram_used,
-        pos_patches=tuple(lowerer.pos_patches),
+        dram_base=plan.dram_base, static_end=plan.static_end, state_end=plan.state_end,
+        dram_used=max(plan.dram_used, share.dram_used if share else 0), pos_patches=tuple(lowerer.pos_patches),
+        owner=None if share is None else (share.owner or share),
     )

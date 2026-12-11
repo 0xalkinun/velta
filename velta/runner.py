@@ -2,6 +2,9 @@
 
 load_model compiles each decoder layer and the output head into its own program, all in
 one shared DRAM. The host does the embedding lookup, RoPE tables, and the mask.
+Each attention layer also gets programs that read only the first 16, 32, 64, ... cache
+slots. They share the layer's weights and KV cache in DRAM, and step() runs the shortest
+one that holds the position, so attention cost follows the position, not max_ctx.
 """
 
 from __future__ import annotations
@@ -120,8 +123,13 @@ def _mlp_tail(g: IRGraph, x1: str, st: SafetensorsStore, lp: str, norm_off: floa
     return g.alu("add", x1, mlp, out_dtype="bf16")
 
 
-def _build_attn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str, max_ctx: int) -> IRGraph:
-    """One attention layer for one token. The KV cache is a state, written at set_pos."""
+def _build_attn_layer(
+    spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str, max_ctx: int, live: int | None = None
+) -> IRGraph:
+    """One attention layer for one token. The KV cache is a state, written at set_pos.
+
+    Attention reads the first `live` cache slots (default: all max_ctx of them).
+    """
     lp = f"{spec.prefix}layers.{idx}."
     is_q35 = spec.arch == "qwen3_5"
     # Qwen3.5 stores norm weights as offsets from 1.
@@ -132,7 +140,8 @@ def _build_attn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str
     x = g.input("x", (1, d), "bf16")
     cos = g.input("cos", (1, 1, spec.rot_dim // 2), "fp32")
     sin = g.input("sin", (1, 1, spec.rot_dim // 2), "fp32")
-    mask = g.input("mask", (1, 1, max_ctx), "fp32")
+    live = live or max_ctx
+    mask = g.input("mask", (1, 1, live), "fp32")
     kc = g.state("k_cache", np.zeros((n_kv, max_ctx, hd), np.float32), "bf16")
     vc = g.state("v_cache", np.zeros((n_kv, max_ctx, hd), np.float32), "bf16")
     in_norm = g.const("in_norm", st.load(lp + "input_layernorm.weight") + off, "fp32")
@@ -168,6 +177,8 @@ def _build_attn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str
     k = _rope_part(g, k, cos, sin, spec.rot_dim, hd)
     g.write_state_row(kc, k, axis=1)
     g.write_state_row(vc, v, axis=1)
+    if live < max_ctx:
+        kc, vc = g.slice(kc, 1, 0, live), g.slice(vc, 1, 0, live)
     attn = g.view(g.sdpa(q, kc, vc, attn_mask=mask, out_dtype="bf16"), (1, n_h * hd))
     if gate is not None:
         attn = g.alu("mul", attn, g.sigmoid(gate, out_dtype="fp32"), out_dtype="bf16")
@@ -264,6 +275,11 @@ def _build_head_graph(spec: _ModelSpec, st: SafetensorsStore, embed_w: np.ndarra
     return g
 
 
+def _attn_lens(max_ctx: int) -> list[int]:
+    """The context lengths that get an attention program: powers of two from 16 below max_ctx, then max_ctx."""
+    return [2**k for k in range(4, max_ctx.bit_length()) if 2**k < max_ctx] + [max_ctx]
+
+
 def default_head_fmt(fmt: str, head_fmt: str | None = None) -> str:
     """The output head's format: head_fmt if given, else fmt, except mx8 for mx4.
 
@@ -333,8 +349,8 @@ class VeltaModel:
 
     def __init__(
         self, model_id: str, model_dir: Path, spec: _ModelSpec, fmts: tuple[str, str], max_ctx: int,
-        embed_weight: np.ndarray, layers: list[tuple[str, CompiledGraph]], head: CompiledGraph | None,
-        backend: VeltaBackend, dram_top: int,
+        embed_weight: np.ndarray, layers: list[tuple[str, CompiledGraph, dict[int, CompiledGraph]]],
+        head: CompiledGraph | None, backend: VeltaBackend, dram_top: int,
     ) -> None:
         self.model_id = model_id
         self.model_dir = model_dir
@@ -347,7 +363,9 @@ class VeltaModel:
         self.num_layers = spec.num_layers
         self.eos_token_ids = spec.eos_token_ids
         self.embed_weight = embed_weight
+        # Per layer: its type, its program, and the programs for shorter contexts, by length.
         self.layers = layers
+        self.attn_lens = _attn_lens(max_ctx)
         self.head = head
         self.backend = backend
         self.cfg = backend.cfg
@@ -358,7 +376,7 @@ class VeltaModel:
         freqs = np.outer(positions, 1.0 / (spec.rope_theta ** (dims / spec.rot_dim)))
         self._cos = np.cos(freqs).astype(np.float32)
         self._sin = np.sin(freqs).astype(np.float32)
-        for _, cg in self.layers:
+        for _, cg, _ in self.layers:
             cg.load_into(self.backend)
         if self.head is not None:
             self.head.load_into(self.backend)
@@ -366,11 +384,12 @@ class VeltaModel:
     @property
     def bank_proof_verified(self) -> bool:
         head_ok = self.head is None or self.head.bank_proof.verified
-        return all(cg.bank_proof.verified for _, cg in self.layers) and head_ok
+        progs = [p for _, cg, short in self.layers for p in (cg, *short.values())]
+        return all(p.bank_proof.verified for p in progs) and head_ok
 
     def reset(self) -> None:
         self.pos = 0
-        for _, cg in self.layers:
+        for _, cg, _ in self.layers:
             cg.reset_states(self.backend)
 
     def step(self, token_id: int) -> tuple[np.ndarray, ExecResult]:
@@ -385,12 +404,14 @@ class VeltaModel:
         x = self.embed_weight[tid : tid + 1]
         cos = self._cos[self.pos].reshape(1, 1, -1)
         sin = self._sin[self.pos].reshape(1, 1, -1)
-        # Attend to positions 0..pos only.
-        mask = np.full((1, 1, self.max_ctx), -1e9, dtype=np.float32)
+        # Attend to positions 0..pos only, with the shortest program that holds them.
+        live = next(n for n in self.attn_lens if n > self.pos)
+        mask = np.full((1, 1, live), -1e9, dtype=np.float32)
         mask[0, 0, : self.pos + 1] = 0.0
         results: list[ExecResult] = []
-        for ltype, cg in self.layers:
+        for ltype, cg, short in self.layers:
             if ltype == "full_attention":
+                cg = short.get(live, cg)
                 cg.set_pos(self.pos)
                 inputs = {"x": x, "cos": cos, "sin": sin, "mask": mask}
             elif ltype == "linear_attention":
@@ -460,7 +481,7 @@ def load_model(
     eff_cfg = backend.cfg if backend is not None else (cfg or RTL_EXACT_CFG)
     embed_w = st.load(spec.prefix + "embed_tokens.weight")
     # Programs share DRAM, so each starts where the last one's data ends.
-    layers: list[tuple[str, CompiledGraph]] = []
+    layers: list[tuple[str, CompiledGraph, dict[int, CompiledGraph]]] = []
     cursor = 0
     max_prog = 0
     for i, ltype in enumerate(spec.layer_types):
@@ -471,9 +492,13 @@ def load_model(
         else:
             raise ValueError(f"Unsupported layer_type {ltype!r}")
         cg = compile_graph(g, cfg=eff_cfg, dram_base=cursor)
-        layers.append((ltype, cg))
-        cursor = align(cg.dram_used)
-        max_prog = max(max_prog, len(cg.program))
+        short = {}
+        if ltype == "full_attention":
+            for n in _attn_lens(max_ctx)[:-1]:
+                short[n] = compile_graph(_build_attn_layer(spec, st, i, fmt, max_ctx, n), cfg=eff_cfg, share=cg)
+        layers.append((ltype, cg, short))
+        cursor = align(max(p.dram_used for p in (cg, *short.values())))
+        max_prog = max(max_prog, *(len(p.program) for p in (cg, *short.values())))
     head = None
     if compute_logits:
         head_graph = _build_head_graph(spec, st, embed_w, head_fmt)
