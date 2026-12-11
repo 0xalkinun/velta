@@ -1,31 +1,30 @@
 # Velta guide
 
-How to compile PyTorch modules, build graphs by hand, write kernels, run LLMs, split work
-across tiles, use the C/C++ runtime, and run the tests. Every example here runs on a CPU
-with this repo.
-See the [README](../README.md) for what is open and what is commercial, and
+This guide covers the PyTorch frontend, graph IR, hand-written kernels, the LLM runner,
+multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU with this
+repo. See the [README](../README.md) for what is open versus commercial, and
 [isa.md](isa.md) for the instruction set and timing configs.
 
-All cycle counts are `TileSim` output. Unless a section says otherwise, they use
-`RTL_EXACT_CFG` (250 MHz, 3.2 GB/s).
+All cycle counts come from `TileSim`. Unless stated otherwise, they use `RTL_EXACT_CFG`
+(250 MHz, 3.2 GB/s).
 
 ## 1. PyTorch frontend (`velta.compile`, `torch.compile`)
 
 Needs torch 2.9 or newer (`pip install -e '.[torch]'`). Older versions fail the torch
-tests: 2.4 and 2.5 export attention as an op the frontend does not handle, and 2.6 to
-2.8 fail to export the stateful GatedDeltaNet test module (`velta verify --target deltanet`).
+tests. Torch 2.4 and 2.5 export attention as an unsupported op. Torch 2.6 to 2.8 fail to
+export the stateful GatedDeltaNet test module (`velta verify --target deltanet`).
 
-`velta.compile(model, example_inputs, linear_fmt=...)` does four things:
+`velta.compile(model, example_inputs, linear_fmt=...)` runs four steps:
 
-1. exports the module with `torch.export` (`strict=False`);
-2. converts each ATen op to Velta's graph IR, one handler per op;
-3. quantizes linear weights to `"mx4"`, `"mx8"`, or `"bf16"` (`fmt_overrides` sets the
-   format per weight);
-4. compiles the graph and runs the bank-conflict check.
+1. Export the module with `torch.export` (`strict=False`).
+2. Convert each ATen op to Velta's graph IR, one handler per op.
+3. Quantize linear weights to `"mx4"`, `"mx8"`, or `"bf16"`. Use `fmt_overrides` to set
+   the format per weight.
+4. Compile the graph and run the bank-conflict check.
 
-Buffers that the module changes in place (such as a running state) stay in simulated
-DRAM between calls. `.sync_states_to_module()` copies them back to the PyTorch module.
-For modules without state, `velta.torch_backend(...)` works as a `torch.compile` backend.
+Buffers that the module changes in place (such as running state) stay in simulated DRAM
+between calls. `.sync_states_to_module()` copies them back to the PyTorch module. For
+stateless modules, `velta.torch_backend(...)` works as a `torch.compile` backend.
 
 ```python
 import torch
@@ -62,25 +61,26 @@ compiled = torch.compile(stateless, backend=velta.torch_backend(linear_fmt="mx4"
 assert compiled(x).shape == (1, 32)
 ```
 
-What the frontend covers: `linear`, `matmul`/`bmm`/`addmm`, `conv1d`/`conv2d` (not
-transposed), `embedding`, `layer_norm`, `group_norm`, `batch_norm` (inference),
-`rms_norm`, `softmax`, `scaled_dot_product_attention` (no dropout; a boolean mask must be
-a constant, a float mask can be an input),
-`avg_pool2d`, `max_pool2d`, `adaptive_avg_pool2d` to 1x1, common activations (`silu`,
-`gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`), elementwise math, reductions
-(`sum`, `mean`, `amax`), and shape ops (`view`, `permute`, `cat`, `split`, `slice`, and
-so on). The full list is the `if op == ...` chain in `velta/torch_frontend.py`. Unknown
-ops raise `NotImplementedError`.
+Supported ops: `linear`, `matmul`/`bmm`/`addmm`, `conv1d`/`conv2d` (not transposed),
+`embedding`, `layer_norm`, `group_norm`, `batch_norm` (inference), `rms_norm`, `softmax`,
+`scaled_dot_product_attention`, `avg_pool2d`, `max_pool2d`, `adaptive_avg_pool2d` to 1x1,
+common activations (`silu`, `gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`),
+elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`,
+`cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support
+dropout. Its boolean mask must be constant, while a float mask can be an input. The
+`if op == ...` chain in `velta/torch_frontend.py` has the full list. Unknown ops raise
+`NotImplementedError`.
 
-Ops that are lowered wrongly, with no error:
+Ops lowered wrongly with no error:
 
 - `div` ignores `rounding_mode`.
 - `gelu` always uses the tanh approximation. `nn.GELU()` defaults to exact erf, so use
   `nn.GELU(approximate="tanh")` to match.
-- `rms_norm` with `eps=None` uses 1e-6, not PyTorch's default of the dtype's epsilon.
+- `rms_norm` with `eps=None` uses 1e-6 instead of PyTorch's default (the dtype's
+  epsilon).
 - `native_layer_norm`, `native_group_norm`, and `_native_batch_norm_legit_no_training`
-  return the normalized tensor in place of the mean and rstd outputs.
-- `max_pool2d_with_indices` returns the pooled values in place of the indices.
+  return the normalized tensor instead of mean and rstd.
+- `max_pool2d_with_indices` returns the pooled values instead of the indices.
 
 ## 2. Graph IR (`velta.IRGraph`, `velta.compile_graph`)
 
@@ -88,11 +88,11 @@ The IR has 10 ops: `linear`, `gemm`, `alu`, `sfu`, `reduce`, `gather`, `view`, `
 `permute`, `cat`. Helpers build common layers from them: `rmsnorm`, `layernorm`,
 `softmax`, `silu`, `gelu` (tanh form), `rope`, `swiglu`, `sdpa`, `conv2d`.
 
-The compiler has three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
-places tensors in the 8 SRAM banks and, when SRAM is full, spills to DRAM the tensor
-whose next use is furthest away (Belady's rule). Pass 3 emits instructions, splitting
-large GEMMs along K and N and loading the next weight tile into a second bank while the
-current one computes. The bank-conflict check runs last.
+The compiler runs three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
+places tensors in the 8 SRAM banks. When SRAM fills up, it spills to DRAM the tensor
+whose next use is furthest away (Belady's rule). Pass 3 emits instructions. It splits
+large GEMMs along K and N and loads the next weight tile into another bank while the
+current tile computes. The bank-conflict check runs last.
 
 ```python
 import numpy as np
@@ -118,10 +118,10 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 
 ### Use the same config everywhere
 
-**Warning:** nothing checks that the compiler and the backend use the same config.
-`compile_graph` defaults to `RTL_EXACT_CFG`, but `SimBackend()` without `cfg=` uses the
-hypothetical `EDGE_LPDDR5X_CFG`. A program compiled for `RTL_EXACT_CFG` then runs with
-EDGE timing, and you get no error. Pass the same `cfg=` to both. This example runs the
+**Warning:** nothing checks that the compiler and backend use the same config.
+`compile_graph` defaults to `RTL_EXACT_CFG`, while `SimBackend()` without `cfg=` defaults
+to the hypothetical `EDGE_LPDDR5X_CFG`. A program compiled for `RTL_EXACT_CFG` then
+silently runs with EDGE timing. Pass the same `cfg=` to both. This example runs the
 `velta verify --target mlp` graph both ways:
 
 ```python
@@ -152,11 +152,10 @@ and says nothing about the RTL.
 
 ## 3. Hand-written kernels (`@velta.kernel`)
 
-`@velta.kernel` turns a Python function into Velta instructions. You declare DRAM
-arguments (`k.arg`) and SRAM buffers (`k.sram`) and issue loads, stores, and compute.
-At build time it checks bounds, banks, and dtypes, and runs the bank-conflict check.
-The decorator defaults to `RTL_EXACT_CFG`; `ck.cfg` holds the config, so pass it to the
-backend.
+`@velta.kernel` compiles a Python function into Velta instructions. Declare DRAM arguments
+(`k.arg`) and SRAM buffers (`k.sram`), then issue loads, stores, and compute. At build
+time it checks bounds, banks, and dtypes, and runs the bank-conflict check. The decorator
+defaults to `RTL_EXACT_CFG`. `ck.cfg` holds that config, so pass it to the backend.
 
 A single MX4 linear layer:
 
@@ -187,10 +186,10 @@ out, res = ck.run(velta.SimBackend(dram_mb=16, cfg=ck.cfg), x=x, w=w_q)
 assert ck.bank_proof.verified and res.bank_conflicts == 0 and out["y"].shape == (4, 64)
 ```
 
-A tile has 8 SRAM banks (0 to 7) and 4 DMA slots (0 to 3). To let a DMA load overlap
-with compute, put the buffer being loaded on a different bank from every buffer the
-compute reads or writes. `with k.loop(count):` emits a hardware `LOOP`. `TileSim` gives
-`LOOP` itself zero cycles. Up to 4 loops can be nested.
+A tile has 8 SRAM banks (0 to 7) and 4 DMA slots (0 to 3). To overlap a DMA load with
+compute, put the loaded buffer in a bank that compute does not read or write.
+`with k.loop(count):` emits a hardware `LOOP`. `TileSim` charges zero cycles for `LOOP`
+itself. Up to 4 loops can nest.
 
 ```python
 import numpy as np
@@ -235,24 +234,24 @@ assert ck.bank_proof.verified and res.bank_conflicts == 0 and res.overlap_cycles
 assert out["y"].shape == (4, 64)
 ```
 
-`TileSim` applies each instruction's data effect when it issues, so it will not catch a
-missing `WAIT`. The bank-conflict check will catch a compute instruction that touches a
-bank a pending DMA uses, but not two DMAs that overlap.
+`TileSim` applies each instruction's data effect on issue, so it does not catch a missing
+`WAIT`. The bank-conflict check catches a compute instruction that touches a bank used by
+a pending DMA, but it does not catch two overlapping DMAs.
 
 ## 4. LLM runner (`velta.load_model`, `velta run`)
 
 `velta.load_model(model_id, ...)` reads a safetensors model from a local path or the
-Hugging Face cache. It compiles every layer and the output head once, places all of them
-in one shared simulated DRAM, and returns a model you can `step()` one token at a time.
-The KV cache write address changes with the position; `set_pos(pos)` patches those DMA
-addresses in the compiled program, so nothing is recompiled per token.
+Hugging Face cache. It compiles each layer and the output head once and places them in
+one shared simulated DRAM. You then call `step()` one token at a time. The KV cache write
+address changes with position. `set_pos(pos)` patches those DMA addresses in place
+instead of recompiling.
 
 Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and
 `Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet and 6 attention layers). Batch size is 1.
 
 **Warning:** `load_model` defaults to the hypothetical `EDGE_LPDDR5X_CFG`, while
-`velta run` defaults to `RTL_EXACT_CFG`. Nothing tells you which one a model got unless
-you print `model.cfg`. Always pass `cfg=`:
+`velta run` defaults to `RTL_EXACT_CFG`. Nothing prints the chosen config unless you
+check `model.cfg`. Always pass `cfg=`:
 
 ```python
 import velta
@@ -266,9 +265,9 @@ assert model.bank_proof_verified and res.bank_conflicts == 0
 assert hidden.shape == (model.hidden_size,)
 ```
 
-From the command line, `velta run` runs the full model. It defaults to
-`RTL_EXACT_CFG`; `--cfg kintex7` and `--cfg edge` pick the other two configs. Text
-prompts need `tokenizers` or `transformers`; `--token-ids` needs neither.
+`velta run` runs the full model from the command line. It defaults to `RTL_EXACT_CFG`.
+Use `--cfg kintex7` or `--cfg edge` for the other two configs. Text prompts need
+`tokenizers` or `transformers`. `--token-ids` needs neither.
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 8
@@ -276,25 +275,25 @@ velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-toke
 velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --cfg edge
 ```
 
-The output names the config and its clock, and labels `tok/s` as simulated. `tok/s` is
-the clock rate divided by the average cycles per token over every forward pass in the
-run, prompt tokens included. Attention reads every cache slot up to `--max-ctx` (default
-128) on each step, so cycles per token grow with `--max-ctx`. For SmolLM-135M MX8 on
-`RTL_EXACT_CFG` (250 MHz), this gives 16.92 tok/s at 16, 13.16 at 128, and 2.97 at 1024:
+The output prints the config and clock and marks `tok/s` as simulated. `tok/s` is the
+clock rate divided by the average cycles per token across all forward passes, including
+prompt tokens. Attention reads every cache slot up to `--max-ctx` (default 128) on each
+step, so cycles per token grow with `--max-ctx`. For SmolLM-135M MX8 on `RTL_EXACT_CFG`
+(250 MHz), this gives 16.92 tok/s at 16, 13.16 at 128, and 2.97 at 1024:
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 \
     --max-ctx 16
 ```
 
-The 1024 run takes a few minutes. Host work (embedding, RoPE and mask setup, moving
-activations between the per-layer programs, argmax) is not counted. `--backend verilator`
+The 1024 run takes a few minutes. Host work is not counted: embedding, RoPE and mask
+setup, moving activations between per-layer programs, and argmax. `--backend verilator`
 and `--backend fpga` need commercial binaries or a bitstream.
 
 ### Check accuracy against transformers
 
-This compares the top token at each prompt position with Hugging Face `transformers` in
-float32. It needs torch, transformers (`pip install -e '.[torch,hf]'`), and the cached
+This compares the top token at each prompt position against float32 Hugging Face
+`transformers`. It needs torch, transformers (`pip install -e '.[torch,hf]'`), and cached
 SmolLM-135M weights.
 
 ```python
@@ -323,15 +322,14 @@ mx4 2 of 5
 ## 5. Multiple tiles (`velta.compile_mesh`)
 
 `velta.compile_mesh(graph, n_tiles, shard, cfg=...)` splits a graph across 1, 2, or 4
-tiles. You mark each weight `"col"` (each tile gets a slice of the output features) or
-`"row"` (each tile gets a slice of the input features), as in Megatron-LM. After each
-row-split projection the compiler inserts an all-reduce (sum) between tiles. It runs the
-bank-conflict check on every tile's program. Graphs with state are not supported on more
-than one tile.
+tiles. Mark each weight `"col"` (split output features) or `"row"` (split input
+features), as in Megatron-LM. After each row-split projection, the compiler inserts a sum
+all-reduce across tiles. It runs the bank-conflict check on every tile's program.
+Multi-tile compilation does not support stateful graphs.
 
-`SimMeshBackend` runs each tile on its own `TileSim`. The all-reduce is done in NumPy, and
-its modeled cost goes into `res.noc_cycles`. `res.cycles` does not include it, so compare
-`cycles + noc_cycles` when you judge a speedup. `VerilatorMeshBackend` needs a commercial
+`SimMeshBackend` runs each tile on its own `TileSim`. NumPy computes the all-reduce, and
+its modeled cost goes into `res.noc_cycles`. `res.cycles` omits it, so compare
+`cycles + noc_cycles` when judging speedup. `VerilatorMeshBackend` needs a commercial
 Verilator binary.
 
 ```python
@@ -360,19 +358,19 @@ assert outs[y].shape == (1, 128)
 - **Weight readers** (`velta/weights.py`, stdlib and NumPy only):
   `velta.SafetensorsStore.open(path)` reads single or sharded safetensors (BF16, FP16,
   FP32), one tensor at a time. `velta.resolve_model_path(repo_or_path)` finds a local path
-  or a cached Hugging Face snapshot (it honors `HF_HUB_CACHE` and `HF_HOME`).
-  `velta.GGUFStore.open(path)` reads GGUF v2/v3 (F32, F16, BF16, Q4_0, Q8_0); it has no
+  or a cached Hugging Face snapshot and honors `HF_HUB_CACHE` and `HF_HOME`.
+  `velta.GGUFStore.open(path)` reads GGUF v2/v3 (F32, F16, BF16, Q4_0, Q8_0). It has no
   tests, and `load_model` does not use it.
 - **Co-simulation files** (`velta/sim.py`): `velta.export_cosim_bundle(...)` writes
   `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json`.
   `velta.verify_cosim_bundle(...)` re-runs them on `TileSim` and checks the simulator
   against its own golden output. See [isa.md](isa.md#6-co-simulation-bundle).
-- **C/C++ runtime** (`velta/csrc/`): `velta.h` is a C ABI (`velta_open`,
-  `velta_write_dram`, `velta_read_dram`, `velta_execute`, `velta_close`) implemented in
-  C++17 as `libvelta.so`. `velta.NativeBackend` loads it with `ctypes` and builds it with
-  `g++` or `clang++` on first use. It has three kinds:
+- **C/C++ runtime** (`velta/csrc/`): `velta.h` defines a C ABI (`velta_open`,
+  `velta_write_dram`, `velta_read_dram`, `velta_execute`, `velta_close`) built as C++17
+  `libvelta.so`. `velta.NativeBackend` compiles it with `g++` or `clang++` on first use
+  and loads it with `ctypes`. It has three kinds:
   - `kind="sim"`: host memory plus a callback into `TileSim`. Works with this repo.
-    Defaults to `EDGE_LPDDR5X_CFG`; pass `cfg=`.
+    Defaults to `EDGE_LPDDR5X_CFG`. Pass `cfg=`.
   - `kind="verilator"`: talks to an out-of-process Verilator binary over AXI4. Needs the
     commercial binary (`verilator_bin=...` or `VELTA_VERILATOR_BIN`).
   - `kind="mmio"`: maps an FPGA's AXI4-Lite registers and DRAM through `/dev/uio*`,
@@ -405,10 +403,10 @@ assert np.allclose(out["y"], -x_arr, atol=2e-2)
 
 ## 7. `velta verify`
 
-Each target builds a small workload, compiles it, runs it on `TileSim` with
-`RTL_EXACT_CFG` (250 MHz), and compares the output to a float32 reference (NumPy or
-PyTorch). It exits non-zero if the cosine similarity is too low or a bank conflict is
-found.
+Each target builds and compiles a small workload, runs it on `TileSim` with
+`RTL_EXACT_CFG` (250 MHz), and compares the output to a float32 NumPy or PyTorch
+reference. It exits non-zero if cosine similarity is too low or if it finds a bank
+conflict.
 
 | Command | Workload | Needs | Output (`RTL_EXACT_CFG`, 250 MHz) |
 | :--- | :--- | :--- | :--- |
@@ -418,8 +416,8 @@ found.
 | `velta verify --target transformer` | RMSNorm, causal attention, SwiGLU | torch | `cos=0.999991 ... cycles=31902` |
 | `velta verify --target deltanet` | one GatedDeltaNet-style state update | torch | `cos=0.999974 ... cycles=6103` |
 
-The last digits of `cos` can differ on other machines because NumPy's matrix multiply
-order depends on the BLAS library.
+The last digits of `cos` can differ across machines because BLAS sets NumPy's matrix
+multiply order.
 
 ## 8. Tests
 
@@ -430,9 +428,9 @@ pip install -e '.[dev]'
 pytest
 ```
 
-A test that needs a missing optional piece is skipped, never passed. The end of the
-output lists each skipped test with the reason and the command that fixes it. Markers
-say what a test needs:
+Pytest skips any test with a missing optional dependency instead of passing it. The
+summary lists each skipped test, the reason, and the command to fix it. Markers show what
+a test needs:
 
 | Marker | Needs | How to get it |
 | :--- | :--- | :--- |
@@ -441,12 +439,11 @@ say what a test needs:
 | `native` | a C++17 compiler (`g++` or `clang++`) | your system package manager |
 | `slow` | nothing; the test takes more than about 5 seconds | |
 
-The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. The tests that
-compare against Hugging Face `transformers` also need `pip install -e '.[torch,hf]'`, and
-the Qwen3.5 comparison needs a `transformers` version that has `qwen3_5`. In
-`tests/test_mesh.py`, the SwiGLU and transformer block tests run once with random weights
-and once more with SmolLM-135M weights when they are cached. The other multi-tile tests
-use random weights only.
+The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. Tests that
+compare against Hugging Face `transformers` also need `pip install -e '.[torch,hf]'`. The
+Qwen3.5 comparison needs a `transformers` version with `qwen3_5`. In `tests/test_mesh.py`,
+the SwiGLU and transformer block tests run with random weights, and run again with
+SmolLM-135M weights when cached. Other multi-tile tests use random weights only.
 
 Pick tests with `-m` and `-k`:
 
@@ -459,6 +456,6 @@ pytest tests/test_mesh.py -k swiglu
 `tests/test_docs.py` runs every Python example in the README and this guide. When a
 `text` block follows an example, the example's output must match it exactly.
 
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14, with NumPy only
-and with CPU PyTorch, and once more from the sdist. CI has no model weights, so the `hf`
-tests are skipped there.
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14 with NumPy only,
+with CPU PyTorch, and from the sdist. CI has no model weights, so it skips the `hf`
+tests.

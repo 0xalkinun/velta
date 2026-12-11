@@ -1,39 +1,38 @@
 # Velta ISA and memory model
 
-This page describes `ISA_VERSION = "v0.2"` (from `velta/isa.py`): 8 opcodes, every
-instruction 128 bits wide. `velta/isa.py` and `velta/sim.py` are the reference. Where
-this page and the code disagree, the code wins.
+This page describes `ISA_VERSION = "v0.2"` (`velta/isa.py`): 8 opcodes, all 128 bits
+wide. `velta/isa.py` and `velta/sim.py` are the reference. If this page and the code
+disagree, the code wins.
 
 ## 1. Tile
 
-A tile has three engines that share an on-chip SRAM scratchpad. The SRAM is split into 8
-equal, contiguous banks. Its size depends on the config: 1 MB in `RTL_EXACT_CFG` and
-`KINTEX7_480T_CFG`, 4 MB in the hypothetical `EDGE_LPDDR5X_CFG`.
+A tile has three engines that share an on-chip SRAM scratchpad. The SRAM has 8 equal,
+contiguous banks. Its size depends on the config: 1 MB in `RTL_EXACT_CFG` and
+`KINTEX7_480T_CFG`, and 4 MB in the hypothetical `EDGE_LPDDR5X_CFG`.
 
 1. **DMA engine.** Four slots (0 to 3). Moves 1D, 2D strided, and gather transfers between
-   DRAM (40-bit addresses) and SRAM (24-bit addresses). It runs in parallel with compute.
+   DRAM (40-bit addresses) and SRAM (24-bit addresses). Runs in parallel with compute.
 2. **Matrix engine (`GEMM`).** Multiplies BF16 activations by MX4, MX8, or BF16 weights
-   and accumulates in FP32. Its speed depends on the config; see section 4.
+   and accumulates in FP32. Speed depends on the config (see section 4).
 3. **Vector engine (`ALU`, `SFU`, `REDUCE`).** Elementwise math in BF16 or FP32, three
    special functions (`EXP2`, `RECIP`, `RSQRT`), and row reductions (`SUM`, `MAX`) with
-   FP32 accumulation. RMSNorm, softmax, SiLU, RoPE, and SwiGLU are built from these
-   instructions by the compiler (see the helpers in `velta/ir.py`).
+   FP32 accumulation. The compiler builds RMSNorm, softmax, SiLU, RoPE, and SwiGLU from
+   these instructions (see the helpers in `velta/ir.py`).
 
-A **bank conflict** is the DMA engine and a compute engine using the same SRAM bank at
-the same time. `TileSim` counts them and stalls the DMA. The compiler's check,
-`verify_zero_bank_conflicts` in `velta/compiler.py`, walks the program and flags any
-compute instruction that touches a bank used by a DMA that has not been waited on, and
-the reverse. The check does not compare DMAs with each other and does not check
-the order of DRAM reads and writes. It unrolls each `LOOP` at most twice.
+A **bank conflict** happens when the DMA engine and a compute engine use the same SRAM
+bank at once. `TileSim` counts conflicts and stalls the DMA. `verify_zero_bank_conflicts`
+in `velta/compiler.py` walks the program and flags any compute instruction that touches a
+bank used by a pending DMA, and the reverse. It does not compare DMAs with each other or
+check the order of DRAM reads and writes. It unrolls each `LOOP` at most twice.
 
 ## 2. Number formats
 
 MX4 and MX8 follow the idea of the OCP Microscaling (MX) formats: blocks of 32 values
 share one 8-bit power-of-two scale (E8M0, bias 127). MX4 elements are FP4 E2M1. MX8
 elements are plain INT8 in [-127, 127], with no implied fraction bits. An element's value
-is its FP4 or INT8 value times 2^(scale - 127). Each block is stored as `[scale | data]`.
-This byte layout is Velta's own. Do not expect the bytes to match other MX
-implementations. `velta/quant.py` is the reference.
+is its FP4 or INT8 value times 2^(scale - 127). Each block stores `[scale | data]`. This
+byte layout is Velta's own. Do not expect the bytes to match other MX implementations.
+`velta/quant.py` is the reference.
 
 | Format | Bytes per 32 values | Bits per value | Layout |
 | :--- | :--- | :--- | :--- |
@@ -67,8 +66,8 @@ The other 112 bits use one of two layouts:
 
 ## 4. Timing configs
 
-`velta/sim.py` defines three `TileConfig`s. They change clock, DRAM bandwidth, SRAM size,
-and how `TileSim` counts cycles.
+`velta/sim.py` defines three `TileConfig`s. They set clock, DRAM bandwidth, SRAM size, and
+how `TileSim` counts cycles.
 
 | Config | Clock | DRAM bandwidth | SRAM | Vector lanes | Cost model | What it stands for |
 | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
@@ -82,16 +81,14 @@ transfer.
 The cost model depends on the number of vector lanes:
 
 - **8 lanes or fewer (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
-  GEMM and vector units. Cost depends on the operation, the format, and the tile shape.
-  For example, a 1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56
-  cycles per 8 BF16 values (see the snippet below). DMA uses the same bandwidth formula
-  as the other configs. No fit error is published, and the fit cannot be checked with
-  this repo alone.
+  GEMM and vector units. Cost depends on the op, format, and tile shape. For example, a
+  1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56 cycles per 8 BF16
+  values (see below). DMA uses the same bandwidth formula as the other configs. No fit
+  error is published. You cannot check the fit with this repo alone.
 - **More than 8 lanes (the other two).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
-  `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the
-  operation.
+  `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the op.
 
-To see the difference yourself:
+Compare the three configs:
 
 ```python
 from velta.isa import GemmFmt, SfuOp, gemm, halt, sfu
@@ -114,25 +111,23 @@ edge 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
 
 ## 5. Simulator semantics
 
-`TileSim` does two separate things:
+`TileSim` tracks data and timing separately:
 
-- **Data.** Each instruction's effect on SRAM and DRAM happens when it issues. A program
-  that forgets a `WAIT` still gets correct data in the simulator, though real hardware
-  would not.
-- **Timing.** Cycles are tracked per engine, with DMA and compute overlapping and bank
-  conflicts adding stalls.
+- **Data.** Each instruction updates SRAM and DRAM when it issues. A program missing a
+  `WAIT` still gets correct data in the simulator, though real hardware would not.
+- **Timing.** The simulator tracks cycles per engine. DMA and compute overlap, and bank
+  conflicts add stalls.
 
-`GEMM` is computed as NumPy float32 matrix multiply on dequantized weights, and
-`REDUCE SUM` with `np.sum`. The summation order comes from NumPy and the BLAS library,
-so outputs are deterministic on one machine but can differ in the last bits across
-machines. Results are not bit-exact against the RTL; the commercial co-simulation
-compares them within a small ULP tolerance.
+`TileSim` runs `GEMM` as a NumPy float32 matrix multiply on dequantized weights, and
+`REDUCE SUM` with `np.sum`. NumPy and the BLAS library set the summation order. Outputs
+are deterministic on one machine, but the last bits can differ across machines. Results
+are not bit-exact against the RTL. Commercial co-simulation compares them within a small
+ULP tolerance.
 
 ## 6. Co-simulation bundle
 
 `velta.export_cosim_bundle(...)` writes `program.vbin`, `dram_init.bin`,
-`dram_golden.bin`, and `manifest.json` (with `"isa_version": "v0.2"`). This is the input
-format for co-simulation against the commercial RTL. `velta.verify_cosim_bundle(...)`
-re-runs the bundle on a fresh `TileSim` and checks that the DRAM bytes and cycle count
-match the golden files.
-That checks the simulator against itself, not against RTL.
+`dram_golden.bin`, and `manifest.json` (with `"isa_version": "v0.2"`). Commercial RTL
+co-simulation reads this bundle. `velta.verify_cosim_bundle(...)` re-runs the bundle on a
+fresh `TileSim` and checks that DRAM bytes and cycle count match the golden files. That
+checks the simulator against itself, not against RTL.
