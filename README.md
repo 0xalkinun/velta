@@ -1,6 +1,7 @@
 # Velta
 
-Velta is a compiler, simulator, and runtime for a simulated AI chip design. No chip exists, and the RTL is commercial.
+Velta is a compiler, simulator, and runtime for an AI accelerator that exists only in
+simulation. Its hardware design (the RTL) is commercial and not in this repo.
 It compiles PyTorch modules, NumPy graphs, and hand-written kernels into programs for an
 instruction set with 8 opcodes and 128-bit instructions. A cycle-level simulator in Python
 and NumPy runs those programs.
@@ -50,6 +51,15 @@ velta 0.2.0 (ISA v0.2)
 verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 
+`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
+weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` and compares the output to
+a float32 NumPy reference. `cos` is the cosine similarity to that reference.
+`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the
+simulated cycle count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos`
+can vary across machines. With `numerics="rtl"`, `TileSim` gives the same bytes on every
+machine for the same program and DRAM contents, but the host quantizes the weights and
+computes the reference with NumPy and BLAS.
+
 Terms used everywhere:
 
 - **MX4 and MX8** follow the idea of [OCP Microscaling (MX)][ocp-mx]: each block of 32
@@ -59,19 +69,12 @@ Terms used everywhere:
   ([details](docs/isa.md#2-number-formats)).
 - **Bank conflict.** On-chip SRAM has 8 banks. Here a bank conflict means the DMA engine
   and a compute engine use the same bank at once. The compiler checks that this cannot
-  happen between `WAIT` instructions. A `WAIT` stalls until earlier DMA or compute work ends.
-- **`RTL_EXACT_CFG`** is the timing config fitted to the commercial RTL (250 MHz). Its
-  numerics, `numerics="rtl"`, model the RTL arithmetic bit for bit.
+  happen between `WAIT` instructions, which stall until earlier DMA or compute work ends.
+- **`RTL_EXACT_CFG`** is the timing config whose compute cycles are fitted to the
+  commercial RTL (250 MHz). It computes with `numerics="rtl"`, which models the RTL
+  arithmetic bit for bit.
 
 [ocp-mx]: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
-
-`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
-weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` and compares the output to
-a float32 NumPy reference. `cos` is the cosine similarity to that reference.
-`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the
-simulated cycle count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos`
-can vary across machines, since the host quantizes the weights and computes the reference
-with NumPy and BLAS.
 
 ## Run a real model
 
@@ -153,13 +156,18 @@ so bf16 layers lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So wit
 `--fmt mx4`, `velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
 (`head_fmt="mx4"`) to quantize the head to MX4 too.
 
-This command prints the float32 line and the MX4 row. Use `--fmt mx8`, or add
-`--head-fmt mx4`, for the other rows. It needs torch and transformers. On Linux, the
-default torch wheel includes CUDA and is several GB. For CPU-only torch, install it first:
+`velta accuracy` needs `pip install -e '.[torch,hf]'`. On Linux, the default torch wheel
+includes CUDA and is several GB. Optional, on Linux, for CPU-only torch:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e '.[torch,hf]'
+```
+
+This command prints two lines, float32 and MX4. Use `--fmt mx8`, or add `--head-fmt mx4`,
+for the other rows:
+
+```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
 ```
 
@@ -234,7 +242,8 @@ python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > test
 
 ## Compile a PyTorch module
 
-Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch, see [Accuracy](#accuracy).
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch, see
+[Accuracy](#accuracy).
 
 ```python
 import torch
@@ -344,7 +353,7 @@ pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
 ruff check .          # lint; the rules are in pyproject.toml
 ```
 
-With torch and both models, `pytest` takes about 5 minutes on a desktop CPU and
+With torch and both models, `pytest` takes about 5 minutes on a 20-core desktop and
 `pytest -m "not slow"` about 50 seconds. Pytest skips tests that need PyTorch, cached model
 weights, or a C++ compiler when those are missing, and lists them with what to install.
 See [guide section 8](docs/guide.md#8-tests).
@@ -371,8 +380,8 @@ See [guide section 8](docs/guide.md#8-tests).
 | `scripts/sz.py` | Prints the line count of each module; CI fails over a set ceiling |
 | `scripts/accuracy_ids.py` | Builds the token id files for `velta accuracy` |
 | `tests/` | pytest tests and the accuracy token id files |
-| [`docs/guide.md`](docs/guide.md) | Guide: IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime, tests |
-| [`docs/isa.md`](docs/isa.md) | ISA and memory model |
+| `docs/guide.md` | Guide: IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime, tests |
+| `docs/isa.md` | ISA and memory model |
 | `.github/workflows/ci.yml` | CI: lint, line count, and tests |
 
 ## License

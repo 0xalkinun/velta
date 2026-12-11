@@ -1,10 +1,11 @@
 # Velta guide
 
 This guide covers the PyTorch frontend, graph IR, hand-written kernels, the LLM runner,
-multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU. Section 1
-needs PyTorch, section 4 the SmolLM-135M weights (541 MB), and section 6 `g++` or `clang++`.
-See the [README](../README.md) for what is open versus commercial, and [isa.md](isa.md)
-for the instruction set and timing configs.
+multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU. Section 4
+needs the SmolLM-135M weights (541 MB), and its accuracy subsection needs torch and
+transformers. Section 6 needs `g++` or `clang++`. See the [README](../README.md) for what
+is open versus commercial, and [isa.md](isa.md) for the instruction set and timing
+configs.
 
 All cycle counts come from `TileSim`. Unless stated otherwise, they use `RTL_EXACT_CFG`
 (250 MHz, 3.2 GB/s).
@@ -292,8 +293,8 @@ position 256: 1,224,355 cycles
 Positions 0 to 15 run the 16-slot program, 16 to 31 the 32-slot one, and so on. From 512
 slots on, attention no longer fits in SRAM, so each slot costs more.
 
-Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and
-`Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet linear-attention and 6 attention layers). Batch size is 1.
+Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and `Qwen/Qwen3.5-0.8B`
+(18 GatedDeltaNet linear-attention and 6 attention layers). Batch size is 1.
 
 `load_model` defaults to `RTL_EXACT_CFG`. Pass `cfg=` to pick another config:
 
