@@ -362,7 +362,7 @@ class CompiledKernel:
         return outs, res
 
     def run(self, backend: VeltaBackend, **inputs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
-        """The same as execute(backend, inputs). Kept for existing callers."""
+        """execute() with keyword inputs. Kept only for the private RTL co-sim; use execute()."""
         return self.execute(backend, inputs)
 
 
