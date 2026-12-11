@@ -30,8 +30,8 @@ jobs:
           ruff check .
       # Print the size of each module, and fail if velta/ grows past the ceiling, like tinygrad.
       # Raise the ceiling only on purpose, in the change that needs the lines.
-      - name: Count lines in velta/ (ceiling 7600)
-        run: MAX_LINE_COUNT=7600 python scripts/sz.py
+      - name: Count lines in velta/ (ceiling 7270)
+        run: MAX_LINE_COUNT=7270 python scripts/sz.py
 
   test:
     name: Python ${{ matrix.python }}, ${{ matrix.deps }}
