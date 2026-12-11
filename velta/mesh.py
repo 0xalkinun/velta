@@ -14,7 +14,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -31,10 +31,22 @@ from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 # The weight axis that each shard mode splits: output features (col) or input features (row).
 _SPLIT_AXIS = {"col": 0, "row": 1}
-# A fused bias: (row-split linear, the add of a bias right after it, weight format).
-_Fused = tuple[IRNode, IRNode, str]
-# A stage: (nodes, tensor to all-reduce at the end or None, fused bias or None).
-_Stage = tuple[list[IRNode], str | None, _Fused | None]
+
+
+class _FusedBias(NamedTuple):
+    """A row-split linear and the bias add right after it. Only tile 0 adds the bias, so the all-reduce adds it once."""
+
+    linear: IRNode
+    bias_add: IRNode
+    fmt: str
+
+
+class _Stage(NamedTuple):
+    """Nodes that run on every tile, then an all-reduce of `reduced` (None for the last stage)."""
+
+    nodes: list[IRNode]
+    reduced: str | None
+    fused: _FusedBias | None
 
 
 def _shard_slice(arr: np.ndarray, axis: int, tile: int, n_tiles: int) -> np.ndarray:
@@ -412,14 +424,19 @@ def _fusable_bias(g: IRGraph, nodes: list[IRNode], i: int, uses: dict[str, int])
 
 
 def _plan_stages(
-    g: IRGraph, nodes: list[IRNode], n_tiles: int, shard: dict[str, str],
-    overrides: dict[str, str], uses: dict[str, int], sram_bytes: int,
+    g: IRGraph, nodes: list[IRNode], n_tiles: int, shard: dict[str, str], overrides: dict[str, str], sram_bytes: int
 ) -> tuple[dict[str, int | None], dict[tuple[str, str], int], list[_Stage]]:
     """Track the split axis of every tensor, and cut the nodes into stages.
 
     Returns (split axis per tensor, const slices, stages). Each row-split linear ends a
     stage, and its output (or its bias add's output) is all-reduced.
     """
+    uses: dict[str, int] = {o: 1 for o in g.outputs}
+    for nd in nodes:
+        for k, x in enumerate(nd.inputs):
+            if x in shard and not (nd.op == "linear" and k == 1):
+                raise ValueError(f"Sharded weight {x!r} only valid in linear (got {nd.op})")
+            uses[x] = uses.get(x, 0) + 1
     axes: dict[str, int | None] = {nm: None for nm in (*g.inputs, *g.weights, *g.consts)}
     const_slices: dict[tuple[str, str], int] = {}
     stages: list[_Stage] = []
@@ -452,11 +469,10 @@ def _plan_stages(
         if x_axis != g.spec(x).ndim - 1 or (fmt in ("mx4", "mx8") and k_shard % GROUP_SIZE != 0):
             raise ValueError(f"Invalid row-sharded linear {w!r} (sx={x_axis}, fmt={fmt}, K_shard={k_shard})")
         bias_add = _fusable_bias(g, nodes, i - 1, uses)
+        fused = None if bias_add is None else _FusedBias(nd, bias_add, fmt)
+        reduced = nd.output if bias_add is None else bias_add.output
         cur.append(nd)
-        if bias_add is None:
-            fused, reduced = None, nd.output
-        else:
-            fused, reduced = (nd, bias_add, fmt), bias_add.output
+        if bias_add is not None:
             cur.append(bias_add)
             i += 1
         spec = g.spec(reduced)
@@ -464,10 +480,10 @@ def _plan_stages(
             raise ValueError(f"AllReduce tensor {reduced!r} ({spec}) incompatible with BF16 Ring NoC / SRAM")
         axes[nd.output] = None
         axes[reduced] = None
-        stages.append((cur, reduced, fused))
+        stages.append(_Stage(cur, reduced, fused))
         cur = []
     if cur:
-        stages.append((cur, None, None))
+        stages.append(_Stage(cur, None, None))
     return axes, const_slices, stages
 
 
@@ -477,10 +493,10 @@ def _stage_io(g: IRGraph, stages: list[_Stage]) -> tuple[list[list[str]], list[l
     inputs: list[list[str]] = []
     outputs: list[list[str]] = [[] for _ in stages]
     made_in: dict[str, int] = {}
-    for s, (stage_nodes, reduced, _) in enumerate(stages):
+    for s, stage in enumerate(stages):
         local: set[str] = set()
         external: list[str] = []
-        for nd in stage_nodes:
+        for nd in stage.nodes:
             for x in nd.inputs:
                 from_outside = x not in local and x not in g.weights and x not in g.consts
                 if from_outside and x not in external:
@@ -488,8 +504,8 @@ def _stage_io(g: IRGraph, stages: list[_Stage]) -> tuple[list[list[str]], list[l
             local.add(nd.output)
             made_in[nd.output] = s
         inputs.append(external)
-        if reduced is not None:
-            outputs[s].append(reduced)
+        if stage.reduced is not None:
+            outputs[s].append(stage.reduced)
     for nm in [x for ext in inputs for x in ext] + list(g.outputs):
         if nm in made_in and nm not in outputs[made_in[nm]]:
             outputs[made_in[nm]].append(nm)
@@ -543,6 +559,30 @@ def _emit_tile(
         g.cat(inps, axis=a["axis"], name=nm)
 
 
+def _tile_graph(
+    graph: IRGraph, stage: _Stage, s: int, r: int, inputs: list[str], axes: dict[str, int | None], n_tiles: int,
+    shard: dict[str, str], const_slices: dict[tuple[str, str], int],
+) -> IRGraph:
+    """Stage s for tile r as an IRGraph, with split weights and consts cut to the tile's part."""
+    tg = IRGraph(f"{graph.name}_s{s}_t{r}")
+    for nm in inputs:
+        tg.input(nm, _tile_shape(graph.spec(nm).shape, axes[nm], n_tiles), graph.spec(nm).dtype)
+    fused = stage.fused if r > 0 else None
+    for nd in stage.nodes:
+        if fused is not None and nd is fused.bias_add:
+            continue
+        if fused is not None and nd is fused.linear:
+            # With no bias add, the linear's output takes the add's name.
+            x, w = nd.inputs
+            if w not in tg.tensors:
+                tg.weight(w, _shard_slice(graph.weights[w], 1, r, n_tiles), fmt=fused.fmt, dtype=graph.spec(w).dtype)
+            out_dtype = graph.spec(fused.bias_add.output).dtype
+            tg.linear(x, w, fmt=fused.fmt, out_dtype=out_dtype, name=fused.bias_add.output)
+            continue
+        _emit_tile(tg, graph, nd, r, n_tiles, shard, axes, const_slices)
+    return tg
+
+
 def _stage_program(cg: CompiledGraph, prologue: list[Inst], reduced: str | None, reduced_bytes: int) -> list[Inst]:
     """A tile's program for a stage: the prologue, the compiled body, and, when the stage
     ends in an all-reduce, a load of the tile's partial sum into SRAM at 0."""
@@ -560,137 +600,6 @@ def _stage_program(cg: CompiledGraph, prologue: list[Inst], reduced: str | None,
 # --- compile_mesh ---
 
 
-class _MeshCompiler:
-    """compile_mesh for 2 or 4 tiles: compile each stage once per tile, in order.
-
-    Between stages, home[name][tile] is the DRAM address of a tensor's latest value on
-    that tile, and the sum from the last all-reduce (`reduced`) waits in SRAM at 0.
-    """
-
-    def __init__(
-        self, graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileConfig, overrides: dict[str, str],
-        axes: dict[str, int | None], const_slices: dict[tuple[str, str], int],
-    ) -> None:
-        self.graph = graph
-        self.n_tiles = n_tiles
-        self.shard = shard
-        self.cfg = cfg
-        self.overrides = overrides
-        self.axes = axes
-        self.const_slices = const_slices
-        self.sram_bytes = cfg.sram_kb * 1024
-        self.stages: list[MeshStage] = []
-        self.static_writes: tuple[list[tuple[int, bytes]], ...] = tuple([] for _ in range(n_tiles))
-        self.input_addrs = {nm: tuple([] for _ in range(n_tiles)) for nm in graph.inputs}
-        self.home: dict[str, list[int]] = {}
-        self.prev_outputs: list[dict[str, int]] = [{} for _ in range(n_tiles)]
-        self.dram_base = 0
-        self.reduced: str | None = None
-        self.reduced_bytes = 0
-
-    def tile_graph(self, s: int, r: int, stage: _Stage, inputs: list[str], outputs: list[str]) -> IRGraph:
-        """Stage s for tile r as an IRGraph, with split weights cut to the tile's part."""
-        stage_nodes, _, fused = stage
-        g = self.graph
-        tg = IRGraph(f"{g.name}_s{s}_t{r}")
-        for nm in inputs:
-            shape = _tile_shape(g.spec(nm).shape, self.axes[nm], self.n_tiles)
-            tg.input(nm, shape, g.spec(nm).dtype)
-        for nd in stage_nodes:
-            if fused is not None and r > 0 and nd is fused[1]:
-                continue  # only tile 0 adds the bias, so the all-reduce adds it once
-            if fused is not None and r > 0 and nd is fused[0]:
-                # With no bias add, the linear's output takes the add's name.
-                _, bias_add, fmt = fused
-                x, w = nd.inputs
-                if w not in tg.tensors:
-                    w_part = _shard_slice(g.weights[w], 1, r, self.n_tiles)
-                    tg.weight(w, w_part, fmt=fmt, dtype=g.spec(w).dtype)
-                out_dtype = g.spec(bias_add.output).dtype
-                tg.linear(x, w, fmt=fmt, out_dtype=out_dtype, name=bias_add.output)
-                continue
-            _emit_tile(tg, g, nd, r, self.n_tiles, self.shard, self.axes, self.const_slices)
-        tg.mark_output(*outputs)
-        return tg
-
-    def compile_stage(self, s: int, stage: _Stage, inputs: list[str], outputs: list[str]) -> None:
-        _, reduced, fused = stage
-        cgs = []
-        for r in range(self.n_tiles):
-            tg = self.tile_graph(s, r, stage, inputs, outputs)
-            overrides = None
-            if self.overrides:
-                overrides = self.overrides
-                if fused is not None and r > 0:
-                    overrides = {**self.overrides, fused[1].output: fused[2]}
-            cg = compile_graph(tg, cfg=self.cfg, fmt_overrides=overrides, dram_base=self.dram_base)
-            cgs.append(cg)
-        reduced_bytes = self.graph.spec(reduced).nbytes if reduced is not None else 0
-        programs = []
-        for r, cg in enumerate(cgs):
-            prologue = self._prologue(r, cg, inputs)
-            programs.append(_stage_program(cg, prologue, reduced, reduced_bytes))
-            statics = cg.plan.qgraph.static_blobs.items()
-            self.static_writes[r].extend((cg.plan.dram_addrs[nm], blob) for nm, blob in statics)
-            for nm in outputs:
-                if nm != reduced:
-                    self.home.setdefault(nm, [0] * self.n_tiles)[r] = cg.plan.output_addrs[nm]
-            self.prev_outputs[r] = dict(cg.plan.output_addrs)
-        vec_len = self.graph.spec(reduced).numel if reduced is not None else 0
-        label = f"Mesh stage {s}"
-        self.stages.append(_verified_stage(programs, self.cfg, label, reduced is not None, vec_len))
-        self.dram_base = align(max(cg.dram_used for cg in cgs))
-        self.reduced, self.reduced_bytes = reduced, reduced_bytes
-
-    def _prologue(self, r: int, cg: CompiledGraph, inputs: list[str]) -> list[Inst]:
-        """Instructions that put stage inputs where tile r's compiled program expects them."""
-        prologue: list[Inst] = []
-        if self.reduced is not None:
-            # Store the last all-reduce sum from SRAM 0 to where this stage reads it.
-            prev_addr = self.prev_outputs[r].get(self.reduced, 0)
-            addr = cg.plan.dram_addrs.get(self.reduced, prev_addr)
-            prologue += [dma_store(0, addr, self.reduced_bytes, 0), wait_dma(1)]
-            self.home.setdefault(self.reduced, [0] * self.n_tiles)[r] = addr
-        for nm in inputs:
-            if nm in self.graph.inputs:
-                self.input_addrs[nm][r].append(cg.plan.dram_addrs[nm])
-            elif nm != self.reduced:
-                nbytes = cg.plan.qgraph.tensors[nm].nbytes
-                dst = cg.plan.dram_addrs[nm]
-                prologue += _copy_dram(self.home[nm][r], dst, nbytes, self.sram_bytes)
-        return prologue
-
-    def final_stage(self) -> None:
-        """Store the last all-reduce sum, and move outputs that sit at different addresses
-        on different tiles to one address."""
-        g, n_tiles = self.graph, self.n_tiles
-        spread = [o for o in g.outputs if o != self.reduced and o in self.home and len(set(self.home[o])) > 1]
-        if self.reduced is None and not spread:
-            return
-        final_addr: dict[str, int] = {}
-        end = self.dram_base
-        if self.reduced is not None:
-            final_addr[self.reduced] = end
-            end = align(end + self.reduced_bytes)
-        for o in spread:
-            final_addr[o] = end
-            end = align(end + _tile_nbytes(g.spec(o), self.axes[o], n_tiles))
-        programs = []
-        for r in range(n_tiles):
-            insts: list[Inst] = []
-            if self.reduced is not None:
-                addr = final_addr[self.reduced]
-                insts += [dma_store(0, addr, self.reduced_bytes, 0), wait_dma(1)]
-                self.home.setdefault(self.reduced, [0] * n_tiles)[r] = addr
-            for o in spread:
-                nbytes = _tile_nbytes(g.spec(o), self.axes[o], n_tiles)
-                insts += _copy_dram(self.home[o][r], final_addr[o], nbytes, self.sram_bytes)
-                self.home[o][r] = final_addr[o]
-            programs.append(insts + [halt()])
-        self.stages.append(_verified_stage(programs, self.cfg, "Final store stage"))
-        self.dram_base = end
-
-
 def _check_mesh_args(graph: IRGraph, n_tiles: int, shard: dict[str, str]) -> None:
     bad_tiles = not is_int(n_tiles) or n_tiles not in (1, 2, 4)
     if bad_tiles or not graph.outputs or (n_tiles > 1 and graph.states):
@@ -701,8 +610,7 @@ def _check_mesh_args(graph: IRGraph, n_tiles: int, shard: dict[str, str]) -> Non
         if wn not in graph.weights or mode not in ("col", "row"):
             raise ValueError(f"Invalid shard spec ({wn!r}: {mode!r})")
         ws = graph.spec(wn)
-        split_dim = _SPLIT_AXIS[mode]
-        if ws.ndim != 2 or (n_tiles > 1 and ws.shape[split_dim] % n_tiles != 0):
+        if ws.ndim != 2 or (n_tiles > 1 and ws.shape[_SPLIT_AXIS[mode]] % n_tiles != 0):
             raise ValueError(f"Weight {wn!r} shape {ws.shape} invalid for {mode!r} shard on {n_tiles} tiles")
 
 
@@ -738,24 +646,79 @@ def compile_mesh(
     produced = {nd.output for nd in nodes}
     if any(o not in produced for o in graph.outputs):
         raise ValueError("All mesh outputs must be produced by IR nodes")
-    uses: dict[str, int] = {o: 1 for o in graph.outputs}
-    for nd in nodes:
-        for k, x in enumerate(nd.inputs):
-            if x in shard and not (nd.op == "linear" and k == 1):
-                raise ValueError(f"Sharded weight {x!r} only valid in linear (got {nd.op})")
-            uses[x] = uses.get(x, 0) + 1
     overrides = dict(fmt_overrides or {})
     sram_bytes = cfg.sram_kb * 1024
-    axes, const_slices, stages = _plan_stages(graph, nodes, n_tiles, shard, overrides, uses, sram_bytes)
+    axes, const_slices, stages = _plan_stages(graph, nodes, n_tiles, shard, overrides, sram_bytes)
     stage_inputs, stage_outputs = _stage_io(graph, stages)
-    mc = _MeshCompiler(graph, n_tiles, shard, cfg, overrides, axes, const_slices)
+    mesh_stages: list[MeshStage] = []
+    static_writes: tuple[list[tuple[int, bytes]], ...] = tuple([] for _ in range(n_tiles))
+    input_addrs = {nm: tuple([] for _ in range(n_tiles)) for nm in graph.inputs}
+    # Between stages, home[name][tile] is the DRAM address of a tensor's latest value on that tile, and the sum
+    # from the last all-reduce, `reduced`, waits in SRAM at 0.
+    home: dict[str, list[int]] = {}
+    reduced: str | None = None
+    reduced_bytes = 0
+    prev_cgs: list[CompiledGraph] = []
+    dram_base = 0
     for s, stage in enumerate(stages):
-        mc.compile_stage(s, stage, stage_inputs[s], stage_outputs[s])
-    mc.final_stage()
+        cgs = []
+        for r in range(n_tiles):
+            tg = _tile_graph(graph, stage, s, r, stage_inputs[s], axes, n_tiles, shard, const_slices)
+            tg.mark_output(*stage_outputs[s])
+            tile_overrides = overrides or None
+            if overrides and stage.fused is not None and r > 0:
+                tile_overrides = {**overrides, stage.fused.bias_add.output: stage.fused.fmt}
+            cgs.append(compile_graph(tg, cfg=cfg, fmt_overrides=tile_overrides, dram_base=dram_base))
+        stage_reduced_bytes = graph.spec(stage.reduced).nbytes if stage.reduced is not None else 0
+        programs = []
+        for r, cg in enumerate(cgs):
+            # The prologue puts this stage's inputs where tile r's compiled program expects them.
+            prologue: list[Inst] = []
+            if reduced is not None:
+                addr = cg.plan.dram_addrs.get(reduced, prev_cgs[r].plan.output_addrs.get(reduced, 0))
+                prologue += [dma_store(0, addr, reduced_bytes, 0), wait_dma(1)]
+                home.setdefault(reduced, [0] * n_tiles)[r] = addr
+            for nm in stage_inputs[s]:
+                if nm in graph.inputs:
+                    input_addrs[nm][r].append(cg.plan.dram_addrs[nm])
+                elif nm != reduced:
+                    nbytes = cg.plan.qgraph.tensors[nm].nbytes
+                    prologue += _copy_dram(home[nm][r], cg.plan.dram_addrs[nm], nbytes, sram_bytes)
+            programs.append(_stage_program(cg, prologue, stage.reduced, stage_reduced_bytes))
+            static_writes[r].extend((cg.plan.dram_addrs[nm], blob) for nm, blob in cg.plan.qgraph.static_blobs.items())
+            for nm in stage_outputs[s]:
+                if nm != stage.reduced:
+                    home.setdefault(nm, [0] * n_tiles)[r] = cg.plan.output_addrs[nm]
+        vec_len = graph.spec(stage.reduced).numel if stage.reduced is not None else 0
+        mesh_stages.append(_verified_stage(programs, cfg, f"Mesh stage {s}", stage.reduced is not None, vec_len))
+        dram_base = align(max(cg.dram_used for cg in cgs))
+        reduced = stage.reduced
+        reduced_bytes = stage_reduced_bytes
+        prev_cgs = cgs
+
+    # A last stage stores the last all-reduce sum, and gives each output that sits at different addresses on
+    # different tiles one address.
+    spread = [o for o in graph.outputs if o != reduced and o in home and len(set(home[o])) > 1]
+    if reduced is not None or spread:
+        final_addr: dict[str, int] = {}
+        for o in ([reduced] if reduced is not None else []) + spread:
+            final_addr[o] = dram_base
+            dram_base = align(dram_base + _tile_nbytes(graph.spec(o), axes[o], n_tiles))
+        programs = []
+        for r in range(n_tiles):
+            insts: list[Inst] = []
+            if reduced is not None:
+                insts += [dma_store(0, final_addr[reduced], reduced_bytes, 0), wait_dma(1)]
+                home.setdefault(reduced, [0] * n_tiles)[r] = final_addr[reduced]
+            for o in spread:
+                nbytes = _tile_nbytes(graph.spec(o), axes[o], n_tiles)
+                insts += _copy_dram(home[o][r], final_addr[o], nbytes, sram_bytes)
+                home[o][r] = final_addr[o]
+            programs.append(insts + [halt()])
+        mesh_stages.append(_verified_stage(programs, cfg, "Final store stage"))
     return CompiledMesh(
-        name=graph.name, n_tiles=n_tiles, cfg=cfg, stages=mc.stages, inputs=list(graph.inputs),
-        outputs=list(graph.outputs), specs=dict(graph.tensors), input_addrs=mc.input_addrs,
-        output_addrs={o: mc.home[o][0] for o in graph.outputs},
-        output_shard_axes={nm: axes[nm] for nm in graph.outputs}, static_writes=mc.static_writes,
-        dram_size=max(64, mc.dram_base), gather_bounds=tuple(gather_bounds(graph, nodes)),
+        name=graph.name, n_tiles=n_tiles, cfg=cfg, stages=mesh_stages, inputs=list(graph.inputs),
+        outputs=list(graph.outputs), specs=dict(graph.tensors), input_addrs=input_addrs,
+        output_addrs={o: home[o][0] for o in graph.outputs}, output_shard_axes={nm: axes[nm] for nm in graph.outputs},
+        static_writes=static_writes, dram_size=max(64, dram_base), gather_bounds=tuple(gather_bounds(graph, nodes)),
     )
