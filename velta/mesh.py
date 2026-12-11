@@ -9,9 +9,10 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import (
-    BankProof, CompiledGraph, _align, _check_backend_cfg, _pack_inputs, _unpack_arr,
+    BankProof, CompiledGraph, _check_backend_cfg, _pack_inputs, _unpack_arr,
     compile_graph, verify_zero_bank_conflicts,
 )
+from velta.helpers import align, is_int
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
 from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes
@@ -21,7 +22,6 @@ from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 _slice_ax = lambda a, ax, r, nt: np.ascontiguousarray(a[(slice(None),) * ax + (slice(r * (a.shape[ax] // nt), (r + 1) * (a.shape[ax] // nt)),)])
 _tshape = lambda sh, ax, nt: sh if ax is None else (*sh[:ax], sh[ax] // nt, *sh[ax + 1 :])
 _copy_dram = lambda s, d, nb, sb: [i for o in range(0, nb, sb) for n in (min(sb, nb - o),) for i in (dma_load(0, s + o, n, 0), wait_dma(1), dma_store(0, d + o, n, 0), wait_dma(1))]
-_is_int = lambda v: isinstance(v, int) and not isinstance(v, bool)
 
 
 def _make_stage(insts: list[list[Inst]], cfg: TileConfig, lbl: str, noc: bool = False, vlen: int = 0) -> MeshStage:
@@ -84,7 +84,7 @@ class SimMeshBackend:
     into `noc_cycles`, not `cycles`.
     """
     def __init__(self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG) -> None:
-        if not _is_int(n_tiles) or n_tiles not in (1, 2, 4) or not _is_int(dram_mb) or dram_mb <= 0: raise ValueError(f"Invalid SimMeshBackend({n_tiles!r}, {dram_mb!r})")
+        if not is_int(n_tiles) or n_tiles not in (1, 2, 4) or not is_int(dram_mb) or dram_mb <= 0: raise ValueError(f"Invalid SimMeshBackend({n_tiles!r}, {dram_mb!r})")
         self.n_tiles, self.cfg, self.tag = n_tiles, cfg, ("[sim]" if n_tiles == 1 else f"[sim-mesh-{n_tiles}x]")
         self.tiles = [TileSim(dram_mb=dram_mb, cfg=cfg) for _ in range(n_tiles)]
 
@@ -116,7 +116,7 @@ class SimMeshBackend:
 class VerilatorMeshBackend:
     """Drives Vvelta_mesh (2x) / Vvelta_mesh4 (4x) RTL via --run-dir [verilator-mesh-*]."""
     def __init__(self, mesh_bin: str | Path, n_tiles: int = 2, cfg: TileConfig = RTL_EXACT_CFG, *, timeout_s: float = 300.0) -> None:
-        if not _is_int(n_tiles) or n_tiles not in (2, 4): raise ValueError(f"VerilatorMeshBackend requires n_tiles in (2, 4), got {n_tiles!r}")
+        if not is_int(n_tiles) or n_tiles not in (2, 4): raise ValueError(f"VerilatorMeshBackend requires n_tiles in (2, 4), got {n_tiles!r}")
         if (cfg.sram_kb, cfg.sram_banks) != (RTL_EXACT_CFG.sram_kb, RTL_EXACT_CFG.sram_banks):
             raise ValueError(f"VerilatorMeshBackend requires RTL SRAM ({RTL_EXACT_CFG.sram_kb}KB, {RTL_EXACT_CFG.sram_banks} banks), got ({cfg.sram_kb}KB, {cfg.sram_banks} banks)")
         bp = Path(mesh_bin)
@@ -187,7 +187,7 @@ def _emit_tile(g: IRGraph, src: IRGraph, nd: IRNode, r: int, nt: int, shard: dic
 
 def compile_mesh(graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None) -> CompiledMesh:
     """Declaratively shard an IRGraph across 1, 2, or 4 tiles with automatic Ring NoC AllReduce."""
-    if not _is_int(n_tiles) or n_tiles not in (1, 2, 4) or not graph.outputs or (n_tiles > 1 and graph.states):
+    if not is_int(n_tiles) or n_tiles not in (1, 2, 4) or not graph.outputs or (n_tiles > 1 and graph.states):
         raise ValueError(f"Invalid compile_mesh(n_tiles={n_tiles}, outputs={len(graph.outputs)}, states={len(graph.states)})")
     for wn, mode in shard.items():
         if wn not in graph.weights or mode not in ("col", "row"): raise ValueError(f"Invalid shard spec ({wn!r}: {mode!r})")
@@ -328,13 +328,13 @@ def compile_mesh(graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileC
                 if nm != ar_nm: dram_src.setdefault(nm, [0] * n_tiles)[r] = cg.plan.output_addrs[nm]
             prev_out[r] = dict(cg.plan.output_addrs)
         stages.append(_make_stage(st_ins, cfg, f"Mesh stage {s}", ar_nm is not None, graph.spec(ar_nm).numel if ar_nm is not None else 0))
-        dram_base, prev_ar, prev_ar_b = _align(max(cg.dram_used for cg in cgs)), ar_nm, ar_b
+        dram_base, prev_ar, prev_ar_b = align(max(cg.dram_used for cg in cgs)), ar_nm, ar_b
 
     need_cp = [o for o in graph.outputs if o != prev_ar and o in dram_src and len(set(dram_src[o])) > 1]
     if prev_ar is not None or need_cp:
         fin_a, cur_da, fin_ins = {}, dram_base, []
-        if prev_ar is not None: fin_a[prev_ar], cur_da = cur_da, _align(cur_da + prev_ar_b)
-        for o in need_cp: fin_a[o], cur_da = cur_da, _align(cur_da + int(math.prod(_tshape(graph.spec(o).shape, sh_ax[o], n_tiles))) * graph.spec(o).elem_bytes)
+        if prev_ar is not None: fin_a[prev_ar], cur_da = cur_da, align(cur_da + prev_ar_b)
+        for o in need_cp: fin_a[o], cur_da = cur_da, align(cur_da + int(math.prod(_tshape(graph.spec(o).shape, sh_ax[o], n_tiles))) * graph.spec(o).elem_bytes)
         for r in range(n_tiles):
             ins: list[Inst] = []
             if prev_ar is not None: ins.extend((dma_store(0, fin_a[prev_ar], prev_ar_b, 0), wait_dma(1))); dram_src.setdefault(prev_ar, [0] * n_tiles)[r] = fin_a[prev_ar]

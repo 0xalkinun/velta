@@ -14,6 +14,7 @@ import struct
 from typing import Any, BinaryIO, Literal, overload
 import numpy as np
 
+from velta.helpers import align
 from velta.quant import bf16_u16_to_f32
 
 
@@ -223,11 +224,10 @@ class GGUFStore:
                 shape = tuple(reversed(dims))
                 ggml_type, offset = struct.unpack("<IQ", f.read(12))
                 tensors[name] = (shape, ggml_type, offset)
-            align = int(metadata.get("general.alignment", 32))
-            if align <= 0:
-                raise ValueError(f"Invalid GGUF general.alignment: {align} (must be > 0)")
-            pos = f.tell()
-            data_offset = ((pos + align - 1) // align) * align
+            alignment = int(metadata.get("general.alignment", 32))
+            if alignment <= 0:
+                raise ValueError(f"Invalid GGUF general.alignment: {alignment} (must be > 0)")
+            data_offset = align(f.tell(), alignment)
         return cls(p, metadata, tensors, data_offset)
 
     def keys(self) -> list[str]:

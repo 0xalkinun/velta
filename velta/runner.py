@@ -10,12 +10,11 @@ from pathlib import Path
 import numpy as np
 
 from velta.compiler import CompiledGraph, _check_backend_cfg, compile_graph
+from velta.helpers import align
 from velta.ir import IRGraph
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
-
-_align = lambda n: ((n + 63) // 64) * 64
 
 
 @dataclass(frozen=True)
@@ -275,11 +274,11 @@ def load_model(
             raise ValueError(f"Unsupported layer_type {ltype!r}")
         cg = compile_graph(g, cfg=eff_cfg, dram_base=cursor)
         layers.append((ltype, cg))
-        cursor, max_prog = _align(cg.dram_used), max(max_prog, len(cg.program))
+        cursor, max_prog = align(cg.dram_used), max(max_prog, len(cg.program))
     head = compile_graph(_build_head_graph(spec, st, embed_w, fmt), cfg=eff_cfg, dram_base=cursor) if compute_logits else None
     if head is not None:
-        cursor, max_prog = _align(head.dram_used), max(max_prog, len(head.program))
-    need_bytes = _align(cursor) + max_prog
+        cursor, max_prog = align(head.dram_used), max(max_prog, len(head.program))
+    need_bytes = align(cursor) + max_prog
     need_mb = math.ceil((need_bytes + 4 * 1024 * 1024) / (1024 * 1024))
     if backend is None:
         if dram_mb is not None and dram_mb * 1024 * 1024 < need_bytes:

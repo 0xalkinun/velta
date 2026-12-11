@@ -13,6 +13,7 @@ from torch.export.graph_signature import InputKind, OutputKind
 from torch.utils import _pytree as pytree
 
 from velta.compiler import BankProof, CompiledGraph, compile_graph
+from velta.helpers import align
 from velta.ir import IRGraph
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
@@ -668,7 +669,7 @@ def torch_backend(
 
     def _compile_subgraph(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
         vm = compile(gm, tuple(example_inputs), cfg=cfg, linear_fmt=linear_fmt, fmt_overrides=fmt_overrides, backend=shared_be, dram_base=cursor[0])
-        cursor[0] = ((vm.compiled.dram_used + 63) // 64) * 64
+        cursor[0] = align(vm.compiled.dram_used)
         return vm
 
     return _compile_subgraph

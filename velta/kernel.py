@@ -10,8 +10,9 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import (
-    BankProof, _align, _check_backend_cfg, _pack_arr, _unpack_arr, verify_zero_bank_conflicts,
+    BankProof, _check_backend_cfg, _pack_arr, _unpack_arr, verify_zero_bank_conflicts,
 )
+from velta.helpers import align, check_shape
 from velta.ir import DTYPES
 from velta.isa import (
     AluOp, Bcast, GemmFlag, GemmFmt, Inst, ReduceOp, SfuOp, VecFlag, alu, dma_gather,
@@ -27,13 +28,6 @@ _SFU_OPS = {op.name.lower(): op for op in SfuOp}
 _RED_OPS = {op.name.lower(): op for op in ReduceOp}
 _BCASTS = {b.name.lower(): b for b in Bcast}
 _FMTS = {"mx4": GemmFmt.MX4, "mx8": GemmFmt.MX8, "bf16": GemmFmt.BF16}
-
-
-def _check_pos_shape(shape: tuple[int, ...], label: str) -> tuple[int, ...]:
-    sh = tuple(int(d) for d in shape)
-    if not sh or any(d <= 0 for d in sh):
-        raise ValueError(f"{label} shape must be non-empty positive ints, got {shape}")
-    return sh
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +60,7 @@ class KernelBuilder:
 
     def __init__(self, cfg: TileConfig = RTL_EXACT_CFG, *, dram_base: int = 0) -> None:
         self.cfg, self._bsz, self._sram_total = cfg, cfg.sram_bank_bytes, cfg.sram_kb * 1024
-        self._bank_cursor, self._dram_cursor = [0] * cfg.sram_banks, _align(dram_base)
+        self._bank_cursor, self._dram_cursor = [0] * cfg.sram_banks, align(dram_base)
         self.args: dict[str, DramArg] = {}
         self.insts: list[Inst] = []
 
@@ -77,10 +71,10 @@ class KernelBuilder:
             raise ValueError(f"Unsupported kernel arg dtype {dtype!r} (expected one of {DTYPES})")
         if fmt is not None and fmt not in FORMATS:
             raise ValueError(f"Unsupported kernel arg fmt {fmt!r} (expected None or one of {FORMATS})")
-        sh = _check_pos_shape(shape, f"Kernel arg {name!r}")
+        sh = check_shape(shape, f"Kernel arg {name!r}")
         nb = tensor_nbytes(sh, fmt) if fmt is not None else int(math.prod(sh)) * (2 if dtype == "bf16" else 4)
         a = DramArg(name, sh, dtype, fmt, self._dram_cursor, nb, is_output)
-        self._dram_cursor += _align(max(nb, 64))
+        self._dram_cursor += align(max(nb, 64))
         self.args[name] = a
         return a
 
@@ -94,14 +88,14 @@ class KernelBuilder:
             if nb <= 0:
                 raise ValueError(f"SRAM byte size must be positive, got {nb}")
         else:
-            sh = _check_pos_shape(size_or_shape, "SRAM buffer")  # type: ignore[arg-type]
+            sh = check_shape(size_or_shape, "SRAM buffer")  # type: ignore[arg-type]
             nb = int(math.prod(sh)) * (2 if dtype == "bf16" else 4)
         off = self._bank_cursor[bank] if offset is None else int(offset)
         addr = bank * self._bsz + off
         if off < 0 or addr + nb > self._sram_total or off + nb > self._bsz:
             raise MemoryError(f"SRAM allocation ({nb}B at bank {bank} off {off}) exceeds bank ({self._bsz}B)")
         if offset is None:
-            self._bank_cursor[bank] = _align(off + nb)
+            self._bank_cursor[bank] = align(off + nb)
         return SramBuf(addr, nb, bank, dtype, sh)
 
     def _daddr(self, t: DramArg | int, off: int) -> int:

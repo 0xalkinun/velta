@@ -10,6 +10,7 @@ from typing import Any
 import weakref
 import numpy as np
 
+from velta.helpers import align
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import (
     AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag,
@@ -26,9 +27,6 @@ _SFU_MAP = {op.name.lower(): op for op in SfuOp}
 _RED_MAP = {op.name.lower(): op for op in ReduceOp}
 _FMT_MAP = {"mx4": GemmFmt.MX4, "mx8": GemmFmt.MX8, "bf16": GemmFmt.BF16}
 _COMMUTATIVE = {"add", "mul", "max", "min"}
-
-
-def _align(n: int, a: int = _ALIGN) -> int: return ((n + a - 1) // a) * a
 
 
 def _pack_arr(arr: np.ndarray, dtype: str) -> bytes:
@@ -360,7 +358,7 @@ class _FreePool:
         self.free, self.used, self.peak = sorted(segments), 0, 0
 
     def alloc(self, size: int) -> int | None:
-        need = _align(max(size, _ALIGN))
+        need = align(max(size, _ALIGN))
         for i, (lo, hi) in enumerate(self.free):
             if hi - lo >= need:
                 self.free.pop(i) if hi - lo == need else self.free.__setitem__(i, (lo + need, hi))
@@ -370,7 +368,7 @@ class _FreePool:
         return None
 
     def release(self, addr: int, size: int) -> None:
-        need = _align(max(size, _ALIGN))
+        need = align(max(size, _ALIGN))
         lo, hi, self.used = addr, addr + need, self.used - need
         idx = next((i for i, (a, _) in enumerate(self.free) if a >= lo), len(self.free))
         self.free.insert(idx, (lo, hi))
@@ -411,7 +409,7 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
 
     def alloc_dram(nb_: int) -> int:
         nonlocal cursor
-        a, cursor = cursor, cursor + _align(max(nb_, _ALIGN))
+        a, cursor = cursor, cursor + align(max(nb_, _ALIGN))
         return a
 
     for nm, blob in qgraph.static_blobs.items():

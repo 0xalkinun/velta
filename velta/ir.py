@@ -7,6 +7,7 @@ import math
 from typing import Any
 import numpy as np
 
+from velta.helpers import check_shape
 from velta.quant import FORMATS
 
 CANONICAL_OPS = ("linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat")
@@ -18,13 +19,6 @@ ALU_BINARY = ("add", "sub", "mul", "max", "min")
 SFU_OPS = ("exp2", "recip", "rsqrt")
 REDUCE_OPS = ("sum", "max")
 _LOG2E = 1.0 / math.log(2.0)
-
-
-def _check_shape(shape: tuple[int, ...], label: str) -> tuple[int, ...]:
-    s = tuple(int(d) for d in shape)
-    if not s or any(d <= 0 for d in s):
-        raise ValueError(f"{label} shape must be non-empty positive ints, got {shape}")
-    return s
 
 
 def _check_float_dt(dt: str, op: str) -> str:
@@ -52,7 +46,7 @@ class TensorSpec:
     fmt: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "shape", _check_shape(self.shape, f"Tensor {self.name!r}"))
+        object.__setattr__(self, "shape", check_shape(self.shape, f"Tensor {self.name!r}"))
         if self.dtype not in DTYPES or self.role not in ROLES or (self.fmt is not None and self.fmt not in FORMATS):
             raise ValueError(f"Invalid TensorSpec({self.name!r}, dtype={self.dtype!r}, role={self.role!r}, fmt={self.fmt!r})")
 
@@ -243,7 +237,7 @@ class IRGraph:
             if known <= 0 or sx.numel % known != 0:
                 raise ValueError(f"Cannot view {sx.shape} as {shape}")
             dims[neg[0]] = sx.numel // known
-        out_shape = _check_shape(tuple(dims), "view")
+        out_shape = check_shape(tuple(dims), "view")
         if math.prod(out_shape) != sx.numel:
             raise ValueError(f"view numel mismatch: {sx.shape} vs {out_shape}")
         return self._emit("view", (x,), out_shape, sx.dtype, {"shape": out_shape}, name, "view")

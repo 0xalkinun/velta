@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 
+from velta.helpers import align
 from velta.quant import QuantTensor, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
@@ -40,7 +41,7 @@ def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
 
 
 def _align_prog_base(dram_used: int, prog_len: int, dram_limit: int | None = None) -> int:
-    prog_base = (dram_used + 63) & ~63
+    prog_base = align(dram_used)
     end = prog_base + prog_len
     if dram_limit is not None and end > dram_limit:
         raise MemoryError(
