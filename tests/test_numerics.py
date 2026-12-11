@@ -17,13 +17,6 @@ from velta.quant import pack_blocks, quantize, unpack_blocks
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
 
 
-@pytest.fixture(autouse=True)
-def _no_fp_warnings():
-    # TileSim runs the model under np.errstate too; Inf - Inf and overflow are expected here.
-    with np.errstate(all="ignore"):
-        yield
-
-
 def f32(*bits: int) -> np.ndarray:
     return np.array(bits, dtype=np.uint32).view(np.float32)
 
