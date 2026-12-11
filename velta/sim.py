@@ -619,7 +619,11 @@ def verify_cosim_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     if manifest.get("isa_version") != ISA_VERSION:
         raise ValueError(f"ISA version mismatch: {manifest.get('isa_version')!r} != {ISA_VERSION!r}")
     prog_bytes, dram_init, dram_golden = (bdir / "program.vbin").read_bytes(), (bdir / "dram_init.bin").read_bytes(), (bdir / "dram_golden.bin").read_bytes()
-    sim = TileSim(dram_mb=max(4, (len(dram_init) + (1 << 20) - 1) >> 20), cfg=TileConfig(**manifest["tile_cfg"]))
+    tile_cfg = dict(manifest["tile_cfg"])
+    # Bundles written before `timing` existed chose RTL timing when vec_lanes <= 8.
+    tile_cfg.setdefault("timing", "rtl" if tile_cfg["vec_lanes"] <= 8 else "ideal")
+    dram_mb = max(4, (len(dram_init) + (1 << 20) - 1) >> 20)
+    sim = TileSim(dram_mb=dram_mb, cfg=TileConfig(**tile_cfg))
     sim.dram_write(0, dram_init)
     stats = sim.run(prog_bytes)
     if bytes(sim.dram[: len(dram_golden)]) != dram_golden:
