@@ -2,14 +2,15 @@
 
 from typing import Any
 
-from velta import compiler, ir, isa, kernel as kernel_mod, mesh, native, quant, runner, runtime, sim, weights
+# velta.kernel is the decorator; the module that defines it is velta.dsl.
+from velta import compiler, dsl, ir, isa, mesh, native, quant, runner, runtime, sim, weights
 from velta.compiler import BankProof, CompiledGraph, compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph, IRNode, TensorSpec
 from velta.isa import (
     ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp,
     VecFlag, WaitFlag, decode_program, encode_program,
 )
-from velta.kernel import CompiledKernel, DramArg, KernelBuilder, SramBuf, kernel
+from velta.dsl import CompiledKernel, DramArg, KernelBuilder, SramBuf, kernel
 from velta.mesh import CompiledMesh, MeshStage, SimMeshBackend, VerilatorMeshBackend, compile_mesh
 from velta.native import NativeBackend, ensure_libvelta
 from velta.quant import QuantTensor, dequantize, pack_blocks, quantize, unpack_blocks
@@ -37,7 +38,7 @@ def torch_backend(*args: Any, **kwargs: Any) -> Any:
 
 
 __all__ = [
-    "__version__", "ISA_VERSION", "CANONICAL_OPS", "isa", "ir", "compiler", "kernel_mod",
+    "__version__", "ISA_VERSION", "CANONICAL_OPS", "isa", "ir", "compiler", "dsl",
     "quant", "sim", "weights", "runtime", "native", "Op", "DmaOp", "GemmFmt", "GemmFlag",
     "AluOp", "SfuOp", "ReduceOp", "VecFlag", "Bcast", "WaitFlag", "Inst", "encode_program",
     "decode_program", "TensorSpec", "IRNode", "IRGraph", "BankProof", "CompiledGraph",

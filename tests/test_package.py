@@ -22,6 +22,12 @@ def test_submodule_is_exported(name: str) -> None:
     assert hasattr(velta, name)
 
 
+def test_kernel_is_the_decorator() -> None:
+    # The module that defines it has another name, so the two cannot shadow each other.
+    assert velta.kernel is velta.dsl.kernel
+    assert velta.dsl.KernelBuilder is velta.KernelBuilder
+
+
 def test_pyproject_matches_package() -> None:
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{velta.__version__}"' in pyproject

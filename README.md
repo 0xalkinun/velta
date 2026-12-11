@@ -256,7 +256,7 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/compiler.py` | Compiler and bank-conflict check |
 | `velta/sim.py` | `TileSim` and the three timing configs |
 | `velta/torch_frontend.py` | PyTorch frontend |
-| `velta/kernel.py` | `@velta.kernel` DSL |
+| `velta/dsl.py` | `@velta.kernel` DSL |
 | `velta/runner.py` | LLM runner |
 | `velta/mesh.py` | Multi-tile compiler and backends |
 | `velta/runtime.py`, `velta/native.py` | Backends and the `ctypes` bridge to `libvelta` |

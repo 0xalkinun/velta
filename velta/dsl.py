@@ -1,4 +1,4 @@
-"""@velta.kernel: write Velta programs by hand, one instruction per call.
+"""The @velta.kernel DSL: write Velta programs by hand, one instruction per call.
 
 The builder checks shapes, banks, and dtypes as you go, and the bank-conflict check runs
 on the finished program.
