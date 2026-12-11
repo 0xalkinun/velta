@@ -38,10 +38,6 @@ def _has_mod(name: str) -> bool:
         return False
 
 
-def _has_torch() -> bool:
-    return _has_mod("torch")
-
-
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
     af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
     d = float(np.linalg.norm(af) * np.linalg.norm(bf))
@@ -104,7 +100,7 @@ def _verify_smollm() -> int:
 
 
 def _verify_torch(target: str) -> int:
-    if not _has_torch():
+    if not _has_mod("torch"):
         hint = "pip install -e '.[torch]'"
         print(f"Target {target!r} requires optional PyTorch (`{hint}`)", file=sys.stderr)
         return 2

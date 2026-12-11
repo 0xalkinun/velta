@@ -30,36 +30,25 @@ _VELTA_ERR_UNSUPPORTED = -6
 _KIND_MAP = {"sim": 0, "verilator": 1, "mmio": 2}
 _VALID_DRAM_MODES = ("fixed", "ddr4", "lpddr5x")
 _ERR_MAP: dict[int, type[Exception]] = {
-    _VELTA_ERR_INVALID_ARG: ValueError,
-    _VELTA_ERR_IO: OSError,
-    _VELTA_ERR_OOB: MemoryError,
-    _VELTA_ERR_TIMEOUT: TimeoutError,
-    _VELTA_ERR_UNSUPPORTED: NotImplementedError,
+    _VELTA_ERR_INVALID_ARG: ValueError, _VELTA_ERR_IO: OSError, _VELTA_ERR_OOB: MemoryError,
+    _VELTA_ERR_TIMEOUT: TimeoutError, _VELTA_ERR_UNSUPPORTED: NotImplementedError,
 }
 
 
 class _VeltaExecResult(ctypes.Structure):
-    _fields_ = [
-        ("tag", ctypes.c_char * 32),
-        ("cycles", ctypes.c_uint64),
-        ("insts", ctypes.c_uint64),
-        ("dma_cycles", ctypes.c_uint64),
-        ("mac_cycles", ctypes.c_uint64),
-        ("vec_cycles", ctypes.c_uint64),
-        ("overlap_cycles", ctypes.c_uint64),
-        ("bank_conflicts", ctypes.c_uint64),
-        ("axi_rd_beats", ctypes.c_uint64),
-        ("axi_rd_bursts", ctypes.c_uint64),
-        ("axi_wr_beats", ctypes.c_uint64),
-        ("axi_wr_bursts", ctypes.c_uint64),
-        ("icache_misses", ctypes.c_uint64),
-    ]
+    # A 32-byte tag, then uint64 counters.
+    _fields_ = [("tag", ctypes.c_char * 32)] + [(name, ctypes.c_uint64) for name in (
+        "cycles", "insts", "dma_cycles", "mac_cycles", "vec_cycles", "overlap_cycles", "bank_conflicts", "axi_rd_beats",
+        "axi_rd_bursts", "axi_wr_beats", "axi_wr_bursts", "icache_misses",
+    )]
 
 
+_CTX = ctypes.c_void_p
+_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
+_RESULT_PTR = ctypes.POINTER(_VeltaExecResult)
 # int sim_fn(user_data, dram, dram_size, program, program_size, dram_used, result)
 _SIM_EXEC_CB = ctypes.CFUNCTYPE(
-    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8),
-    ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult),
+    ctypes.c_int, ctypes.c_void_p, _U8_PTR, ctypes.c_size_t, _U8_PTR, ctypes.c_size_t, ctypes.c_uint64, _RESULT_PTR
 )
 
 
@@ -80,20 +69,12 @@ class _VeltaOpenOpts(ctypes.Structure):
     ]
 
 
-_CTX = ctypes.c_void_p
-_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
 # name -> (argtypes, restype), as declared in velta.h.
 _API_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
     "velta_open": ([ctypes.POINTER(_VeltaOpenOpts), ctypes.POINTER(_CTX)], ctypes.c_int),
     "velta_write_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
     "velta_read_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
-    "velta_execute": (
-        [
-            _CTX, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64,
-            ctypes.POINTER(_VeltaExecResult),
-        ],
-        ctypes.c_int,
-    ),
+    "velta_execute": ([_CTX, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, _RESULT_PTR], ctypes.c_int),
     "velta_mmio_load_imem": ([_CTX, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
     "velta_set_timeout_ms": ([_CTX, ctypes.c_uint32], ctypes.c_int),
     "velta_dram_ptr": ([_CTX, ctypes.POINTER(ctypes.c_size_t)], _U8_PTR),
@@ -236,14 +217,9 @@ class NativeBackend(VeltaBackend):
         self.kind = kind
         self.dram_size = int(dram_size)
         self.cfg = cfg or RTL_EXACT_CFG
-        if kind == "verilator" and dram_mode == "fixed":
-            self.tag = "[verilator-axi4]"
-        elif kind == "verilator":
+        self.tag = {"sim": "[sim]", "verilator": "[verilator-axi4]", "mmio": "[fpga]"}[kind]
+        if kind == "verilator" and dram_mode != "fixed":
             self.tag = f"[verilator-axi4-{dram_mode}]"
-        elif kind == "sim":
-            self.tag = "[sim]"
-        else:
-            self.tag = "[fpga]"
 
         lib = _load_libvelta()
         opts = _VeltaOpenOpts(
