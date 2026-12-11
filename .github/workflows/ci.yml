@@ -24,8 +24,8 @@ jobs:
         python: ["3.10", "3.14"]
         deps: [numpy, torch]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -44,20 +44,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Build sdist and wheel
         run: |
           pip install build
           python -m build
-      # Install from the sdist, then run the sdist's own tests against the installed
-      # package. This fails if MANIFEST.in leaves out a file the tests or build need.
-      - name: Install from the sdist and run its tests
+      # Install the built wheel, then run the sdist's own tests against it, so the
+      # artifacts we ship are what gets tested. This fails if MANIFEST.in leaves out a
+      # file the tests need, or if the wheel leaves out a file the package needs.
+      - name: Install the wheel and run the sdist's tests
         run: |
-          pip install dist/*.tar.gz pytest
+          pip install dist/*.whl pytest
           mkdir ../sdist
           tar xzf dist/*.tar.gz -C ../sdist --strip-components=1
           cd ../sdist
+          rm -r velta
           pytest -ra
