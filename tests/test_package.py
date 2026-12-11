@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from inspect import signature
+from inspect import Parameter, signature
 from pathlib import Path
 
 import pytest
@@ -57,19 +57,19 @@ def test_entry_point_defaults_to_rtl_exact_cfg(entry) -> None:
     assert signature(entry).parameters["cfg"].default is velta.RTL_EXACT_CFG
 
 
-WEIGHT_FMT_DEFAULTS = [
-    (velta.IRGraph.weight, "fmt"), (velta.IRGraph.conv2d, "fmt"),
-    (velta.KernelBuilder.gemm, "fmt"), (velta.isa.gemm, "fmt"), (velta.load_model, "fmt"),
-]
-
-
 def _qualname(v: object) -> str:
     return getattr(v, "__qualname__", str(v))
 
 
-@pytest.mark.parametrize("entry, param", WEIGHT_FMT_DEFAULTS, ids=_qualname)
-def test_weight_format_defaults_to_mx8(entry, param: str) -> None:
-    assert signature(entry).parameters[param].default in ("mx8", velta.GemmFmt.MX8)
+@pytest.mark.parametrize("entry", [velta.IRGraph.weight, velta.load_model], ids=_qualname)
+def test_weight_format_defaults_to_mx8(entry) -> None:
+    assert signature(entry).parameters["fmt"].default == "mx8"
+
+
+# These describe bytes that are already packed, so a default could only be wrong.
+@pytest.mark.parametrize("entry", [velta.KernelBuilder.gemm, velta.isa.gemm], ids=_qualname)
+def test_gemm_needs_the_packed_format(entry) -> None:
+    assert signature(entry).parameters["fmt"].default is Parameter.empty
 
 
 @pytest.mark.torch

@@ -211,7 +211,7 @@ class KernelBuilder:
 
     def gemm(
         self, dst: SramBuf, a: SramBuf, b: SramBuf, m: int, n: int, k: int, *,
-        fmt: str | GemmFmt = "mx8", accumulate: bool = False, out_fp32: bool = False,
+        fmt: str | GemmFmt, accumulate: bool = False, out_fp32: bool = False,
         transpose_b: bool = False, src1_fp32: bool = False,
         dst_offset: int = 0, a_offset: int = 0, b_offset: int = 0,
     ) -> None:

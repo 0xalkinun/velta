@@ -309,8 +309,7 @@ def dma_gather(
 
 
 def gemm(
-    dst: int, src0: int, src1: int, m: int, n: int, k: int,
-    fmt: GemmFmt = GemmFmt.MX8, flags: int = 0,
+    dst: int, src0: int, src1: int, m: int, n: int, k: int, fmt: GemmFmt, flags: int = 0
 ) -> Inst:
     return Inst(
         Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k

@@ -98,8 +98,9 @@ The IR has 10 ops: `linear`, `gemm`, `alu`, `sfu`, `reduce`, `gather`, `view`, `
 `permute`, `cat`. Helpers build common layers from them: `rmsnorm`, `layernorm`,
 `softmax`, `silu`, `gelu` (tanh form), `rope`, `swiglu`, `sdpa`, `conv2d`.
 
-Wherever you can leave out a weight format, it defaults to MX8: `g.weight`, `g.conv2d`,
-`k.gemm` in kernels, `velta.compile`, `velta.torch_backend`, `load_model`, and `velta run`.
+Where you can leave out a weight format, it defaults to MX8: `g.weight`, `velta.compile`,
+`velta.torch_backend`, `load_model`, and `velta run`. `g.conv2d` defaults to BF16. `k.gemm`
+in kernels and `velta.isa.gemm` read weights that are already packed, so they need `fmt`.
 
 The compiler runs three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
 places tensors in the 8 SRAM banks. When SRAM fills up, it spills to DRAM the tensor

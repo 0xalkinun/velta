@@ -548,7 +548,7 @@ class IRGraph:
     def conv2d(
         self, x: str, w_data: np.ndarray, bias: str | None = None, *,
         stride: tuple[int, int] = (1, 1), padding: tuple[int, int] = (0, 0),
-        dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str = "mx8",
+        dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str = "bf16",
         out_dtype: str = "bf16",
     ) -> str:
         """2-D convolution on NCHW x, as sliced patches.
