@@ -231,16 +231,18 @@ How to read this table:
   that are not calibrated to any hardware.
 - **GGUF reader is untested.** `velta.GGUFStore` has no tests, and `velta.load_model`
   only reads safetensors.
-- **Skipped tests still print PASS.** See [Tests](#tests).
 
 ## Tests
 
 ```bash
-python3 test.py
+pip install -e '.[dev]'
+pytest                # everything your setup can run
+pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
 ```
 
-This runs 32 tests. Some return early, and still print `PASS`, when torch, transformers,
-or cached model weights are missing. [Guide section 8](docs/guide.md#8-tests) lists them.
+Tests that need PyTorch, cached model weights, or a C++ compiler are skipped when those
+are missing. The end of the output lists each skipped test and what to install or
+download. See [guide section 8](docs/guide.md#8-tests).
 
 ## Layout
 

@@ -3,8 +3,9 @@
 Velta is the open compiler, simulator, and runtime. The RTL, FPGA, and Verilator models
 are commercial and live elsewhere.
 
-1. Run `python3 test.py` before every commit. It must pass. Tests whose optional pieces
-   (torch, cached HF weights) are missing still print PASS; say which ones you ran.
+1. Run `pytest` before every commit. It must pass. Tests whose optional pieces (torch,
+   cached HF weights, a C++ compiler) are missing are skipped and listed at the end of
+   the output; say which ones were skipped.
 2. Every performance or accuracy number in the docs names its tool, config, and clock,
    and comes with a command that reproduces it. If you cannot reproduce a number, delete it.
 3. State known limitations plainly. Do not describe the simulator as bit-exact or

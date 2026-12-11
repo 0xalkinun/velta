@@ -1,564 +1,648 @@
-"""Pure-NumPy compiler, 10-op IR, Belady SRAM, @velta.kernel, and SmolLM tests."""
+"""Graph IR and compiler: helpers, tiling, spilling, state, gather, and the bank check."""
 
 from __future__ import annotations
 
 import math
-import numpy as np
 
+import numpy as np
+import pytest
+
+from helpers import SMOLLM, cosine
 from velta.compiler import compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph
-from velta.isa import GemmFmt, dma_load, gemm, halt
-from velta.kernel import kernel
-from velta.quant import dequantize, quantize
+from velta.isa import dma_load, halt, loop
 from velta.runtime import SimBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
 
-
-def _cos(a: np.ndarray, b: np.ndarray) -> float:
-    af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
-    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
-    return float(np.dot(af, bf) / denom) if denom > 0 else 1.0
+# 32 KB of SRAM (4 KB per bank) forces spills and DRAM-streamed tensors.
+TIGHT_CFG = TileConfig(name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
 
 
-def _expect_exc(exc_type: type[BaseException], fn) -> None:
-    try:
-        fn()
-    except exc_type:
-        return
-    raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+def _backend(cfg: TileConfig = RTL_EXACT_CFG, dram_mb: int = 8) -> SimBackend:
+    return SimBackend(dram_mb=dram_mb, cfg=cfg)
 
 
-def test_ir_10_ops_and_multi_format_weights() -> None:
-    assert CANONICAL_OPS == ("linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat")
+def _causal_mask(shape: tuple[int, ...]) -> np.ndarray:
+    return np.triu(np.full(shape, -1e9, dtype=np.float32), k=1)
+
+
+def _softmax(scores: np.ndarray) -> np.ndarray:
+    probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    return probs / probs.sum(axis=-1, keepdims=True)
+
+
+# ---------------------------------------------------------------------------
+# IR basics
+# ---------------------------------------------------------------------------
+
+
+def test_ir_has_ten_canonical_ops() -> None:
+    expected = (
+        "linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat",
+    )
+    assert CANONICAL_OPS == expected
     assert len(CANONICAL_OPS) == 10
+
+
+def test_one_weight_used_as_mx4_and_mx8() -> None:
     rng = np.random.default_rng(10)
     g = IRGraph("multi_fmt")
     x = g.input("x", (2, 64), "bf16")
     w = g.weight("w", rng.standard_normal((64, 64)).astype(np.float32) * 0.1, fmt="mx4")
-    # Same weight tensor used with mx4 and mx8 formats!
     y4 = g.linear(x, w, fmt="mx4", name="y4")
     y8 = g.linear(x, w, fmt="mx8", name="y8")
     z = g.alu("add", y4, y8)
     g.mark_output(y4, y8, z)
     cg = compile_graph(g, cfg=RTL_EXACT_CFG)
-    assert cg.bank_proof.verified and cg.bank_proof.conflicts == 0
-    be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    assert cg.bank_proof.verified
+    assert cg.bank_proof.conflicts == 0
     xin = rng.standard_normal((2, 64)).astype(np.float32)
-    outs, res = cg.execute(be, {"x": xin})
+    outs, res = cg.execute(_backend(), {"x": xin})
     assert res.bank_conflicts == 0
     ref = xin @ g.weights["w"].T
-    assert _cos(outs[y4], ref) > 0.985
-    assert _cos(outs[y8], ref) > 0.9995
-    assert _cos(outs[z], 2.0 * ref) > 0.995
-    # Validation checks
-    _expect_exc(ValueError, lambda: g.view(x, (3, 64)))
-    _expect_exc(ValueError, lambda: g.permute(x, (0, 0)))
-    _expect_exc(ValueError, lambda: g.gather(w, x))  # x is bf16, not u32
+    assert cosine(outs[y4], ref) > 0.985
+    assert cosine(outs[y8], ref) > 0.9995
+    assert cosine(outs[z], 2.0 * ref) > 0.995
 
 
-def test_composable_helpers_accuracy() -> None:
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda g, x, w: g.view(x, (3, 64)), id="view-wrong-size"),
+        pytest.param(lambda g, x, w: g.permute(x, (0, 0)), id="permute-repeated-axis"),
+        pytest.param(lambda g, x, w: g.gather(w, x), id="gather-bf16-indices"),
+    ],
+)
+def test_ir_rejects_invalid_shape_ops(build) -> None:
+    g = IRGraph("invalid")
+    x = g.input("x", (2, 64), "bf16")
+    w = g.weight("w", np.zeros((64, 64), np.float32), fmt="mx4")
+    with pytest.raises(ValueError):
+        build(g, x, w)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda g, q: g.alu("neg", q, out_dtype="u32"), id="alu-to-u32"),
+        pytest.param(lambda g, q: g.permute(q, (0, 1, 5)), id="permute-axis-out-of-range"),
+        pytest.param(
+            lambda g, q: g.conv2d(
+                g.input("img", (1, 2, 4, 4)), np.zeros((2, 2, 3, 3), np.float32), stride=(0, 1)
+            ),
+            id="conv2d-zero-stride",
+        ),
+    ],
+)
+def test_ir_rejects_bad_dtype_axis_and_stride(build) -> None:
+    g = IRGraph("guards")
+    q = g.input("q", (2, 2, 16), "bf16")
+    with pytest.raises(ValueError):
+        build(g, q)
+
+
+# ---------------------------------------------------------------------------
+# Layer helpers built from the 10 ops
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def helper_run() -> dict:
+    """Compile one graph with every helper as an output and run it once."""
     rng = np.random.default_rng(11)
     g = IRGraph("helpers")
     x = g.input("x", (2, 32), "fp32")
     w_norm = g.const("wn", rng.uniform(0.5, 1.5, size=(32,)).astype(np.float32), "fp32")
     b_norm = g.const("bn", rng.uniform(-0.2, 0.2, size=(32,)).astype(np.float32), "fp32")
-    o_exp = g.exp(x, out_dtype="fp32")
-    o_sig = g.sigmoid(x, out_dtype="fp32")
-    o_silu = g.silu(x, out_dtype="fp32")
-    o_tanh = g.tanh(x, out_dtype="fp32")
-    o_gelu = g.gelu(x, out_dtype="fp32")
-    o_rms = g.rmsnorm(x, w_norm, eps=1e-5, out_dtype="fp32")
-    o_ln = g.layernorm(x, w_norm, b_norm, eps=1e-5, out_dtype="fp32")
-    o_sm = g.softmax(x, axis=-1, out_dtype="fp32")
-    cos_c = g.const("rc", np.cos(np.linspace(0, 1, 16, dtype=np.float32)).reshape(1, 16), "fp32")
-    sin_c = g.const("rs", np.sin(np.linspace(0, 1, 16, dtype=np.float32)).reshape(1, 16), "fp32")
-    o_rope = g.rope(x, cos_c, sin_c, out_dtype="fp32")
-    # GQA causal SDPA: Hq=4, Hkv=2, S=4, D=16
+    angles = np.linspace(0, 1, 16, dtype=np.float32).reshape(1, 16)
+    cos_c = g.const("rc", np.cos(angles), "fp32")
+    sin_c = g.const("rs", np.sin(angles), "fp32")
+    # Causal GQA attention: 4 query heads, 2 KV heads, 4 positions, head dim 16.
     q = g.input("q", (1, 4, 4, 16), "bf16")
     k = g.input("k", (1, 2, 4, 16), "bf16")
     v = g.input("v", (1, 2, 4, 16), "bf16")
-    o_sdpa = g.sdpa(q, k, v, is_causal=True, out_dtype="fp32")
-    # Non-last-axis reduce
-    o_red0 = g.reduce("sum", x, axis=0, keepdim=False, out_dtype="fp32")
-    g.mark_output(o_exp, o_sig, o_silu, o_tanh, o_gelu, o_rms, o_ln, o_sm, o_rope, o_sdpa, o_red0)
-    assert all(nd.op in CANONICAL_OPS for nd in g.nodes)
+    nodes = {
+        "exp": g.exp(x, out_dtype="fp32"),
+        "sigmoid": g.sigmoid(x, out_dtype="fp32"),
+        "silu": g.silu(x, out_dtype="fp32"),
+        "tanh": g.tanh(x, out_dtype="fp32"),
+        "gelu": g.gelu(x, out_dtype="fp32"),
+        "rmsnorm": g.rmsnorm(x, w_norm, eps=1e-5, out_dtype="fp32"),
+        "layernorm": g.layernorm(x, w_norm, b_norm, eps=1e-5, out_dtype="fp32"),
+        "softmax": g.softmax(x, axis=-1, out_dtype="fp32"),
+        "rope": g.rope(x, cos_c, sin_c, out_dtype="fp32"),
+        "sdpa": g.sdpa(q, k, v, is_causal=True, out_dtype="fp32"),
+        "reduce_axis0": g.reduce("sum", x, axis=0, keepdim=False, out_dtype="fp32"),
+    }
+    g.mark_output(*nodes.values())
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
+    inputs = {
+        "x": rng.standard_normal((2, 32)).astype(np.float32) * 0.8,
+        "q": rng.standard_normal((1, 4, 4, 16)).astype(np.float32) * 0.5,
+        "k": rng.standard_normal((1, 2, 4, 16)).astype(np.float32) * 0.5,
+        "v": rng.standard_normal((1, 2, 4, 16)).astype(np.float32) * 0.5,
+    }
+    outs, res = cg.execute(_backend(), inputs)
+    return {
+        "graph": g,
+        "compiled": cg,
+        "result": res,
+        "inputs": inputs,
+        "outputs": {name: outs[node] for name, node in nodes.items()},
+    }
 
+
+def test_helpers_lower_to_canonical_ops_without_conflicts(helper_run: dict) -> None:
+    assert all(node.op in CANONICAL_OPS for node in helper_run["graph"].nodes)
+    assert helper_run["compiled"].bank_proof.verified
+    assert helper_run["result"].bank_conflicts == 0
+
+
+def _helper_reference(name: str, g: IRGraph, inputs: dict) -> np.ndarray:
+    x = inputs["x"]
+    wn, bn = g.consts["wn"], g.consts["bn"]
+    if name == "exp":
+        return np.exp(x)
+    if name == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-x))
+    if name == "silu":
+        return x / (1.0 + np.exp(-x))
+    if name == "tanh":
+        return np.tanh(x)
+    if name == "gelu":
+        return 0.5 * x * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x**3)))
+    if name == "rmsnorm":
+        return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-5) * wn
+    if name == "layernorm":
+        xc = x - np.mean(x, axis=-1, keepdims=True)
+        return xc / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + 1e-5) * wn + bn
+    if name == "softmax":
+        return _softmax(x)
+    if name == "rope":
+        c0, s0 = g.consts["rc"], g.consts["rs"]
+        lo, hi = x[:, :16], x[:, 16:]
+        return np.concatenate([lo * c0 - hi * s0, hi * c0 + lo * s0], axis=-1)
+    if name == "sdpa":
+        k_rep = np.repeat(inputs["k"], 2, axis=1)
+        v_rep = np.repeat(inputs["v"], 2, axis=1)
+        scores = (inputs["q"] @ np.swapaxes(k_rep, -1, -2)) / math.sqrt(16)
+        scores += _causal_mask((1, 1, 4, 4))
+        return _softmax(scores) @ v_rep
+    if name == "reduce_axis0":
+        return x.sum(axis=0)
+    raise KeyError(name)
+
+
+@pytest.mark.parametrize(
+    ("name", "min_cos"),
+    [
+        ("exp", 0.99999),
+        ("sigmoid", 0.99999),
+        ("silu", 0.99999),
+        ("tanh", 0.99999),
+        ("gelu", 0.99999),
+        ("rmsnorm", 0.99999),
+        ("layernorm", 0.99999),
+        ("softmax", 0.99999),
+        ("rope", 0.99999),
+        ("sdpa", 0.999),
+        ("reduce_axis0", 0.99999),
+    ],
+)
+def test_helper_matches_numpy(helper_run: dict, name: str, min_cos: float) -> None:
+    ref = _helper_reference(name, helper_run["graph"], helper_run["inputs"])
+    assert cosine(helper_run["outputs"][name], ref) > min_cos
+
+
+def _numpy_conv2d(x, w, b, stride, padding, groups):
+    batch, _, height, width = x.shape
+    c_out, c_group, k_h, k_w = w.shape
+    s_h, s_w = stride
+    p_h, p_w = padding
+    xp = np.pad(x, ((0, 0), (0, 0), (p_h, p_h), (p_w, p_w)))
+    h_out = (height + 2 * p_h - k_h) // s_h + 1
+    w_out = (width + 2 * p_w - k_w) // s_w + 1
+    out = np.zeros((batch, c_out, h_out, w_out), dtype=np.float32)
+    out_per_group = c_out // groups
+    for grp in range(groups):
+        in_lo = grp * c_group
+        for oc in range(out_per_group):
+            channel = grp * out_per_group + oc
+            for oy in range(h_out):
+                for ox in range(w_out):
+                    patch = xp[:, in_lo : in_lo + c_group,
+                               oy * s_h : oy * s_h + k_h, ox * s_w : ox * s_w + k_w]
+                    out[:, channel, oy, ox] = np.sum(patch * w[channel], axis=(1, 2, 3))
+    return out + b.reshape(1, c_out, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("c_in", "c_out", "stride", "padding", "groups"),
+    [
+        pytest.param(4, 8, (2, 2), (1, 1), 1, id="strided-padded"),
+        pytest.param(8, 8, (2, 1), (1, 1), 8, id="depthwise"),
+        pytest.param(8, 12, (1, 1), (1, 1), 4, id="grouped"),
+    ],
+)
+def test_conv2d_matches_numpy(c_in, c_out, stride, padding, groups) -> None:
+    rng = np.random.default_rng(12)
+    xin = rng.standard_normal((1, c_in, 6, 6)).astype(np.float32)
+    w = rng.standard_normal((c_out, c_in // groups, 3, 3)).astype(np.float32) * 0.2
+    b = rng.standard_normal((c_out,)).astype(np.float32) * 0.1
+    g = IRGraph("conv2d")
+    x = g.input("x", xin.shape, "bf16")
+    bias = g.const("b", b, "fp32")
+    y = g.conv2d(
+        x, w, bias, stride=stride, padding=padding, groups=groups, fmt="bf16", out_dtype="fp32"
+    )
+    g.mark_output(y)
     cg = compile_graph(g, cfg=RTL_EXACT_CFG)
     assert cg.bank_proof.verified
-    be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-    xin = rng.standard_normal((2, 32)).astype(np.float32) * 0.8
-    qin = rng.standard_normal((1, 4, 4, 16)).astype(np.float32) * 0.5
-    kin = rng.standard_normal((1, 2, 4, 16)).astype(np.float32) * 0.5
-    vin = rng.standard_normal((1, 2, 4, 16)).astype(np.float32) * 0.5
-    outs, res = cg.execute(be, {"x": xin, "q": qin, "k": kin, "v": vin})
+    outs, res = cg.execute(_backend(), {"x": xin})
     assert res.bank_conflicts == 0
-
-    wn, bn = g.consts["wn"], g.consts["bn"]
-    assert _cos(outs[o_exp], np.exp(xin)) > 0.99999
-    assert _cos(outs[o_sig], 1.0 / (1.0 + np.exp(-xin))) > 0.99999
-    assert _cos(outs[o_silu], xin / (1.0 + np.exp(-xin))) > 0.99999
-    assert _cos(outs[o_tanh], np.tanh(xin)) > 0.99999
-    gelu_ref = 0.5 * xin * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (xin + 0.044715 * xin**3)))
-    assert _cos(outs[o_gelu], gelu_ref) > 0.99999
-    rms_ref = xin / np.sqrt(np.mean(xin * xin, axis=-1, keepdims=True) + 1e-5) * wn
-    assert _cos(outs[o_rms], rms_ref) > 0.99999
-    xc = xin - np.mean(xin, axis=-1, keepdims=True)
-    ln_ref = xc / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + 1e-5) * wn + bn
-    assert _cos(outs[o_ln], ln_ref) > 0.99999
-    ex = np.exp(xin - np.max(xin, axis=-1, keepdims=True))
-    assert _cos(outs[o_sm], ex / np.sum(ex, axis=-1, keepdims=True)) > 0.99999
-    c0, s0 = g.consts["rc"], g.consts["rs"]
-    rope_ref = np.concatenate([xin[:, :16] * c0 - xin[:, 16:] * s0, xin[:, 16:] * c0 + xin[:, :16] * s0], axis=-1)
-    assert _cos(outs[o_rope], rope_ref) > 0.99999
-    # SDPA reference
-    k_rep = np.repeat(kin, 2, axis=1)
-    v_rep = np.repeat(vin, 2, axis=1)
-    sc = (qin @ np.swapaxes(k_rep, -1, -2)) / math.sqrt(16)
-    sc += np.triu(np.full((1, 1, 4, 4), -1e9, dtype=np.float32), k=1)
-    pr = np.exp(sc - sc.max(axis=-1, keepdims=True))
-    pr /= pr.sum(axis=-1, keepdims=True)
-    assert _cos(outs[o_sdpa], pr @ v_rep) > 0.999
-    assert _cos(outs[o_red0], xin.sum(axis=0)) > 0.99999
+    ref = _numpy_conv2d(xin, w, b, stride, padding, groups)
+    assert cosine(outs[y], ref) > 0.999
 
 
-def test_conv2d_variants() -> None:
-    rng = np.random.default_rng(12)
-    def np_conv2d(x, w, b, stride=(1, 1), padding=(0, 0), groups=1):
-        B, Cin, H, W = x.shape
-        Cout, Cg, Kh, Kw = w.shape
-        sh, sw, ph, pw = stride[0], stride[1], padding[0], padding[1]
-        xp = np.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
-        Ho, Wo = (H + 2 * ph - Kh) // sh + 1, (W + 2 * pw - Kw) // sw + 1
-        out = np.zeros((B, Cout, Ho, Wo), dtype=np.float32)
-        cog = Cout // groups
-        for g_i in range(groups):
-            for oc in range(cog):
-                for oy in range(Ho):
-                    for ox in range(Wo):
-                        patch = xp[:, g_i * Cg : (g_i + 1) * Cg, oy * sh : oy * sh + Kh, ox * sw : ox * sw + Kw]
-                        out[:, g_i * cog + oc, oy, ox] = np.sum(patch * w[g_i * cog + oc], axis=(1, 2, 3))
-        return out + b.reshape(1, Cout, 1, 1)
-
-    for label, cin, cout, kh, kw, stride, pad, groups in [
-        ("std_strided_pad", 4, 8, 3, 3, (2, 2), (1, 1), 1),
-        ("depthwise", 8, 8, 3, 3, (2, 1), (1, 1), 8),
-        ("grouped", 8, 12, 3, 3, (1, 1), (1, 1), 4),
-    ]:
-        g = IRGraph(label)
-        xin = rng.standard_normal((1, cin, 6, 6)).astype(np.float32)
-        w = rng.standard_normal((cout, cin // groups, kh, kw)).astype(np.float32) * 0.2
-        b = rng.standard_normal((cout,)).astype(np.float32) * 0.1
-        x = g.input("x", xin.shape, "bf16")
-        bc = g.const("b", b, "fp32")
-        y = g.conv2d(x, w, bc, stride=stride, padding=pad, groups=groups, fmt="bf16", out_dtype="fp32")
-        g.mark_output(y)
-        cg = compile_graph(g, cfg=RTL_EXACT_CFG)
-        assert cg.bank_proof.verified
-        be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-        outs, res = cg.execute(be, {"x": xin})
-        assert res.bank_conflicts == 0
-        ref = np_conv2d(xin, w, b, stride=stride, padding=pad, groups=groups)
-        assert _cos(outs[y], ref) > 0.999, f"{label} cos too low"
+def test_3d_causal_sdpa_matches_numpy() -> None:
+    rng = np.random.default_rng(42)
+    g = IRGraph("sdpa_3d")
+    q = g.input("q", (2, 2, 16), "bf16")
+    k = g.input("k", (2, 4, 16), "bf16")
+    v = g.input("v", (2, 4, 16), "bf16")
+    out = g.sdpa(q, k, v, is_causal=True, out_dtype="fp32")
+    g.mark_output(out)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
+    assert cg.bank_proof.verified
+    q_in = rng.standard_normal((2, 2, 16)).astype(np.float32)
+    k_in = rng.standard_normal((2, 4, 16)).astype(np.float32)
+    v_in = rng.standard_normal((2, 4, 16)).astype(np.float32)
+    outs, res = cg.execute(_backend(), {"q": q_in, "k": k_in, "v": v_in})
+    assert res.bank_conflicts == 0
+    scores = (q_in @ np.swapaxes(k_in, -1, -2)) / math.sqrt(16) + _causal_mask((1, 2, 4))
+    assert cosine(outs[out], _softmax(scores) @ v_in) > 0.999
 
 
-def test_belady_spilling_and_large_k_n_tiling() -> None:
-    # 1. Force real Belady MIN spilling under tight 32 KB SRAM (4 KB / bank)
-    tight_cfg = TileConfig(name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
+# ---------------------------------------------------------------------------
+# SRAM allocation, spilling, and tiling
+# ---------------------------------------------------------------------------
+
+
+def test_belady_spills_and_reloads_under_tight_sram() -> None:
     rng = np.random.default_rng(13)
     g = IRGraph("belady_diamond")
     x = g.input("x", (4, 256), "fp32")  # 4 KB
-    # Create 6 simultaneous live 4 KB branches exceeding 20 KB activation SRAM -> MUST spill!
+    # Six 4 KB branches live at once do not fit in 20 KB of activation SRAM.
     branches = []
     for i in range(6):
         c = g.const(f"c{i}", rng.uniform(0.5, 1.5, size=(1, 256)).astype(np.float32), "fp32")
         branches.append(g.alu("mul", x, c, out_dtype="fp32"))
     acc = branches[0]
-    for br in branches[1:]:
-        acc = g.alu("add", acc, br, out_dtype="fp32")
+    for branch in branches[1:]:
+        acc = g.alu("add", acc, branch, out_dtype="fp32")
     g.mark_output(acc)
-    cg = compile_graph(g, cfg=tight_cfg)
-    assert cg.bank_proof.verified and cg.stats()["spills"] > 0 and cg.stats()["reloads"] > 0
-    be = SimBackend(dram_mb=8, cfg=tight_cfg)
+    cg = compile_graph(g, cfg=TIGHT_CFG)
+    assert cg.bank_proof.verified
+    assert cg.stats()["spills"] > 0
+    assert cg.stats()["reloads"] > 0
     xin = rng.standard_normal((4, 256)).astype(np.float32)
-    outs, res = cg.execute(be, {"x": xin})
+    outs, res = cg.execute(_backend(TIGHT_CFG), {"x": xin})
     assert res.bank_conflicts == 0
     ref = sum(xin * g.consts[f"c{i}"] for i in range(6))
-    assert _cos(outs[acc], ref) > 0.99999
-
-    # 2. Large K > 4095 (K=4224) + N-tiling linear with double-buffered weight overlap!
-    g2 = IRGraph("large_kn_linear")
-    x2 = g2.input("x", (2, 4224), "bf16")
-    w2 = g2.weight("w", rng.standard_normal((256, 4224)).astype(np.float32) * 0.05, fmt="mx8")
-    y2 = g2.linear(x2, w2, fmt="mx8", out_dtype="fp32")
-    g2.mark_output(y2)
-    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG)
-    assert cg2.bank_proof.verified and cg2.bank_proof.overlap_pairs > 0
-    be2 = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
-    x2_in = rng.standard_normal((2, 4224)).astype(np.float32)
-    outs2, res2 = cg2.execute(be2, {"x": x2_in})
-    assert res2.bank_conflicts == 0 and res2.overlap_cycles > 0
-    assert _cos(outs2[y2], x2_in @ g2.weights["w"].T) > 0.999
+    assert cosine(outs[acc], ref) > 0.99999
 
 
-def test_gather_stateful_and_resident_cache() -> None:
-    rng = np.random.default_rng(14)
-    g = IRGraph("gather_state")
-    tbl = g.weight("emb", rng.standard_normal((32, 16)).astype(np.float32), fmt="bf16", dtype="bf16")
-    idx = g.input("idx", (4,), "u32")
-    st = g.state("acc", np.zeros((4, 16), dtype=np.float32), dtype="fp32")
-    old_view = g.view(st, (4, 16))
-    emb = g.gather(tbl, idx)
-    nxt = g.alu("add", st, emb, out_dtype="fp32")
-    g.update_state(st, nxt)
-    g.mark_output(old_view, nxt)
-
-    cg = compile_graph(g, cfg=RTL_EXACT_CFG, dram_base=0)
+def test_linear_with_k_over_4095_tiles_and_overlaps_weights() -> None:
+    rng = np.random.default_rng(13)
+    g = IRGraph("large_kn_linear")
+    x = g.input("x", (2, 4224), "bf16")
+    w = g.weight("w", rng.standard_normal((256, 4224)).astype(np.float32) * 0.05, fmt="mx8")
+    y = g.linear(x, w, fmt="mx8", out_dtype="fp32")
+    g.mark_output(y)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
     assert cg.bank_proof.verified
-    be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-
-    # OOB gather index must fail BEFORE DRAM execution!
-    _expect_exc(IndexError, lambda: cg.execute(be, {"idx": np.array([0, 1, 32, 3], dtype=np.int64)}))
-    _expect_exc(IndexError, lambda: cg.execute(be, {"idx": np.array([-1, 1, 2, 3], dtype=np.int64)}))
-
-    # Multi-step stateful execution + verify old_view wasn't clobbered by update_state!
-    i0 = np.array([1, 5, 9, 13], dtype=np.uint32)
-    i1 = np.array([2, 6, 10, 14], dtype=np.uint32)
-    o0, r0 = cg.execute(be, {"idx": i0})
-    assert r0.bank_conflicts == 0
-    assert np.allclose(o0[old_view], 0.0, atol=1e-6)
-    e0 = g.weights["emb"][i0]
-    assert _cos(o0[nxt], e0) > 0.9999
-    o1, r1 = cg.execute(be, {"idx": i1})
-    assert r1.bank_conflicts == 0
-    assert _cos(o1[old_view], e0) > 0.9999
-    assert _cos(o1[nxt], e0 + g.weights["emb"][i1]) > 0.9999
-
-    # Non-overlapping resident cache: load second graph at higher dram_base, first stays resident!
-    g2 = IRGraph("peer")
-    px = g2.input("x", (1, 16), "bf16")
-    py = g2.alu("neg", px)
-    g2.mark_output(py)
-    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=((cg.dram_used + 63) // 64) * 64)
-    assert cg2.load_into(be) is True
-    assert cg.load_into(be) is False  # STILL resident (non-overlapping)!
-    assert cg2.load_into(be) is False
-    # External write_dram invalidates cache safely
-    be.write_dram(cg2.dram_used, b"\x00" * 64)
-    assert cg2.load_into(be) is True
+    assert cg.bank_proof.overlap_pairs > 0
+    xin = rng.standard_normal((2, 4224)).astype(np.float32)
+    outs, res = cg.execute(_backend(dram_mb=16), {"x": xin})
+    assert res.bank_conflicts == 0
+    assert res.overlap_cycles > 0
+    assert cosine(outs[y], xin @ g.weights["w"].T) > 0.999
 
 
-def test_kernel_edsl_and_negative_bank_proof() -> None:
-    # 1. Overlapped double-buffered MX4 SwiGLU kernel with @velta.kernel
-    @kernel
-    def mx4_swiglu_kernel(k, m=4, h=128, inter=128):
-        x_a = k.arg("x", (m, h), "bf16")
-        wg_a = k.arg("wg", (inter, h), "bf16", fmt="mx4")
-        wu_a = k.arg("wu", (inter, h), "bf16", fmt="mx4")
-        wd_a = k.arg("wd", (h, inter), "bf16", fmt="mx4")
-        c_a = k.arg("consts", (4,), "fp32")  # [log2e, 1.0, -126.0, 126.0]
-        y_a = k.arg("y", (m, h), "bf16", is_output=True)
-        sx = k.sram((m, h), bank=0)
-        sc = k.sram((4,), bank=0, dtype="fp32")
-        sg = k.sram((m, inter), bank=1, dtype="fp32")
-        su = k.sram((m, inter), bank=2, dtype="bf16")
-        st = k.sram((m, inter), bank=3, dtype="fp32")
-        sb = k.sram((m, inter), bank=6, dtype="bf16")
-        sy = k.sram((m, h), bank=7, dtype="bf16")
-        wp = k.sram(wg_a.nbytes, bank=4)
-        wq = k.sram(wu_a.nbytes, bank=5)
-        k.load(sx, x_a, slot=0)
-        k.load(sc, c_a, slot=0)
-        k.load(wp, wg_a, slot=0)
-        k.wait_dma(1 << 0)
-        # Overlap loading wu (bank 5) with gate GEMM (bank 4)!
-        k.load(wq, wu_a, slot=1)
-        k.gemm(sg, sx, wp, m, inter, h, fmt="mx4", out_fp32=True)
-        k.wait_comp()
-        k.wait_dma(1 << 1)
-        # Overlap loading wd (bank 4) with up GEMM (bank 5) + SiLU!
-        k.load(wp, wd_a, slot=0)
-        k.gemm(su, sx, wq, m, inter, h, fmt="mx4")
-        k.neg(st, sg, rows=m, cols=inter)
-        k.mul(st, st, sc, rows=m, cols=inter, bcast="scalar")
-        k.exp2(st, st, rows=m, cols=inter)
-        k.add(st, st, sc.offset(4), rows=m, cols=inter, bcast="scalar")
-        k.recip(st, st, rows=m, cols=inter)
-        k.mul(st, sg, st, rows=m, cols=inter)
-        k.mul(sb, st, su, rows=m, cols=inter)
-        k.wait_dma(1 << 0)
-        k.gemm(sy, sb, wp, m, h, inter, fmt="mx4")
-        k.wait_comp()
-        k.store(sy, y_a, slot=0)
-        k.wait_dma(1 << 0)
-
-    ck = mx4_swiglu_kernel()
-    assert ck.bank_proof.verified and ck.bank_proof.conflicts == 0 and ck.bank_proof.overlap_pairs >= 2
-    be = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-    rng = np.random.default_rng(15)
-    x = rng.standard_normal((4, 128)).astype(np.float32)
-    wg = rng.standard_normal((128, 128)).astype(np.float32) * 0.1
-    wu = rng.standard_normal((128, 128)).astype(np.float32) * 0.1
-    wd = rng.standard_normal((128, 128)).astype(np.float32) * 0.1
-    consts = np.array([1.0 / math.log(2.0), 1.0, -126.0, 126.0], dtype=np.float32)
-    outs, res = ck.run(be, x=x, wg=quantize(wg, "mx4"), wu=quantize(wu, "mx4"), wd=quantize(wd, "mx4"), consts=consts)
-    assert res.bank_conflicts == 0 and res.overlap_cycles > 0
-    g0 = x @ wg.T
-    ref = ((g0 / (1.0 + np.exp(-g0))) * (x @ wu.T)) @ wd.T
-    qg0 = x @ dequantize(quantize(wg, "mx4")).T
-    qref = ((qg0 / (1.0 + np.exp(-qg0))) * (x @ dequantize(quantize(wu, "mx4")).T)) @ dequantize(quantize(wd, "mx4")).T
-    assert _cos(outs["y"], qref) > 0.999 and _cos(outs["y"], ref) > 0.98
-
-    # 2. Loop kernel test
-    @kernel
-    def loop_add_kernel(k):
-        xa = k.arg("x", (1, 16), "fp32")
-        ya = k.arg("y", (1, 16), "fp32", is_output=True)
-        sx = k.sram((1, 16), bank=0, dtype="fp32")
-        k.load(sx, xa, slot=0)
-        k.wait_dma(1 << 0)
-        with k.loop(3):
-            k.add(sx, sx, sx, rows=1, cols=16)
-        k.wait_comp()
-        k.store(sx, ya, slot=0)
-        k.wait_dma(1 << 0)
-
-    lk = loop_add_kernel()
-    assert lk.bank_proof.verified
-    v = np.arange(1, 17, dtype=np.float32).reshape(1, 16)
-    lout, lres = lk.run(be, x=v)
-    assert lres.bank_conflicts == 0 and np.allclose(lout["y"], v * 8.0)
-
-    # 3. Negative test: intentional same-bank DMA + GEMM conflict MUST fail static verification!
-    bad_prog = [
-        dma_load(0, 0, 1024, slot=0),
-        gemm(0, 0, 2048, 4, 32, 32, GemmFmt.BF16),  # Same bank 0 while DMA slot 0 still active!
-        halt(),
-    ]
-    bad_proof = verify_zero_bank_conflicts(bad_prog, RTL_EXACT_CFG)
-    assert not bad_proof.verified and bad_proof.conflicts >= 1
-
-
-def test_smollm_135m_layer_weights_compiled() -> None:
-    path = resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True)
-    if path is None:
-        return
-    st = SafetensorsStore.open(path)
-    p = "model.layers.0."
-    w_n1 = st.load(p + "input_layernorm.weight")
-    w_n2 = st.load(p + "post_attention_layernorm.weight")
-    wq, wk, wv, wo = (st.load(p + f"self_attn.{k}_proj.weight") for k in ("q", "k", "v", "o"))
-    wg, wu, wd = (st.load(p + f"mlp.{k}_proj.weight") for k in ("gate", "up", "down"))
-    h, hq, hkv, hd = 576, 9, 3, 64
-    xin = st.load("model.embed_tokens.weight")[[1, 504, 198, 281]][None, :, :].astype(np.float32)
-
-    # NumPy FP32 golden reference for full SmolLM-135M Transformer layer 0
-    def rms(a, w):
-        return a / np.sqrt(np.mean(a * a, axis=-1, keepdims=True) + 1e-5) * w
-
-    h1 = rms(xin, w_n1)
-    q_r = (h1 @ wq.T).reshape(1, 4, hq, hd).transpose(0, 2, 1, 3)
-    k_r = np.repeat((h1 @ wk.T).reshape(1, 4, hkv, hd).transpose(0, 2, 1, 3), hq // hkv, axis=1)
-    v_r = np.repeat((h1 @ wv.T).reshape(1, 4, hkv, hd).transpose(0, 2, 1, 3), hq // hkv, axis=1)
-    sc = (q_r @ np.swapaxes(k_r, -1, -2)) / math.sqrt(hd) + np.triu(np.full((1, 1, 4, 4), -1e9, dtype=np.float32), k=1)
-    pr = np.exp(sc - sc.max(axis=-1, keepdims=True))
-    pr /= pr.sum(axis=-1, keepdims=True)
-    ao = (pr @ v_r).transpose(0, 2, 1, 3).reshape(1, 4, h) @ wo.T
-    res1 = xin + ao
-    h2 = rms(res1, w_n2)
-    g0 = h2 @ wg.T
-    ref = res1 + ((g0 / (1.0 + np.exp(-g0))) * (h2 @ wu.T)) @ wd.T
-
-    for label, fmt, ov, min_cos in (
-        ("mx8", "mx8", None, 0.999),
-        ("mx4_mixed", "mx4", {"wo": "mx8", "wd": "mx8"}, 0.99),
-        ("mx4_pure", "mx4", None, 0.985),
-    ):
-        g = IRGraph(f"smollm_layer0_{label}")
-        x = g.input("x", xin.shape, "bf16")
-        x1 = g.rmsnorm(x, g.const("n1", w_n1, "fp32"), eps=1e-5, out_dtype="bf16")
-        q = g.permute(g.view(g.linear(x1, g.weight("wq", wq, fmt)), (1, 4, hq, hd)), (0, 2, 1, 3))
-        k = g.permute(g.view(g.linear(x1, g.weight("wk", wk, fmt)), (1, 4, hkv, hd)), (0, 2, 1, 3))
-        v = g.permute(g.view(g.linear(x1, g.weight("wv", wv, fmt)), (1, 4, hkv, hd)), (0, 2, 1, 3))
-        att = g.view(g.permute(g.sdpa(q, k, v, is_causal=True, out_dtype="bf16"), (0, 2, 1, 3)), (1, 4, h))
-        r1 = g.alu("add", x, g.linear(att, g.weight("wo", wo, fmt)), out_dtype="bf16")
-        x2 = g.rmsnorm(r1, g.const("n2", w_n2, "fp32"), eps=1e-5, out_dtype="bf16")
-        mlp = g.swiglu(x2, g.weight("wg", wg, fmt), g.weight("wu", wu, fmt), g.weight("wd", wd, fmt), fmt=fmt)
-        out = g.alu("add", r1, mlp, out_dtype="fp32")
-        g.mark_output(out)
-        cg = compile_graph(g, cfg=RTL_EXACT_CFG, fmt_overrides=ov)
-        assert cg.bank_proof.verified and cg.bank_proof.conflicts == 0
-        be = SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG)
-        outs, res = cg.execute(be, {"x": xin})
-        assert res.bank_conflicts == 0 and res.overlap_cycles > 0
-        c = _cos(outs[out], ref)
-        assert c > min_cos, f"SmolLM {label} cos={c:.6f} <= {min_cos}"
-
-
-
-def test_adversarial_p0_p1_p2_compiler_regressions() -> None:
-    from velta.isa import loop
-    from velta.kernel import KernelBuilder
-
+def test_dram_streamed_alu_and_reduce_under_tight_sram() -> None:
+    # Mixed BF16 and FP32 sizes in a wide ALU, a swapped-operand SUB, and a reduce.
     rng = np.random.default_rng(42)
+    g = IRGraph("tight_alu_reduce")
+    a = g.input("a", (16, 512), "bf16")  # 16 KB, too big to stay resident
+    b = g.input("b", (1, 512), "bf16")
+    y_add = g.alu("add", a, b, out_dtype="fp32")
+    y_sub = g.alu("sub", g.scalar(2.0, "bf16"), a, out_dtype="fp32")
+    y_sum = g.reduce("sum", a, axis=-1, keepdim=False, out_dtype="fp32")
+    g.mark_output(y_add, y_sub, y_sum)
+    cg = compile_graph(g, cfg=TIGHT_CFG)
+    assert cg.bank_proof.verified
+    a_in = rng.standard_normal((16, 512)).astype(np.float32)
+    b_in = rng.standard_normal((1, 512)).astype(np.float32)
+    outs, res = cg.execute(_backend(TIGHT_CFG, dram_mb=16), {"a": a_in, "b": b_in})
+    assert res.bank_conflicts == 0
+    assert cosine(outs[y_add], a_in + b_in) > 0.9999
+    assert cosine(outs[y_sub], 2.0 - a_in) > 0.9999
+    assert cosine(outs[y_sum], a_in.sum(axis=-1)) > 0.9999
 
-    # [P0-1] Dirty SRAM table & dirty SRAM indices feeding gather must stay live and flush cleanly
-    g1 = IRGraph("p0_1_dirty_gather")
-    t_in = g1.input("t", (8, 16), "fp32")
-    i_in = g1.input("idx", (6,), "u32")
-    tbl = g1.alu("add", t_in, g1.scalar(1.5, "fp32"), out_dtype="fp32")
-    idx_sl = g1.slice(i_in, 0, 1, 5)
-    out1 = g1.gather(tbl, idx_sl)
-    g1.mark_output(out1)
-    cg1 = compile_graph(g1, cfg=RTL_EXACT_CFG)
-    assert cg1.bank_proof.verified
-    be = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
-    t_arr = rng.standard_normal((8, 16)).astype(np.float32)
-    i_arr = np.array([7, 2, 5, 0, 3, 6], dtype=np.uint32)
-    o1, r1 = cg1.execute(be, {"t": t_arr, "idx": i_arr})
-    assert r1.bank_conflicts == 0 and np.allclose(o1[out1], (t_arr + 1.5)[i_arr[1:5]], atol=1e-5)
 
-    # [P0-2] Tight 32 KB SRAM: asymmetric BF16/FP32 sizes in wide ALU, sub_swap, and reduce
-    tight = TileConfig(name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
-    g2 = IRGraph("p0_2_tight_alu_red")
-    a2 = g2.input("a", (16, 512), "bf16")  # 16 KB > max_res -> DRAM-streamed
-    b2 = g2.input("b", (1, 512), "bf16")
-    y2_add = g2.alu("add", a2, b2, out_dtype="fp32")
-    y2_sub = g2.alu("sub", g2.scalar(2.0, "bf16"), a2, out_dtype="fp32")
-    y2_red = g2.reduce("sum", a2, axis=-1, keepdim=False, out_dtype="fp32")
-    g2.mark_output(y2_add, y2_sub, y2_red)
-    cg2 = compile_graph(g2, cfg=tight)
-    assert cg2.bank_proof.verified
-    be_t = SimBackend(dram_mb=16, cfg=tight)
-    a2_np = rng.standard_normal((16, 512)).astype(np.float32)
-    b2_np = rng.standard_normal((1, 512)).astype(np.float32)
-    o2, r2 = cg2.execute(be_t, {"a": a2_np, "b": b2_np})
-    assert r2.bank_conflicts == 0
-    assert _cos(o2[y2_add], a2_np + b2_np) > 0.9999
-    assert _cos(o2[y2_sub], 2.0 - a2_np) > 0.9999
-    assert _cos(o2[y2_red], a2_np.sum(axis=-1)) > 0.9999
+def test_fp32_inputs_tile_under_tight_sram() -> None:
+    # An FP32-input linear, and a K=1, N=512 GEMM with an FP32 B operand.
+    rng = np.random.default_rng(42)
+    g = IRGraph("tight_fp32")
+    x = g.input("x", (2, 512), "fp32")
+    w = g.weight("w", rng.standard_normal((64, 512)).astype(np.float32) * 0.1, fmt="mx8")
+    y_lin = g.linear(x, w, fmt="mx8", out_dtype="fp32")
+    ga = g.input("ga", (2, 1), "bf16")
+    gb = g.input("gb", (1, 512), "fp32")
+    y_gemm = g.gemm(ga, gb, transpose_b=False, out_dtype="fp32")
+    g.mark_output(y_lin, y_gemm)
+    cg = compile_graph(g, cfg=TIGHT_CFG)
+    assert cg.bank_proof.verified
+    x_in = rng.standard_normal((2, 512)).astype(np.float32)
+    ga_in = rng.standard_normal((2, 1)).astype(np.float32)
+    gb_in = rng.standard_normal((1, 512)).astype(np.float32)
+    inputs = {"x": x_in, "ga": ga_in, "gb": gb_in}
+    outs, res = cg.execute(_backend(TIGHT_CFG, dram_mb=16), inputs)
+    assert res.bank_conflicts == 0
+    assert cosine(outs[y_lin], x_in @ g.weights["w"].T) > 0.999
+    assert cosine(outs[y_gemm], ga_in @ gb_in) > 0.999
 
-    # [P0-3] State-swap WAR hazard when states are DRAM-resident (oversized for tight 32KB SRAM)
-    g3 = IRGraph("p0_3_state_swap")
+
+def test_32bit_values_copy_bit_exactly_through_shape_ops() -> None:
+    # u32 and fp32 bit patterns, including 0x3F807F81 and 32641..32703, through
+    # DRAM/SRAM copies, slice, permute, and cat.
+    g = IRGraph("bitexact_32b")
+    u = g.input("u", (2, 4), "u32")
+    u_cat = g.cat([g.slice(g.permute(u, (1, 0)), 0, 1, 3)] * 2, axis=1)
+    f = g.input("f", (16, 256), "fp32")  # DRAM-streamed under TIGHT_CFG
+    f_slice = g.slice(f, 1, 10, 20)
+    g.mark_output(u_cat, f_slice)
+    cg = compile_graph(g, cfg=TIGHT_CFG)
+    assert cg.bank_proof.verified
+    u_vals = np.array(
+        [[0x3F807F81, 32641, 32655, 32703], [0x7F800001, 0, 123456789, 0xFFFFFFFF]],
+        dtype=np.uint32,
+    )
+    f_bits = np.full(16 * 256, 0x3F807F81, dtype=np.uint32)
+    f_vals = f_bits.view(np.float32).reshape(16, 256)
+    outs, res = cg.execute(_backend(TIGHT_CFG, dram_mb=16), {"u": u_vals, "f": f_vals})
+    assert res.bank_conflicts == 0
+    u_ref = np.concatenate([u_vals.T[1:3], u_vals.T[1:3]], axis=1)
+    assert np.array_equal(outs[u_cat], u_ref)
+    assert np.array_equal(outs[f_slice].view(np.uint32), f_vals[:, 10:20].view(np.uint32))
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
+
+def test_state_swap_through_dram_has_no_war_hazard() -> None:
+    g = IRGraph("state_swap")
     s0_init = np.arange(4096, dtype=np.float32).reshape(16, 256)
     s1_init = (np.arange(4096, dtype=np.float32) + 10000.0).reshape(16, 256)
-    s0 = g3.state("s0", s0_init, "fp32")
-    s1 = g3.state("s1", s1_init, "fp32")
-    g3.update_state(s0, s1)
-    g3.update_state(s1, s0)
-    g3.mark_output(s0, s1)
-    cg3 = compile_graph(g3, cfg=tight)
-    assert cg3.bank_proof.verified
-    o3, r3 = cg3.execute(be_t, {})
-    assert r3.bank_conflicts == 0
-    assert np.array_equal(o3[s0], s0_init) and np.array_equal(o3[s1], s1_init)
-    st3 = cg3.read_states(be_t)
-    assert np.array_equal(st3["s0"], s1_init) and np.array_equal(st3["s1"], s0_init)
+    s0 = g.state("s0", s0_init, "fp32")
+    s1 = g.state("s1", s1_init, "fp32")
+    g.update_state(s0, s1)
+    g.update_state(s1, s0)
+    g.mark_output(s0, s1)
+    cg = compile_graph(g, cfg=TIGHT_CFG)  # states too big for SRAM, so they live in DRAM
+    assert cg.bank_proof.verified
+    backend = _backend(TIGHT_CFG, dram_mb=16)
+    outs, res = cg.execute(backend, {})
+    assert res.bank_conflicts == 0
+    assert np.array_equal(outs[s0], s0_init)
+    assert np.array_equal(outs[s1], s1_init)
+    states = cg.read_states(backend)
+    assert np.array_equal(states["s0"], s1_init)
+    assert np.array_equal(states["s1"], s0_init)
 
-    # [P0-4] Bit-exact 32-bit u32 & fp32 through DRAM/SRAM copy, slice, permute, cat (incl. 0x3F807F81 & 32641..32703)
-    g4 = IRGraph("p0_4_bitexact_32b")
-    u_in = g4.input("u", (2, 4), "u32")
-    u_p = g4.permute(u_in, (1, 0))
-    u_s = g4.slice(u_p, 0, 1, 3)
-    u_c = g4.cat([u_s, u_s], axis=1)
-    f_in = g4.input("f", (16, 256), "fp32")  # DRAM-streamed on tight 32 KB SRAM
-    f_s = g4.slice(f_in, 1, 10, 20)
-    g4.mark_output(u_c, f_s)
-    cg4 = compile_graph(g4, cfg=tight)
-    assert cg4.bank_proof.verified
-    u_vals = np.array([[0x3F807F81, 32641, 32655, 32703], [0x7F800001, 0, 123456789, 0xFFFFFFFF]], dtype=np.uint32)
-    f_vals = np.frombuffer(np.full(16 * 256, 0x3F807F81, dtype=np.uint32).tobytes(), dtype=np.float32).reshape(16, 256)
-    o4, r4 = cg4.execute(be_t, {"u": u_vals, "f": f_vals})
-    assert r4.bank_conflicts == 0
-    u_ref = np.concatenate([u_vals.T[1:3], u_vals.T[1:3]], axis=1)
-    assert np.array_equal(o4[u_c], u_ref)
-    assert np.array_equal(o4[f_s].view(np.uint32), f_vals[:, 10:20].view(np.uint32))
 
-    # [P1-5] Tight SRAM FP32-input linear + K=1 N=512 FP32-B gemm
-    g5 = IRGraph("p1_5_fp32_tile")
-    x5 = g5.input("x", (2, 512), "fp32")
-    w5 = g5.weight("w", rng.standard_normal((64, 512)).astype(np.float32) * 0.1, fmt="mx8")
-    y5_lin = g5.linear(x5, w5, fmt="mx8", out_dtype="fp32")
-    ga5 = g5.input("ga", (2, 1), "bf16")
-    gb5 = g5.input("gb", (1, 512), "fp32")
-    y5_gemm = g5.gemm(ga5, gb5, transpose_b=False, out_dtype="fp32")
-    g5.mark_output(y5_lin, y5_gemm)
-    cg5 = compile_graph(g5, cfg=tight)
-    assert cg5.bank_proof.verified
-    x5_np, ga5_np, gb5_np = rng.standard_normal((2, 512)).astype(np.float32), rng.standard_normal((2, 1)).astype(np.float32), rng.standard_normal((1, 512)).astype(np.float32)
-    o5, r5 = cg5.execute(be_t, {"x": x5_np, "ga": ga5_np, "gb": gb5_np})
-    assert r5.bank_conflicts == 0
-    assert _cos(o5[y5_lin], x5_np @ g5.weights["w"].T) > 0.999
-    assert _cos(o5[y5_gemm], ga5_np @ gb5_np) > 0.999
+@pytest.fixture
+def accumulator_graph():
+    g = IRGraph("state_preserve")
+    x = g.input("x", (1, 8), "fp32")
+    state = g.state("s", np.zeros((1, 8), dtype=np.float32), "fp32")
+    nxt = g.alu("add", state, x, out_dtype="fp32")
+    g.update_state(state, nxt)
+    g.mark_output(nxt)
+    return compile_graph(g, cfg=RTL_EXACT_CFG)
 
-    # [P1-6] Gather bounds through view() and slice() aliases (both const and input)
-    g6c = IRGraph("p1_6_const_view")
-    t6 = g6c.weight("t", np.zeros((4, 8), dtype=np.float32), fmt="bf16")
-    ci6 = g6c.const("ci", np.array([[0, 4]], dtype=np.uint32), "u32")
-    g6c.mark_output(g6c.gather(t6, g6c.view(ci6, (2,))))
-    _expect_exc(IndexError, lambda: compile_graph(g6c, cfg=RTL_EXACT_CFG))
 
-    g6i = IRGraph("p1_6_input_view")
-    t6i = g6i.weight("t", np.ones((4, 8), dtype=np.float32), fmt="bf16")
-    ii6 = g6i.input("idx", (2, 2), "u32")
-    g6i.mark_output(g6i.gather(t6i, g6i.slice(g6i.view(ii6, (4,)), 0, 0, 2)))
-    cg6i = compile_graph(g6i, cfg=RTL_EXACT_CFG)
-    _expect_exc(IndexError, lambda: cg6i.execute(be, {"idx": np.array([[0, 1], [2, 9]], dtype=np.uint32)}))
+def test_invalid_input_does_not_clobber_state(accumulator_graph) -> None:
+    backend = _backend()
+    accumulator_graph.execute(backend, {"x": np.ones((1, 8), dtype=np.float32)})
+    with pytest.raises(ValueError):
+        accumulator_graph.execute(backend, {"x": np.ones((2, 4), dtype=np.float32)})
+    assert np.allclose(accumulator_graph.read_states(backend)["s"], 1.0)
 
-    # [P1-7] Static verifier rejects empty program, missing HALT, forward LOOP, and >4 nested loops
-    assert not verify_zero_bank_conflicts([], RTL_EXACT_CFG).verified
-    assert not verify_zero_bank_conflicts([dma_load(0, 0, 64, slot=0)], RTL_EXACT_CFG).verified
-    assert not verify_zero_bank_conflicts([loop(1, 2), halt()], RTL_EXACT_CFG).verified
-    deep = [dma_load(0, 0, 0, slot=0), loop(0, 2), loop(0, 2), loop(0, 2), loop(0, 2), loop(0, 2), halt()]
-    assert not verify_zero_bank_conflicts(deep, RTL_EXACT_CFG).verified
 
-    # [P1-8] Invalid execute input must NOT clobber persistent state; unknown write_states raises KeyError
-    g8 = IRGraph("p1_8_state_preserve")
-    x8 = g8.input("x", (1, 8), "fp32")
-    st8 = g8.state("s", np.zeros((1, 8), dtype=np.float32), "fp32")
-    n8 = g8.alu("add", st8, x8, out_dtype="fp32")
-    g8.update_state(st8, n8)
-    g8.mark_output(n8)
-    cg8 = compile_graph(g8, cfg=RTL_EXACT_CFG)
-    be8 = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-    cg8.execute(be8, {"x": np.ones((1, 8), dtype=np.float32)})
-    _expect_exc(ValueError, lambda: cg8.execute(be8, {"x": np.ones((2, 4), dtype=np.float32)}))
-    assert np.allclose(cg8.read_states(be8)["s"], 1.0)
-    _expect_exc(KeyError, lambda: cg8.write_states(be8, {"nope": np.zeros((1, 8))}))
+def test_write_states_rejects_unknown_name(accumulator_graph) -> None:
+    with pytest.raises(KeyError):
+        accumulator_graph.write_states(_backend(), {"nope": np.zeros((1, 8))})
 
-    # [P1-9] 3D causal SDPA + [P2-13] IR guards + [P2-14] KernelBuilder guards
-    g9 = IRGraph("p1_9_3d_sdpa")
-    q9 = g9.input("q", (2, 2, 16), "bf16")
-    k9 = g9.input("k", (2, 4, 16), "bf16")
-    v9 = g9.input("v", (2, 4, 16), "bf16")
-    o9 = g9.sdpa(q9, k9, v9, is_causal=True, out_dtype="fp32")
-    g9.mark_output(o9)
-    cg9 = compile_graph(g9, cfg=RTL_EXACT_CFG)
-    assert cg9.bank_proof.verified
-    q9n, k9n, v9n = rng.standard_normal((2, 2, 16)).astype(np.float32), rng.standard_normal((2, 4, 16)).astype(np.float32), rng.standard_normal((2, 4, 16)).astype(np.float32)
-    o9_out, r9 = cg9.execute(be8, {"q": q9n, "k": k9n, "v": v9n})
-    assert r9.bank_conflicts == 0
-    sc9 = (q9n @ np.swapaxes(k9n, -1, -2)) / math.sqrt(16) + np.triu(np.full((1, 2, 4), -1e9, dtype=np.float32), k=1)
-    pr9 = np.exp(sc9 - sc9.max(axis=-1, keepdims=True))
-    pr9 /= pr9.sum(axis=-1, keepdims=True)
-    assert _cos(o9_out[o9], pr9 @ v9n) > 0.999
 
-    _expect_exc(ValueError, lambda: g9.alu("neg", q9, out_dtype="u32"))
-    _expect_exc(ValueError, lambda: g9.permute(q9, (0, 1, 5)))
-    _expect_exc(ValueError, lambda: g9.conv2d(g9.input("img", (1, 2, 4, 4)), np.zeros((2, 2, 3, 3), dtype=np.float32), stride=(0, 1)))
-    kb = KernelBuilder(RTL_EXACT_CFG)
-    _expect_exc(ValueError, lambda: kb.arg("bad", (4,), dtype="int8"))
-    _expect_exc(ValueError, lambda: kb.sram(0, bank=0))
-    _expect_exc(MemoryError, lambda: kb.sram(RTL_EXACT_CFG.sram_bank_bytes + 64, bank=0))
-    assert kb._bank_cursor[0] == 0  # cursor not mutated on failed OOB alloc!
+# ---------------------------------------------------------------------------
+# Gather, stateful accumulation, and resident programs
+# ---------------------------------------------------------------------------
 
-TESTS = [
-    test_ir_10_ops_and_multi_format_weights,
-    test_composable_helpers_accuracy,
-    test_conv2d_variants,
-    test_belady_spilling_and_large_k_n_tiling,
-    test_gather_stateful_and_resident_cache,
-    test_kernel_edsl_and_negative_bank_proof,
-    test_smollm_135m_layer_weights_compiled,
-    test_adversarial_p0_p1_p2_compiler_regressions,
-]
+
+@pytest.fixture
+def gather_state_graph():
+    """emb[idx] added into a running state; outputs the old state and the new one."""
+    rng = np.random.default_rng(14)
+    g = IRGraph("gather_state")
+    table = g.weight("emb", rng.standard_normal((32, 16)).astype(np.float32), fmt="bf16",
+                     dtype="bf16")
+    idx = g.input("idx", (4,), "u32")
+    state = g.state("acc", np.zeros((4, 16), dtype=np.float32), dtype="fp32")
+    old_view = g.view(state, (4, 16))
+    nxt = g.alu("add", state, g.gather(table, idx), out_dtype="fp32")
+    g.update_state(state, nxt)
+    g.mark_output(old_view, nxt)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG, dram_base=0)
+    assert cg.bank_proof.verified
+    return g, cg, old_view, nxt
+
+
+@pytest.mark.parametrize(
+    "bad_idx", [[0, 1, 32, 3], [-1, 1, 2, 3]], ids=["past-table-end", "negative"]
+)
+def test_gather_index_checked_before_execution(gather_state_graph, bad_idx) -> None:
+    _, cg, _, _ = gather_state_graph
+    with pytest.raises(IndexError):
+        cg.execute(_backend(), {"idx": np.array(bad_idx, dtype=np.int64)})
+
+
+def test_stateful_gather_accumulates_and_keeps_old_view(gather_state_graph) -> None:
+    g, cg, old_view, nxt = gather_state_graph
+    backend = _backend()
+    i0 = np.array([1, 5, 9, 13], dtype=np.uint32)
+    i1 = np.array([2, 6, 10, 14], dtype=np.uint32)
+    emb = g.weights["emb"]
+    o0, r0 = cg.execute(backend, {"idx": i0})
+    assert r0.bank_conflicts == 0
+    assert np.allclose(o0[old_view], 0.0, atol=1e-6)
+    assert cosine(o0[nxt], emb[i0]) > 0.9999
+    o1, r1 = cg.execute(backend, {"idx": i1})
+    assert r1.bank_conflicts == 0
+    # The view of the old state must not see the state update.
+    assert cosine(o1[old_view], emb[i0]) > 0.9999
+    assert cosine(o1[nxt], emb[i0] + emb[i1]) > 0.9999
+
+
+def test_programs_at_disjoint_dram_stay_resident(gather_state_graph) -> None:
+    _, cg, _, _ = gather_state_graph
+    backend = _backend()
+    cg.load_into(backend)
+    g2 = IRGraph("peer")
+    px = g2.input("x", (1, 16), "bf16")
+    g2.mark_output(g2.alu("neg", px))
+    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=((cg.dram_used + 63) // 64) * 64)
+    assert cg2.load_into(backend) is True
+    assert cg.load_into(backend) is False  # still resident
+    assert cg2.load_into(backend) is False
+    # Any outside write to DRAM invalidates the cache.
+    backend.write_dram(cg2.dram_used, b"\x00" * 64)
+    assert cg2.load_into(backend) is True
+
+
+def test_gather_from_computed_table_with_sliced_indices() -> None:
+    # Table and indices are both computed in SRAM and must stay live for the gather.
+    rng = np.random.default_rng(42)
+    g = IRGraph("dirty_gather")
+    t = g.input("t", (8, 16), "fp32")
+    idx = g.input("idx", (6,), "u32")
+    table = g.alu("add", t, g.scalar(1.5, "fp32"), out_dtype="fp32")
+    out = g.gather(table, g.slice(idx, 0, 1, 5))
+    g.mark_output(out)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
+    assert cg.bank_proof.verified
+    t_in = rng.standard_normal((8, 16)).astype(np.float32)
+    i_in = np.array([7, 2, 5, 0, 3, 6], dtype=np.uint32)
+    outs, res = cg.execute(_backend(dram_mb=16), {"t": t_in, "idx": i_in})
+    assert res.bank_conflicts == 0
+    assert np.allclose(outs[out], (t_in + 1.5)[i_in[1:5]], atol=1e-5)
+
+
+def test_gather_const_index_checked_through_view() -> None:
+    g = IRGraph("const_view")
+    table = g.weight("t", np.zeros((4, 8), dtype=np.float32), fmt="bf16")
+    idx = g.const("ci", np.array([[0, 4]], dtype=np.uint32), "u32")
+    g.mark_output(g.gather(table, g.view(idx, (2,))))
+    with pytest.raises(IndexError):
+        compile_graph(g, cfg=RTL_EXACT_CFG)
+
+
+def test_gather_input_index_checked_through_view_and_slice() -> None:
+    g = IRGraph("input_view")
+    table = g.weight("t", np.ones((4, 8), dtype=np.float32), fmt="bf16")
+    idx = g.input("idx", (2, 2), "u32")
+    g.mark_output(g.gather(table, g.slice(g.view(idx, (4,)), 0, 0, 2)))
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
+    with pytest.raises(IndexError):
+        cg.execute(_backend(dram_mb=16), {"idx": np.array([[0, 1], [2, 9]], dtype=np.uint32)})
+
+
+# ---------------------------------------------------------------------------
+# Static bank-conflict check
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "prog",
+    [
+        pytest.param([], id="empty"),
+        pytest.param([dma_load(0, 0, 64, slot=0)], id="missing-halt"),
+        pytest.param([loop(1, 2), halt()], id="forward-loop"),
+        pytest.param([dma_load(0, 0, 0, slot=0), *[loop(0, 2)] * 5, halt()], id="five-nested"),
+    ],
+)
+def test_bank_check_rejects_malformed_program(prog) -> None:
+    assert not verify_zero_bank_conflicts(prog, RTL_EXACT_CFG).verified
+
+
+# ---------------------------------------------------------------------------
+# A real SmolLM-135M layer
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def smollm_layer0() -> dict:
+    """Layer 0 weights of SmolLM-135M and an FP32 NumPy reference output."""
+    store = SafetensorsStore.open(resolve_model_path(SMOLLM))
+    p = "model.layers.0."
+    w = {
+        "n1": store.load(p + "input_layernorm.weight"),
+        "n2": store.load(p + "post_attention_layernorm.weight"),
+    }
+    for name in ("q", "k", "v", "o"):
+        w[f"w{name}"] = store.load(p + f"self_attn.{name}_proj.weight")
+    for name, short in (("gate", "g"), ("up", "u"), ("down", "d")):
+        w[f"w{short}"] = store.load(p + f"mlp.{name}_proj.weight")
+    tokens = [1, 504, 198, 281]
+    x = store.load("model.embed_tokens.weight")[tokens][None, :, :].astype(np.float32)
+
+    hidden, n_q, n_kv, head_dim, seq = 576, 9, 3, 64, 4
+
+    def rms(a, weight):
+        return a / np.sqrt(np.mean(a * a, axis=-1, keepdims=True) + 1e-5) * weight
+
+    def heads(a, n):
+        return a.reshape(1, seq, n, head_dim).transpose(0, 2, 1, 3)
+
+    h1 = rms(x, w["n1"])
+    q = heads(h1 @ w["wq"].T, n_q)
+    k = np.repeat(heads(h1 @ w["wk"].T, n_kv), n_q // n_kv, axis=1)
+    v = np.repeat(heads(h1 @ w["wv"].T, n_kv), n_q // n_kv, axis=1)
+    scores = (q @ np.swapaxes(k, -1, -2)) / math.sqrt(head_dim) + _causal_mask((1, 1, 4, 4))
+    attn = (_softmax(scores) @ v).transpose(0, 2, 1, 3).reshape(1, seq, hidden) @ w["wo"].T
+    res1 = x + attn
+    h2 = rms(res1, w["n2"])
+    gate = h2 @ w["wg"].T
+    ref = res1 + ((gate / (1.0 + np.exp(-gate))) * (h2 @ w["wu"].T)) @ w["wd"].T
+    return {"w": w, "x": x, "ref": ref, "dims": (hidden, n_q, n_kv, head_dim, seq)}
+
+
+@pytest.mark.hf(SMOLLM)
+@pytest.mark.parametrize(
+    ("fmt", "overrides", "min_cos"),
+    [
+        pytest.param("mx8", None, 0.999, id="mx8"),
+        pytest.param("mx4", {"wo": "mx8", "wd": "mx8"}, 0.99, id="mx4-with-mx8-wo-wd"),
+        pytest.param("mx4", None, 0.985, id="mx4"),
+    ],
+)
+def test_smollm_layer0_matches_numpy(smollm_layer0: dict, fmt, overrides, min_cos) -> None:
+    w, xin = smollm_layer0["w"], smollm_layer0["x"]
+    hidden, n_q, n_kv, head_dim, seq = smollm_layer0["dims"]
+    g = IRGraph(f"smollm_layer0_{fmt}")
+    x = g.input("x", xin.shape, "bf16")
+    x1 = g.rmsnorm(x, g.const("n1", w["n1"], "fp32"), eps=1e-5, out_dtype="bf16")
+
+    def heads(name: str, n: int):
+        proj = g.linear(x1, g.weight(name, w[name], fmt))
+        return g.permute(g.view(proj, (1, seq, n, head_dim)), (0, 2, 1, 3))
+
+    q, k, v = heads("wq", n_q), heads("wk", n_kv), heads("wv", n_kv)
+    attn = g.sdpa(q, k, v, is_causal=True, out_dtype="bf16")
+    attn = g.view(g.permute(attn, (0, 2, 1, 3)), (1, seq, hidden))
+    r1 = g.alu("add", x, g.linear(attn, g.weight("wo", w["wo"], fmt)), out_dtype="bf16")
+    x2 = g.rmsnorm(r1, g.const("n2", w["n2"], "fp32"), eps=1e-5, out_dtype="bf16")
+    mlp_weights = [g.weight(name, w[name], fmt) for name in ("wg", "wu", "wd")]
+    mlp = g.swiglu(x2, *mlp_weights, fmt=fmt)
+    out = g.alu("add", r1, mlp, out_dtype="fp32")
+    g.mark_output(out)
+    cg = compile_graph(g, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
+    assert cg.bank_proof.verified
+    assert cg.bank_proof.conflicts == 0
+    outs, res = cg.execute(_backend(dram_mb=32), {"x": xin})
+    assert res.bank_conflicts == 0
+    assert res.overlap_cycles > 0
+    assert cosine(outs[out], smollm_layer0["ref"]) > min_cos

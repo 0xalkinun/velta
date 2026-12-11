@@ -422,16 +422,36 @@ order depends on the BLAS library.
 
 ## 8. Tests
 
-`python3 test.py` runs 32 tests. Some tests return early, and still print `PASS`, when an
-optional piece is missing:
+The tests use pytest. Install it with the `dev` extra and run everything:
 
-| Needs | Tests |
-| :--- | :--- |
-| `torch` | `test_torch_5_real_architectures`, `test_torch_compile_backend`, `test_adversarial_torch_frontend_regressions` |
-| SmolLM-135M in the HF cache | `test_smollm_135m_layer_weights_compiled`, `test_smollm_135m_full_model_decode`, `test_cli_velta_run_smoke`, and parts of `test_quant_mx4_mx8_bf16_and_edge_cases`, `test_cli_velta_run_cfg_option`, `test_adversarial_war_and_validation` |
-| Qwen3.5-0.8B in the HF cache | `test_qwen35_08b_full_model_decode` |
-| `torch` and `transformers` | the comparison against Hugging Face inside the two full-model tests (Qwen3.5 also needs a `transformers` with `qwen3_5`) |
+```bash
+pip install -e '.[dev]'
+pytest
+```
 
-The mesh tests use SmolLM-135M weights when cached and random weights otherwise.
-`test_runtime_sim_and_native_backend_parity` needs a C++17 compiler (`g++` or
-`clang++`) and fails without one.
+A test that needs a missing optional piece is skipped, never passed. The end of the
+output lists each skipped test with the reason and the command that fixes it. Markers
+say what a test needs:
+
+| Marker | Needs | How to get it |
+| :--- | :--- | :--- |
+| `torch` | PyTorch 2.9 or newer | `pip install -e '.[torch]'` |
+| `hf` | model weights in the Hugging Face cache | `hf download`, as in the [README](../README.md#run-a-real-model) |
+| `native` | a C++17 compiler (`g++` or `clang++`) | your system package manager |
+| `slow` | nothing; the test takes more than about 5 seconds | |
+
+The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. The tests that
+compare against Hugging Face `transformers` also need `transformers`, and the Qwen3.5
+comparison needs a `transformers` version that has `qwen3_5`. The multi-tile tests run
+once with random weights and once more with SmolLM-135M weights when they are cached.
+
+Pick tests with `-m` and `-k`:
+
+```bash
+pytest -m "not slow"              # the fast set
+pytest -m "not torch and not hf"  # NumPy only
+pytest tests/test_mesh.py -k swiglu
+```
+
+`tests/test_docs.py` runs every Python example in the README and this guide. When a
+`text` block follows an example, the example's output must match it exactly.

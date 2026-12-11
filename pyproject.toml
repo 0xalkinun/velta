@@ -26,6 +26,7 @@ dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.9", "transformers>=4.40"]
+dev = ["pytest>=8", "build"]
 
 [project.urls]
 Homepage = "https://github.com/0xalkinun/velta"
@@ -43,3 +44,21 @@ velta = ["csrc/*.h", "csrc/*.cpp", "csrc/Makefile"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.so", "*.pyc", "*.pyo"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
+markers = [
+    "torch: needs PyTorch",
+    "hf(*repo_ids): needs these models in the Hugging Face cache",
+    "native: needs a C++17 compiler (g++ or clang++) to build libvelta",
+    "slow: takes more than about 5 seconds",
+]
+filterwarnings = [
+    # A CUDA build of torch warns when no GPU driver is present. Not a Velta problem.
+    "ignore:Can't initialize NVML:UserWarning",
+    # SWIG-built modules that transformers may import warn on Python 3.14.
+    "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+]

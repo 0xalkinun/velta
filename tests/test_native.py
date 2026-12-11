@@ -1,0 +1,54 @@
+"""libvelta, the C/C++ host runtime, against the Python simulator backend."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from velta.isa import GemmFmt, dma_load, dma_store, encode_program, gemm, halt, wait_comp, wait_dma
+from velta.native import NativeBackend, ensure_libvelta
+from velta.quant import bf16_round, dequantize, pack_blocks, quantize
+from velta.runtime import SimBackend
+from velta.sim import EDGE_LPDDR5X_CFG
+
+pytestmark = pytest.mark.native
+
+
+def test_libvelta_builds() -> None:
+    assert ensure_libvelta().is_file()
+
+
+def test_native_sim_backend_matches_python_backend() -> None:
+    rng = np.random.default_rng(99)
+    a = rng.standard_normal((4, 64)).astype(np.float32) * 0.5
+    w = quantize(rng.standard_normal((32, 64)).astype(np.float32) * 0.2, "mx4")
+    prog = encode_program([
+        dma_load(0x0000, 0x0000, a.size * 2, slot=0),
+        dma_load(0x1000, 0x1000, len(pack_blocks(w)), slot=1),
+        wait_dma(0),
+        gemm(0x4000, 0x0000, 0x1000, 4, 32, 64, fmt=GemmFmt.MX4),
+        wait_comp(),
+        dma_store(0x4000, 0x4000, 4 * 32 * 2, slot=0),
+        wait_dma(0),
+        halt(),
+    ])
+    with (
+        SimBackend(dram_mb=4, cfg=EDGE_LPDDR5X_CFG) as py_be,
+        NativeBackend(kind="sim", dram_mb=4, cfg=EDGE_LPDDR5X_CFG) as native_be,
+    ):
+        results = []
+        outputs = []
+        for backend in (py_be, native_be):
+            backend.write_bf16(0x0000, a)
+            backend.write_quant(0x1000, w)
+            results.append(backend.execute(prog, dram_used=0x5000))
+            outputs.append(backend.read_bf16(0x4000, (4, 32)))
+    py_res, native_res = results
+    py_y, native_y = outputs
+    assert np.array_equal(py_y, native_y)
+    assert py_res.cycles == native_res.cycles
+    assert py_res.insts == native_res.insts
+    assert py_res.tag == "[sim]"
+    assert native_res.tag == "[sim]"
+    ref = bf16_round((bf16_round(a) @ dequantize(w).T).astype(np.float32))
+    assert np.allclose(native_y, ref, atol=1e-5)
