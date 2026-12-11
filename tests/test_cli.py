@@ -172,6 +172,13 @@ def test_run_verilator_without_binary(
     assert str(tmp_path / "missing") in err and "--verilator-bin" in err
 
 
+def test_run_verilator_binary_not_executable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    vbin = tmp_path / "vbin"
+    vbin.write_text("")
+    argv = ["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator", "--verilator-bin", str(vbin)]
+    assert "not executable" in _one_line_error(capsys, argv)
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [

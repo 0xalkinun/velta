@@ -130,11 +130,14 @@ def _run_model(ns: argparse.Namespace) -> int:
         enc, dec = tokenizer
         pids = enc(prompt)
     be: VeltaBackend | None = None
-    if ns.backend == "verilator":
-        be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
-    elif ns.backend == "fpga":
-        dram_size = (ns.dram_mb or 256) * 1024 * 1024
-        be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
+    dram_mb = ns.dram_mb or 256
+    try:
+        if ns.backend == "verilator":
+            be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=dram_mb, cfg=RTL_EXACT_CFG)
+        elif ns.backend == "fpga":
+            be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_mb * 1024 * 1024, cfg=RTL_EXACT_CFG)
+    except (OSError, ValueError) as exc:
+        raise CliError(str(exc)) from None
     try:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
         try:
