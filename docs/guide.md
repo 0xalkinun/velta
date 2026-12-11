@@ -456,3 +456,7 @@ pytest tests/test_mesh.py -k swiglu
 
 `tests/test_docs.py` runs every Python example in the README and this guide. When a
 `text` block follows an example, the example's output must match it exactly.
+
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14, with NumPy only
+and with CPU PyTorch, and once more from the sdist. CI has no model weights, so the `hf`
+tests are skipped there.

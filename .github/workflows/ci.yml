@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}, ${{ matrix.deps }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+        deps: [numpy, torch]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install CPU-only PyTorch
+        if: matrix.deps == 'torch'
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install Velta
+        run: pip install -e ".[dev]"
+      # CI has no model weights, so the hf tests are skipped and listed in the summary.
+      - name: Run tests
+        run: python -m pytest -ra
+
+  sdist:
+    name: Tests from the sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Build sdist and wheel
+        run: |
+          pip install build
+          python -m build
+      # Install from the sdist, then run the sdist's own tests against the installed
+      # package. This fails if MANIFEST.in leaves out a file the tests or build need.
+      - name: Install from the sdist and run its tests
+        run: |
+          pip install dist/*.tar.gz pytest
+          mkdir ../sdist
+          tar xzf dist/*.tar.gz -C ../sdist --strip-components=1
+          cd ../sdist
+          pytest -ra
