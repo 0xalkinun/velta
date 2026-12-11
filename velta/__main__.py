@@ -273,6 +273,14 @@ def _accuracy(ns: argparse.Namespace) -> int:
         f"{ns.fmt} layers, {head_fmt} head, {bits:.2f} bits/weight: perplexity {st['ppl']:.2f} | "
         f"top-1 match {100 * st['top1']:.1f}% | KL {st['kl']:.4f}"
     )
+    n = min(ns.check_sim, len(ids))
+    if n > 0:
+        # Run the same weights on TileSim and compare with the transformers logits above.
+        model = load_model(model_dir, fmt=ns.fmt, head_fmt=head_fmt, max_ctx=n)
+        sim = np.stack([model.step(t)[0] for t in ids[:n]])
+        cos = np.mean([_cos(a, b) for a, b in zip(sim, logits)])
+        same = int(np.sum(sim.argmax(-1) == logits[:n].argmax(-1)))
+        print(f"TileSim, first {n} tokens: mean logit cosine {cos:.4f} | same top-1 at {same} of {n} positions")
     return 0
 
 
@@ -306,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_acc = sub.add_parser("accuracy", help="Compare a weight format to fp32, in Hugging Face transformers")
     ap_acc.add_argument("model", help="HF repo id in the local cache, or a local model directory")
     ap_acc.add_argument("tokens", help="JSON file with the token ids under 'ids', such as tests/accuracy_text.json")
+    ap_acc.add_argument("--check-sim", type=int, default=0, metavar="N", help="also run the first N tokens on TileSim")
     for p in (rp, ap_acc):
         p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
         p.add_argument("--head-fmt", choices=FORMATS, help="output head format (default: --fmt, but mx8 for mx4)")

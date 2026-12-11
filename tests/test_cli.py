@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -200,3 +201,16 @@ def test_accuracy_mx4_keeps_an_mx8_head(capsys: pytest.CaptureFixture[str]) -> N
     first, second = capsys.readouterr().out.splitlines()
     assert first.startswith("fp32, 519 tokens: perplexity ")
     assert second.startswith("mx4 layers, mx8 head, 5.09 bits/weight: perplexity ")
+
+
+@pytest.mark.slow
+@pytest.mark.torch
+@pytest.mark.hf(SMOLLM)
+def test_accuracy_check_sim_compares_tilesim(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("transformers")
+    tokens = tmp_path / "ids.json"
+    tokens.write_text(json.dumps({"ids": json.loads(Path(TEXT).read_text(encoding="utf-8"))["ids"][:8]}))
+    assert main(["accuracy", SMOLLM, str(tokens), "--check-sim", "4"]) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("TileSim, first 4 tokens: mean logit cosine ")
+    assert float(last.split("cosine ")[1].split(" ")[0]) >= 0.999
