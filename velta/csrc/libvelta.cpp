@@ -738,10 +738,13 @@ extern "C" {
 
 int velta_open(const velta_open_opts_t* opts, velta_ctx_t** out) {
     return api_guard(nullptr, "velta_open", [&]() -> int {
-        if (opts == nullptr || out == nullptr) {
+        if (out == nullptr) {
             return VELTA_ERR_INVALID_ARG;
         }
         *out = nullptr;
+        if (opts == nullptr) {
+            return VELTA_ERR_INVALID_ARG;
+        }
         if (opts->dram_size == 0 || opts->dram_size > VELTA_DRAM_ADDR_LIMIT) {
             return VELTA_ERR_INVALID_ARG;
         }
