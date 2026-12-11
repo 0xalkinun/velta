@@ -14,8 +14,21 @@ from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
 from velta.runner import load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
+from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
+
+
+# Timing configs selectable with `velta run --cfg`. Only RTL_EXACT_CFG is calibrated to RTL.
+RUN_CFGS: dict[str, tuple[str, TileConfig]] = {
+    "rtl": ("RTL_EXACT_CFG", RTL_EXACT_CFG),
+    "kintex7": ("KINTEX7_480T_CFG", KINTEX7_480T_CFG),
+    "edge": ("EDGE_LPDDR5X_CFG (hypothetical)", EDGE_LPDDR5X_CFG),
+}
+
+
+def _cfg_label(cfg: TileConfig) -> str:
+    name = next((n for n, c in RUN_CFGS.values() if c is cfg), cfg.name)
+    return f"{name} {cfg.clock_ghz * 1000:g} MHz {cfg.dram_bw_gbs:g} GB/s"
 
 
 def _has_mod(name: str) -> bool:
@@ -131,7 +144,11 @@ def _run_model(ns: argparse.Namespace) -> int:
     elif ns.backend == "fpga":
         be = FPGAMmioBackend(ns.ctrl_path or os.environ.get("VELTA_FPGA_CTRL", "/dev/uio0"), ns.dram_path or os.environ.get("VELTA_FPGA_DRAM", "/dev/mem"), dram_size=(ns.dram_mb or 256) * 1024 * 1024, cfg=KINTEX7_480T_CFG)
     try:
-        model = load_model(ns.model, fmt=ns.fmt, backend=be, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb)
+        cfg = RUN_CFGS[ns.cfg][1]
+        model = load_model(
+            ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx,
+            n_layers=ns.layers, dram_mb=ns.dram_mb,
+        )
         if ns.token_ids is not None:
             pids = [int(t) for t in ns.token_ids.split(",") if t.strip()]
             gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
@@ -146,7 +163,13 @@ def _run_model(ns: argparse.Namespace) -> int:
         tok_s = (model.cfg.clock_ghz * 1e9) / cyc_tok if cyc_tok > 0 else 0.0
         bw = (sum(r.eff_dram_bw_gbs * r.cycles for r in results) / tot_cyc) if tot_cyc > 0 else 0.0
         bc = sum(r.bank_conflicts for r in results)
-        print(f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): {tok_s:.2f} tok/s | {cyc_tok:,.0f} cyc/tok | {bw:.2f} GB/s | bank_proof={model.bank_proof_verified} | bank_conflicts={bc}")
+        kind = "measured" if ns.backend == "fpga" else "simulated"
+        print(f"cfg: {_cfg_label(model.cfg)}")
+        print(
+            f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): "
+            f"{tok_s:.2f} tok/s {kind} | {cyc_tok:,.0f} cyc/tok | {bw:.2f} GB/s | "
+            f"bank_proof={model.bank_proof_verified} | bank_conflicts={bc}"
+        )
         return 0 if (model.bank_proof_verified and bc == 0) else 1
     finally:
         if be is not None and hasattr(be, "close"):
@@ -163,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("model"); rp.add_argument("--prompt", default=None); rp.add_argument("--token-ids", default=None)
     rp.add_argument("--max-tokens", type=int, default=8); rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8")
     rp.add_argument("--backend", choices=("sim", "verilator", "fpga"), default="sim"); rp.add_argument("--max-ctx", type=int, default=128)
+    rp.add_argument(
+        "--cfg", choices=tuple(RUN_CFGS), default="rtl",
+        help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",
+    )
     rp.add_argument("--layers", type=int, default=None); rp.add_argument("--verilator-bin", default=None)
     rp.add_argument("--dram-mb", type=int, default=None); rp.add_argument("--ctrl-path", default=None); rp.add_argument("--dram-path", default=None)
     ns = ap.parse_args(argv)

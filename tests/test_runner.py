@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import math
 import subprocess
 import sys
@@ -189,6 +191,43 @@ def test_cli_velta_run_smoke() -> None:
     )
     assert "[sim]" in out and "tok/s" in out and "GB/s" in out
     assert "bank_proof=True" in out and "bank_conflicts=0" in out and "7042" in out
+    assert "tok/s simulated" in out and "cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s" in out
+
+
+def test_cli_velta_run_cfg_option() -> None:
+    """`velta run --cfg` selects the timing config and prints it next to the result."""
+    from velta.__main__ import RUN_CFGS, _cfg_label, main as cli_main
+    from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG
+
+    assert RUN_CFGS["rtl"][1] is RTL_EXACT_CFG
+    assert RUN_CFGS["kintex7"][1] is KINTEX7_480T_CFG
+    assert RUN_CFGS["edge"][1] is EDGE_LPDDR5X_CFG
+    assert _cfg_label(RTL_EXACT_CFG) == "RTL_EXACT_CFG 250 MHz 3.2 GB/s"
+    assert _cfg_label(KINTEX7_480T_CFG) == "KINTEX7_480T_CFG 200 MHz 12.8 GB/s"
+    assert _cfg_label(EDGE_LPDDR5X_CFG) == "EDGE_LPDDR5X_CFG (hypothetical) 1000 MHz 68 GB/s"
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            cli_main(["run", "x", "--cfg", "asic"])
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("Expected argparse to reject --cfg asic")
+
+    if resolve_model_path("HuggingFaceTB/SmolLM-135M", missing_ok=True) is None:
+        return
+    cycles = {}
+    for key in RUN_CFGS:
+        out = subprocess.check_output(
+            [
+                sys.executable, "-m", "velta", "run", "HuggingFaceTB/SmolLM-135M",
+                "--token-ids", "504", "--max-tokens", "1", "--layers", "1", "--cfg", key,
+            ],
+            text=True,
+        )
+        assert f"cfg: {_cfg_label(RUN_CFGS[key][1])}" in out
+        assert "tok/s simulated" in out and "bank_conflicts=0" in out
+        cycles[key] = out.split(" cyc/tok")[0].rsplit("| ", 1)[1]
+    assert len(set(cycles.values())) == 3, cycles
 
 
 
@@ -259,5 +298,6 @@ TESTS = [
     test_smollm_135m_full_model_decode,
     test_qwen35_08b_full_model_decode,
     test_cli_velta_run_smoke,
+    test_cli_velta_run_cfg_option,
     test_adversarial_war_and_validation,
 ]
