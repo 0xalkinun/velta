@@ -187,10 +187,10 @@ class TileSim:
     (DMA, MAC, vector) with the timing model in `cfg.timing`.
     """
 
-    def __init__(self, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG):
+    def __init__(self, dram_mb: int = 64, cfg: TileConfig | None = RTL_EXACT_CFG):
         if dram_mb < 0:
             raise ValueError(f"dram_mb must be non-negative (got {dram_mb})")
-        self.cfg = cfg
+        self.cfg = cfg or RTL_EXACT_CFG
         self._sram_banks = self.cfg.sram_banks
         self._sram_bank_bytes = self.cfg.sram_bank_bytes
         self.dram: bytearray | memoryview = bytearray(dram_mb * 1024 * 1024)

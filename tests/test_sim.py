@@ -490,6 +490,10 @@ def test_timing_field_not_vec_lanes_picks_the_cost_model() -> None:
     assert _cycles(rtl_32_lanes, EXP2_X1024) == 1024 // 32 * 56
 
 
+def test_cfg_none_means_rtl_exact_cfg() -> None:
+    assert TileSim(dram_mb=1, cfg=None).cfg is RTL_EXACT_CFG
+
+
 def test_unknown_timing_model_rejected() -> None:
     with pytest.raises(ValueError, match="timing"):
         TileConfig(timing="RTL")

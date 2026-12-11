@@ -204,7 +204,7 @@ class NativeBackend(VeltaBackend):
         dram_mb: int = 128,
         dram_offset: int = 0,
         timeout_ms: int = 0,
-        cfg: TileConfig = RTL_EXACT_CFG,
+        cfg: TileConfig | None = RTL_EXACT_CFG,
     ) -> None:
         self._ctx: ctypes.c_void_p | None = None
         self._lib: ctypes.CDLL | None = None
@@ -232,7 +232,7 @@ class NativeBackend(VeltaBackend):
 
         self.kind = kind
         self.dram_size = int(dram_size)
-        self.cfg = cfg
+        self.cfg = cfg or RTL_EXACT_CFG
         if kind == "verilator":
             self.tag = "[verilator-axi4]" if dram_mode == "fixed" else f"[verilator-axi4-{dram_mode}]"
         else:
