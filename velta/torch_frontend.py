@@ -12,7 +12,11 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    raise ModuleNotFoundError("velta.compile needs PyTorch 2.9 or newer: pip install -e '.[torch]'") from exc
 import torch.nn as nn
 from torch.export.graph_signature import InputKind, OutputKind
 from torch.utils import _pytree as pytree
@@ -20,6 +24,7 @@ from torch.utils import _pytree as pytree
 from velta.compiler import BankProof, CompiledGraph, compile_graph
 from velta.helpers import align
 from velta.ir import IRGraph
+from velta.quant import FORMATS
 from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
@@ -35,6 +40,12 @@ _HALF_ERF_COEFFS = tuple(0.5 * c for c in _ERF_COEFFS)
 _NO_VELTA_DTYPE = (torch.float16, torch.float64)
 # Batch norm ops that torch.export emits for a module in training mode.
 _TRAIN_BATCH_NORM = ("aten._native_batch_norm_legit_functional", "aten._native_batch_norm_legit")
+
+
+def _check_tensors(xs: Sequence[Any]) -> None:
+    bad = [type(x).__name__ for x in xs if not isinstance(x, torch.Tensor)]
+    if bad:
+        raise TypeError(f"Velta takes torch.Tensor inputs, got {bad[0]}. Wrap NumPy arrays with torch.from_numpy.")
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -323,7 +334,7 @@ class _TorchLowerer:
         if op == "aten._assert_tensor_metadata":
             return
         if op not in _METHOD_FOR_OP:
-            raise NotImplementedError(f"Unsupported ATen op in Velta torch frontend: {nd.target!r}")
+            raise NotImplementedError(f"Unsupported ATen op in Velta torch frontend: {nd.target}")
         self.env[nd.name] = getattr(self, _METHOD_FOR_OP[op])(nd, op, args, kw)
 
     # --- Ops that pass a value through ---
@@ -819,6 +830,7 @@ class VeltaModule:
     def __call__(self, *args: torch.Tensor) -> Any:
         if len(args) != len(self._user_inputs):
             raise ValueError(f"Expected {len(self._user_inputs)} inputs, got {len(args)}")
+        _check_tensors(args)
         feed: dict[str, np.ndarray] = {}
         for (nm, _), t in zip(self._user_inputs, args):
             arr = _to_np(t)[0]
@@ -835,7 +847,10 @@ def compile(
     dram_mb: int = 64, dram_base: int = 0,
 ) -> VeltaModule:
     """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
-    ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
+    if linear_fmt not in FORMATS:
+        raise ValueError(f"linear_fmt={linear_fmt!r} is not one of {FORMATS}")
+    ex = (example_inputs,) if isinstance(example_inputs, (torch.Tensor, np.ndarray)) else tuple(example_inputs)
+    _check_tensors(ex)
     # Velta compiles inference only, so export without autograd.
     with warnings.catch_warnings(), torch.no_grad():
         warnings.filterwarnings("ignore", category=FutureWarning, message=".*LeafSpec.*")
