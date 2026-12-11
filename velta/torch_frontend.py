@@ -1,6 +1,6 @@
 """PyTorch frontend: torch.export a module, then lower each ATen op to Velta's IR.
 
-Each `@_handles(...)` method below lowers the ATen ops it names. Anything else raises
+_LOWERINGS lists every ATen op it supports and the method that lowers it. Any other op raises
 NotImplementedError at compile time.
 """
 
@@ -93,17 +93,51 @@ def _check_last_dim_norm(op: str, args: list[Any]) -> None:
         raise NotImplementedError(f"{op[5:]} with normalized_shape={shape} is not supported (last dim only)")
 
 
-# ATen op name -> the _TorchLowerer method that lowers it.
-_HANDLERS: dict[str, Callable[..., Any]] = {}
-
-
-def _handles(*ops: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    def register(fn: Callable[..., Any]) -> Callable[..., Any]:
-        for op in ops:
-            _HANDLERS[op] = fn
-        return fn
-
-    return register
+# Each _TorchLowerer method that lowers ATen ops, and the ops it lowers.
+_LOWERINGS = {
+    "_getitem": ("getitem",),
+    "_same": ("aten.clone", "aten.contiguous", "aten.alias", "aten.detach"),
+    "_copy": ("aten.copy_",),
+    "_embedding": ("aten.embedding",),
+    "_linear": ("aten.linear",),
+    "_matmul": ("aten.mm", "aten.matmul", "aten.bmm", "aten.addmm"),
+    "_conv": ("aten.conv2d", "aten.convolution", "aten.conv1d"),
+    "_pool": ("aten.avg_pool2d", "aten.max_pool2d", "aten.max_pool2d_with_indices"),
+    "_adaptive_avg_pool": ("aten.adaptive_avg_pool2d",),
+    "_rms_norm": ("aten.rms_norm",),
+    "_layer_norm": ("aten.layer_norm", "aten.native_layer_norm"),
+    "_group_norm": ("aten.group_norm", "aten.native_group_norm"),
+    "_batch_norm": ("aten.batch_norm", "aten._native_batch_norm_legit_no_training"),
+    "_softmax": ("aten._softmax", "aten.softmax"),
+    "_sdpa": ("aten.scaled_dot_product_attention",),
+    "_gelu": ("aten.gelu",),
+    "_activation": ("aten.silu", "aten.sigmoid", "aten.tanh", "aten.exp"),
+    "_sfu": ("aten.exp2", "aten.rsqrt", "aten.reciprocal"),
+    "_unary": ("aten.neg", "aten.abs"),
+    "_clamp": ("aten.relu", "aten.clamp", "aten.hardtanh", "aten.relu6"),
+    "_binary": tuple(_BIN_OPS),
+    "_div": ("aten.div",),
+    "_pow": ("aten.pow", "aten.sqrt"),
+    "_reduction": ("aten.sum", "aten.mean", "aten.amax"),
+    "_view": ("aten.view", "aten.reshape", "aten._unsafe_view"),
+    "_permute": ("aten.permute",),
+    "_cat": ("aten.cat",),
+    "_index_select": ("aten.index_select",),
+    "_unsqueeze": ("aten.unsqueeze",),
+    "_squeeze": ("aten.squeeze",),
+    "_flatten": ("aten.flatten",),
+    "_t": ("aten.t",),
+    "_transpose": ("aten.transpose",),
+    "_slice": ("aten.slice",),
+    "_select": ("aten.select",),
+    "_split": ("aten.split", "aten.split_with_sizes", "aten.chunk", "aten.unbind"),
+    "_stack": ("aten.stack",),
+    "_expand": ("aten.expand", "aten.broadcast_to"),
+    "_repeat_interleave": ("aten.repeat_interleave",),
+    "_constant_pad": ("aten.constant_pad_nd",),
+    "_to": ("aten.to", "aten._to_copy", "aten.type_as"),
+}
+_METHOD_FOR_OP = {op: method for method, ops in _LOWERINGS.items() for op in ops}
 
 
 class _TorchLowerer:
@@ -288,33 +322,27 @@ class _TorchLowerer:
         kw = {k: self._resolve(v) for k, v in nd.kwargs.items()}
         if op == "aten._assert_tensor_metadata":
             return
-        handler = _HANDLERS.get(op)
-        if handler is None:
+        if op not in _METHOD_FOR_OP:
             raise NotImplementedError(f"Unsupported ATen op in Velta torch frontend: {nd.target!r}")
-        self.env[nd.name] = handler(self, nd, op, args, kw)
+        self.env[nd.name] = getattr(self, _METHOD_FOR_OP[op])(nd, op, args, kw)
 
     # --- Ops that pass a value through ---
 
-    @_handles("getitem")
-    def _getitem(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _getitem(self, nd, op, args, kw):
         return args[0][args[1]] if isinstance(args[0], (tuple, list)) else args[0]
 
-    @_handles("aten.clone", "aten.contiguous", "aten.alias", "aten.detach")
-    def _same(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _same(self, nd, op, args, kw):
         return args[0]
 
-    @_handles("aten.copy_")
-    def _copy(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _copy(self, nd, op, args, kw):
         return args[1]
 
     # --- Linear algebra and convolution ---
 
-    @_handles("aten.embedding")
-    def _embedding(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _embedding(self, nd, op, args, kw):
         return self.g.gather(args[0], args[1])
 
-    @_handles("aten.linear")
-    def _linear(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _linear(self, nd, op, args, kw):
         g = self.g
         x, w, bias = args[0], args[1], _arg(args, 2)
         w_node = nd.args[1]
@@ -323,8 +351,7 @@ class _TorchLowerer:
         out = g.gemm(x, w, transpose_b=True, out_dtype=g.spec(x).dtype)
         return g.alu("add", out, bias) if bias is not None else out
 
-    @_handles("aten.mm", "aten.matmul", "aten.bmm", "aten.addmm")
-    def _matmul(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _matmul(self, nd, op, args, kw):
         g = self.g
         if kw.get("beta", 1) != 1 or kw.get("alpha", 1) != 1:
             raise NotImplementedError("addmm with beta or alpha other than 1 is not supported")
@@ -339,8 +366,7 @@ class _TorchLowerer:
         out = g.gemm(a, b, transpose_b=False, out_dtype=dt)
         return g.alu("add", out, bias, out_dtype=dt) if bias is not None else out
 
-    @_handles("aten.conv2d", "aten.convolution", "aten.conv1d")
-    def _conv(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _conv(self, nd, op, args, kw):
         x, w_node = args[0], nd.args[1]
         if not (isinstance(w_node, torch.fx.Node) and w_node.name in self.static_np):
             raise NotImplementedError("Dynamic conv weights are not supported")
@@ -354,8 +380,7 @@ class _TorchLowerer:
         if op == "aten.conv1d" or w_arr.ndim == 3:
             return self._conv1d(x, w_arr, bias, args, groups)
         return self.g.conv2d(
-            x, w_arr, bias, stride=_pair(args[3]) if len(args) > 3 else (1, 1),
-            padding=_pair(args[4]) if len(args) > 4 else (0, 0), dilation=_pair(args[5]) if len(args) > 5 else (1, 1),
+            x, w_arr, bias, stride=_pair(_arg(args, 3, 1)), padding=_pair(padding), dilation=_pair(_arg(args, 5, 1)),
             groups=groups, fmt=self.linear_fmt,
         )
 
@@ -379,8 +404,7 @@ class _TorchLowerer:
 
     # --- Pooling and normalization ---
 
-    @_handles("aten.avg_pool2d", "aten.max_pool2d", "aten.max_pool2d_with_indices")
-    def _pool(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _pool(self, nd, op, args, kw):
         ksz = _pair(args[1])
         st = _pair(args[2]) if len(args) > 2 and args[2] else ksz
         pd = _pair(args[3]) if len(args) > 3 and args[3] else (0, 0)
@@ -404,8 +428,7 @@ class _TorchLowerer:
             return (res, indices)
         return res
 
-    @_handles("aten.adaptive_avg_pool2d")
-    def _adaptive_avg_pool(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _adaptive_avg_pool(self, nd, op, args, kw):
         g = self.g
         if _pair(args[1]) != (1, 1):
             raise NotImplementedError("adaptive_avg_pool2d only supports (1, 1)")
@@ -415,8 +438,7 @@ class _TorchLowerer:
         inv_area = g.scalar(1.0 / (sx.shape[2] * sx.shape[3]), "fp32")
         return g.alu("mul", total, inv_area, out_dtype=sx.dtype)
 
-    @_handles("aten.rms_norm")
-    def _rms_norm(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _rms_norm(self, nd, op, args, kw):
         _check_last_dim_norm(op, args)
         eps = _arg(args, 3)
         if eps is None:
@@ -425,16 +447,14 @@ class _TorchLowerer:
             eps = torch.finfo(torch.promote_types(in_dt, torch.float32)).eps
         return self.g.rmsnorm(args[0], _arg(args, 2), eps=float(eps))
 
-    @_handles("aten.layer_norm", "aten.native_layer_norm")
-    def _layer_norm(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _layer_norm(self, nd, op, args, kw):
         _check_last_dim_norm(op, args)
         weight, bias = _arg(args, 2), _arg(args, 3)
         eps = float(args[4]) if len(args) > 4 and args[4] is not None else 1e-5
         y = self.g.layernorm(args[0], weight, bias, eps=eps)
         return _with_unused_stats(op, y) if op == "aten.native_layer_norm" else y
 
-    @_handles("aten.group_norm", "aten.native_group_norm")
-    def _group_norm(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _group_norm(self, nd, op, args, kw):
         g = self.g
         if op == "aten.native_group_norm":
             x, w, b, groups, eps = args[0], args[1], args[2], int(args[6]), float(args[7])
@@ -448,8 +468,7 @@ class _TorchLowerer:
         y = self._scale_shift_cast(y, w, b, x)
         return _with_unused_stats(op, y) if op == "aten.native_group_norm" else y
 
-    @_handles("aten.batch_norm", "aten._native_batch_norm_legit_no_training")
-    def _batch_norm(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _batch_norm(self, nd, op, args, kw):
         """Inference batch norm: (x - running_mean) / sqrt(running_var + eps) * w + b."""
         g = self.g
         x, w, b, mean, var = args[0], args[1], args[2], args[3], args[4]
@@ -463,15 +482,13 @@ class _TorchLowerer:
         y = self._scale_shift_cast(y, w, b, x)
         return _with_unused_stats(op, y) if "legit" in op else y
 
-    @_handles("aten._softmax", "aten.softmax")
-    def _softmax(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _softmax(self, nd, op, args, kw):
         out_dt = self.g.spec(args[0]).dtype
         if op == "aten.softmax" and len(args) > 2 and args[2] is not None:
             out_dt = _requested_vdt(args[2], "softmax")
         return self.g.softmax(args[0], axis=int(args[1]), out_dtype=out_dt)
 
-    @_handles("aten.scaled_dot_product_attention")
-    def _sdpa(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _sdpa(self, nd, op, args, kw):
         g = self.g
         dropout_p = float(args[4] if len(args) > 4 else kw.get("dropout_p", 0.0))
         if dropout_p > 0.0:
@@ -495,8 +512,7 @@ class _TorchLowerer:
 
     # --- Elementwise math ---
 
-    @_handles("aten.gelu")
-    def _gelu(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _gelu(self, nd, op, args, kw):
         approximate = kw.get("approximate", "none")
         if approximate == "none":
             return self._gelu_erf(args[0])
@@ -504,21 +520,17 @@ class _TorchLowerer:
             return self.g.gelu(args[0])
         raise NotImplementedError(f"gelu approximate={approximate!r} is not supported")
 
-    @_handles("aten.silu", "aten.sigmoid", "aten.tanh", "aten.exp")
-    def _activation(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _activation(self, nd, op, args, kw):
         return getattr(self.g, op.split(".")[1])(args[0])
 
-    @_handles("aten.exp2", "aten.rsqrt", "aten.reciprocal")
-    def _sfu(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _sfu(self, nd, op, args, kw):
         sfu_op = "recip" if op == "aten.reciprocal" else op.split(".")[1]
         return self.g.sfu(sfu_op, args[0])
 
-    @_handles("aten.neg", "aten.abs")
-    def _unary(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _unary(self, nd, op, args, kw):
         return self.g.alu(op.split(".")[1], args[0])
 
-    @_handles("aten.relu", "aten.clamp", "aten.hardtanh", "aten.relu6")
-    def _clamp(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _clamp(self, nd, op, args, kw):
         g = self.g
         x, dt = args[0], g.spec(args[0]).dtype
         bounds = {
@@ -533,8 +545,7 @@ class _TorchLowerer:
         cur = g.alu("max", x, self._as_ir(lo, dt)) if lo is not None else x
         return g.alu("min", cur, self._as_ir(hi, dt)) if hi is not None else cur
 
-    @_handles(*_BIN_OPS)
-    def _binary(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _binary(self, nd, op, args, kw):
         g = self.g
         a, b, alpha = args[0], args[1], kw.get("alpha", 1)
         dt = g.spec(a).dtype if isinstance(a, str) else g.spec(b).dtype
@@ -543,8 +554,7 @@ class _TorchLowerer:
             ib = g.alu("mul", ib, g.scalar(float(alpha), "fp32"))
         return g.alu(_BIN_OPS[op], ia, ib)
 
-    @_handles("aten.div")
-    def _div(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _div(self, nd, op, args, kw):
         g = self.g
         if kw.get("rounding_mode") is not None:
             mode = kw["rounding_mode"]
@@ -559,8 +569,7 @@ class _TorchLowerer:
             rhs = g.sfu("recip", self._as_ir(b, "fp32"), out_dtype="fp32")
         return g.alu("mul", self._as_ir(a, dt), rhs, out_dtype=dt)
 
-    @_handles("aten.pow", "aten.sqrt")
-    def _pow(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _pow(self, nd, op, args, kw):
         g = self.g
         x = args[0]
         p = 0.5 if op == "aten.sqrt" else float(args[1])
@@ -577,8 +586,7 @@ class _TorchLowerer:
             return g.sfu("rsqrt" if p == -0.5 else "recip", x, out_dtype=dt)
         raise NotImplementedError(f"Unsupported pow exponent {p}")
 
-    @_handles("aten.sum", "aten.mean", "aten.amax")
-    def _reduction(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _reduction(self, nd, op, args, kw):
         g = self.g
         x, sx = args[0], g.spec(args[0])
         raw_dims = _arg(args, 1)
@@ -607,20 +615,16 @@ class _TorchLowerer:
 
     # --- Shapes and indexing ---
 
-    @_handles("aten.view", "aten.reshape", "aten._unsafe_view")
-    def _view(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _view(self, nd, op, args, kw):
         return self.g.view(args[0], tuple(int(d) for d in args[1]))
 
-    @_handles("aten.permute")
-    def _permute(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _permute(self, nd, op, args, kw):
         return self.g.permute(args[0], tuple(int(d) for d in args[1]))
 
-    @_handles("aten.cat")
-    def _cat(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _cat(self, nd, op, args, kw):
         return self.g.cat(list(args[0]), axis=int(args[1]) if len(args) > 1 else 0)
 
-    @_handles("aten.index_select")
-    def _index_select(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _index_select(self, nd, op, args, kw):
         """Rows along any axis: move the axis to the front, gather rows, move it back."""
         g = self.g
         x, dim, idx, sx = args[0], int(args[1]), args[2], g.spec(args[0])
@@ -634,15 +638,13 @@ class _TorchLowerer:
         y = g.view(rows, (g.spec(idx).numel, *sxp.shape[1:]))
         return g.permute(y, tuple(perm.index(i) for i in range(sx.ndim)))
 
-    @_handles("aten.unsqueeze")
-    def _unsqueeze(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _unsqueeze(self, nd, op, args, kw):
         sh = list(self.g.spec(args[0]).shape)
         d = int(args[1])
         sh.insert(d if d >= 0 else len(sh) + 1 + d, 1)
         return self.g.view(args[0], tuple(sh))
 
-    @_handles("aten.squeeze")
-    def _squeeze(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _squeeze(self, nd, op, args, kw):
         sh = list(self.g.spec(args[0]).shape)
         if len(args) > 1 and args[1] is not None:
             dims = [args[1]] if isinstance(args[1], int) else args[1]
@@ -652,8 +654,7 @@ class _TorchLowerer:
             new_sh = tuple(s for s in sh if s != 1)
         return self.g.view(args[0], new_sh or (1,))
 
-    @_handles("aten.flatten")
-    def _flatten(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _flatten(self, nd, op, args, kw):
         sh = self.g.spec(args[0]).shape
         s0 = int(args[1]) if len(args) > 1 else 0
         s1 = int(args[2]) if len(args) > 2 else len(sh) - 1
@@ -662,39 +663,34 @@ class _TorchLowerer:
         merged = int(math.prod(sh[s0 : s1 + 1]))
         return self.g.view(args[0], (*sh[:s0], merged, *sh[s1 + 1 :]))
 
-    @_handles("aten.t")
-    def _t(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _t(self, nd, op, args, kw):
         out = self.g.permute(args[0], (1, 0))
         # Remember w.t() of a weight, so a later x @ w.t() can be a linear.
         if isinstance(nd.args[0], torch.fx.Node) and nd.args[0].name in self.weight_map:
             self.t_weight_map[nd.name] = self.weight_map[nd.args[0].name]
         return out
 
-    @_handles("aten.transpose")
-    def _transpose(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _transpose(self, nd, op, args, kw):
         ndim = self.g.spec(args[0]).ndim
         p, d0, d1 = list(range(ndim)), int(args[1]) % ndim, int(args[2]) % ndim
         p[d0], p[d1] = p[d1], p[d0]
         return self.g.permute(args[0], tuple(p))
 
-    @_handles("aten.slice")
-    def _slice(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _slice(self, nd, op, args, kw):
         dim = int(args[1]) if len(args) > 1 else 0
         start = 0 if len(args) <= 2 or args[2] is None else int(args[2])
         end = self.g.spec(args[0]).shape[dim] if len(args) <= 3 or args[3] is None else int(args[3])
         step = int(args[4]) if len(args) > 4 else 1
         return self.g.slice(args[0], dim, start, end, step=step)
 
-    @_handles("aten.select")
-    def _select(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _select(self, nd, op, args, kw):
         sx = self.g.spec(args[0])
         ax = int(args[1]) % sx.ndim
         i0 = int(args[2]) % sx.shape[ax]
         one = self.g.slice(args[0], ax, i0, i0 + 1)
         return self.g.view(one, (*sx.shape[:ax], *sx.shape[ax + 1 :]) or (1,))
 
-    @_handles("aten.split", "aten.split_with_sizes", "aten.chunk", "aten.unbind")
-    def _split(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _split(self, nd, op, args, kw):
         g = self.g
         sx = g.spec(args[0])
         if op == "aten.unbind":
@@ -717,23 +713,20 @@ class _TorchLowerer:
             off += size
         return parts
 
-    @_handles("aten.stack")
-    def _stack(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _stack(self, nd, op, args, kw):
         ts, sh = list(args[0]), list(self.g.spec(args[0][0]).shape)
         d = int(args[1]) if len(args) > 1 else 0
         ax = d if d >= 0 else len(sh) + 1 + d
         with_axis = tuple(sh[:ax] + [1] + sh[ax:])
         return self.g.cat([self.g.view(t, with_axis) for t in ts], axis=ax)
 
-    @_handles("aten.expand", "aten.broadcast_to")
-    def _expand(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _expand(self, nd, op, args, kw):
         sx, tgt = self.g.spec(args[0]), [int(d) for d in args[1]]
         padded = (1,) * (len(tgt) - sx.ndim) + sx.shape
         target = tuple(ds if dt == -1 else dt for ds, dt in zip(padded, tgt))  # -1 keeps the size
         return self._expand_to(args[0], target)
 
-    @_handles("aten.repeat_interleave")
-    def _repeat_interleave(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _repeat_interleave(self, nd, op, args, kw):
         g = self.g
         x, rep = args[0], args[1]
         if not isinstance(rep, int):
@@ -749,8 +742,7 @@ class _TorchLowerer:
         repeated = g.cat([v] * rep, axis=ax + 1)
         return g.view(repeated, (*sx.shape[:ax], sx.shape[ax] * rep, *sx.shape[ax + 1 :]))
 
-    @_handles("aten.constant_pad_nd")
-    def _constant_pad(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _constant_pad(self, nd, op, args, kw):
         g = self.g
         cur, pad = args[0], [int(p) for p in args[1]]
         val = float(args[2]) if len(args) > 2 and args[2] is not None else 0.0
@@ -771,8 +763,7 @@ class _TorchLowerer:
             cur = g.cat(parts, axis=ax)
         return cur
 
-    @_handles("aten.to", "aten._to_copy", "aten.type_as")
-    def _to(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
+    def _to(self, nd, op, args, kw):
         g = self.g
         src_dt = g.spec(args[0]).dtype
         tgt_vdt: str | None = None
