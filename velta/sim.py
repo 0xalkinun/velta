@@ -18,7 +18,7 @@ import numpy as np
 from velta import numerics
 from velta.isa import (
     ALU_UNARY, ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag,
-    decode_program, encode_program,
+    decode_program, encode_program, sram_ranges,
 )
 from velta.quant import (
     bf16_u16_to_f32, dequantize, f32_to_bf16_bytes, tensor_nbytes, unpack_blocks,
@@ -169,6 +169,24 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
     return len(raw)
 
 
+def bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, bool]:
+    """A bit mask of the SRAM banks that `ranges` touch, and whether all of them fit."""
+    sram_bytes = cfg.sram_kb * 1024
+    bank_bytes = cfg.sram_bank_bytes
+    mask = 0
+    in_bounds = True
+    for addr, size in ranges:
+        if size <= 0:
+            continue
+        if addr < 0 or addr + size > sram_bytes:
+            in_bounds = False
+            continue
+        first = addr // bank_bytes
+        last = min(cfg.sram_banks - 1, (addr + size - 1) // bank_bytes)
+        mask |= ((1 << (last - first + 1)) - 1) << first
+    return mask, in_bounds
+
+
 class TileSim:
     """One simulated Velta tile.
 
@@ -180,8 +198,6 @@ class TileSim:
         if dram_mb < 0:
             raise ValueError(f"dram_mb must be non-negative (got {dram_mb})")
         self.cfg = cfg or RTL_EXACT_CFG
-        self._sram_banks = self.cfg.sram_banks
-        self._sram_bank_bytes = self.cfg.sram_bank_bytes
         self.dram: bytearray | memoryview = bytearray(dram_mb * 1024 * 1024)
         self.sram = bytearray(self.cfg.sram_kb * 1024)
         self.stats = SimStats(cfg=self.cfg)
@@ -199,17 +215,6 @@ class TileSim:
         # DMA (start, end, slot, bank mask, trace index), compute (start, end, bank mask).
         self._dma_windows: list[tuple[int, int, int, int, int]] = []
         self._comp_windows: list[tuple[int, int, int]] = []
-
-    def _bank_mask(self, ranges: list[tuple[int, int]]) -> int:
-        mask, bsz, max_b = 0, self._sram_bank_bytes, self._sram_banks - 1
-        if max_b < 0 or bsz <= 0:
-            return 0
-        for a, sz in ranges:
-            if sz > 0:
-                b0, b1 = max(0, a // bsz), min(max_b, (a + sz - 1) // bsz)
-                if b0 <= b1:
-                    mask |= ((1 << (b1 - b0 + 1)) - 1) << b0
-        return mask
 
     def _account_comp_vs_dma(self, c_start: int, c_end: int, comp_mask: int) -> int:
         if not self._dma_windows:
@@ -355,7 +360,8 @@ class TileSim:
         self.stats.total_cycles = max(self._issue_cyc, *engines_done)
         return self.stats
 
-    def _schedule_dma(self, slot: int, nbytes: int, sram_ranges: list[tuple[int, int]], extra_cyc: int = 0) -> None:
+    def _schedule_dma(self, inst: Inst, nbytes: int, extra_cyc: int = 0) -> None:
+        slot = inst.slot
         if not (0 <= slot <= 3):
             raise ValueError(f"DMA slot must be in 0..3, got {slot}")
         if nbytes == 0:
@@ -364,7 +370,7 @@ class TileSim:
         transfer = math.ceil(nbytes / self.cfg.dram_bytes_per_cyc)
         dur = self.cfg.dram_startup_cyc + extra_cyc + transfer
         self.stats.dma_busy_cycles += dur
-        dma_mask = self._bank_mask(sram_ranges)
+        dma_mask = bank_mask(sram_ranges(inst), self.cfg)[0]
         end, conflicts = self._account_dma_vs_comp(start, start + dur, dma_mask)
         self._dma_bus_free = self._dma_slot_done[slot] = end
         trace_idx = len(self._trace) if self._trace is not None else -1
@@ -375,7 +381,7 @@ class TileSim:
                 bank_mask=dma_mask, conflicts=conflicts,
             ))
 
-    def _schedule_comp(self, engine: str, ops: int, dur: int, sram_ranges: list[tuple[int, int]]) -> None:
+    def _schedule_comp(self, engine: str, inst: Inst, ops: int, dur: int) -> None:
         start = max(self._issue_cyc, self._mac_free, self._vec_free)
         end = start + dur
         if engine == "MAC":
@@ -386,13 +392,14 @@ class TileSim:
             self._vec_free = end
             self.stats.vec_busy_cycles += dur
             self.stats.vec_ops += ops
-        comp_mask = self._bank_mask(sram_ranges)
+        ranges = sram_ranges(inst)
+        comp_mask = bank_mask(ranges, self.cfg)[0]
         conflicts = self._account_comp_vs_dma(start, end, comp_mask)
         self._comp_windows.append((start, end, comp_mask))
         if self._trace is not None:
             flops = 2 * ops if engine == "MAC" else ops
             self._trace.append(TraceEvent(
-                self._cur_pc, self._cur_op, engine, start, end, bytes_moved=sum(sz for _, sz in sram_ranges),
+                self._cur_pc, self._cur_op, engine, start, end, bytes_moved=sum(sz for _, sz in ranges),
                 flops=flops, bank_mask=comp_mask, conflicts=conflicts,
             ))
 
@@ -411,7 +418,7 @@ class TileSim:
             else:
                 self.sram[s0 : s0 + n] = self.dram[d0 : d0 + n]
                 self.stats.dma_bytes_read += n
-            self._schedule_dma(inst.slot, n, [(s0, n)])
+            self._schedule_dma(inst, n)
         elif sub in (DmaOp.LOAD_2D, DmaOp.STORE_2D):
             rows = (inst.size >> 12) & 0xFFF
             cols = inst.size & 0xFFF
@@ -433,7 +440,7 @@ class TileSim:
             # Each row after the first costs extra unless the rows are contiguous in DRAM.
             row_cyc = 0 if inst.stride == cols else self.cfg.dram_gather_row_cyc // 2
             extra = max(rows - 1, 0) * row_cyc
-            self._schedule_dma(inst.slot, n, [(inst.sram_addr, n)], extra_cyc=extra)
+            self._schedule_dma(inst, n, extra_cyc=extra)
         elif sub == DmaOp.GATHER:
             # stride holds the SRAM address of n_idx u32 row indices.
             n_idx = (inst.size >> 12) & 0xFFF
@@ -448,9 +455,8 @@ class TileSim:
                 _check_bounds(dram_len, d_off, row_b, "DMA_GATHER DRAM")
                 self.sram[s_off : s_off + row_b] = self.dram[d_off : d_off + row_b]
             self.stats.dma_bytes_read += n
-            ranges = [(inst.sram_addr, n), (inst.stride, n_idx * 4)]
             extra = n_idx * self.cfg.dram_gather_row_cyc
-            self._schedule_dma(inst.slot, n, ranges, extra_cyc=extra)
+            self._schedule_dma(inst, n, extra_cyc=extra)
 
     def _exec_gemm(self, inst: Inst) -> None:
         m, n, k, fmt_e = inst.dim0, inst.dim1, inst.dim2, GemmFmt(inst.subop)
@@ -466,7 +472,6 @@ class TileSim:
         if fmt_e == GemmFmt.BF16:
             b_shape = (k, n) if trans_b else (n, k)
             b = _read_arr(self.sram, inst.src1, b_shape, src1_f32, "GEMM src1 SRAM")
-            w_nbytes = n * k * (4 if src1_f32 else 2)
             w = b.T if trans_b else b
         else:
             fmt = "mx4" if fmt_e == GemmFmt.MX4 else "mx8"
@@ -481,15 +486,13 @@ class TileSim:
             out = (a @ w.T).astype(np.float32)
             if acc:
                 out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
-        out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
+        _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
         macs = m * n * k
         if self.cfg.timing == "rtl" and m > 0 and n > 0:
             dur = self._rtl_gemm_cycles(m, n, k, fmt_e, acc, out_f32, trans_b, src1_f32)
         else:
             dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
-        dst_bytes = max(out_b, m * n * 4 if acc else 0)  # accumulate also reads dst
-        ranges = [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, dst_bytes)]
-        self._schedule_comp("MAC", macs, dur, ranges)
+        self._schedule_comp("MAC", inst, macs, dur)
 
     def _rtl_gemm_cycles(
         self, m: int, n: int, k: int, fmt: GemmFmt, acc: bool, out_f32: bool, trans_b: bool, src1_f32: bool
@@ -536,14 +539,12 @@ class TileSim:
         s1_f32 = bool(inst.flags & VecFlag.SRC1_FP32)
         out_f32 = bool(inst.flags & VecFlag.OUT_FP32)
         x0 = _read_arr(self.sram, inst.src0, (rows, cols), s0_f32, "ALU src0 SRAM")
-        ranges: list[tuple[int, int]] = [(inst.src0, rows * cols * (4 if s0_f32 else 2))]
         is_bin = sub not in ALU_UNARY
         if is_bin:
             bcast = Bcast(inst.dim2)
             s1_shapes = {Bcast.ELEM: (rows, cols), Bcast.SCALAR: (1, 1), Bcast.ROW: (rows, 1), Bcast.COL: (1, cols)}
             s1_shape = s1_shapes[bcast]
             x1 = _read_arr(self.sram, inst.src1, s1_shape, s1_f32, "ALU src1 SRAM")
-            ranges.append((inst.src1, int(math.prod(s1_shape)) * (4 if s1_f32 else 2)))
             y = numerics.alu(sub, x0, x1) if self.cfg.numerics == "rtl" else _ALU_BINARY[sub](x0, x1)
         elif sub == AluOp.NEG:
             y = -x0
@@ -556,15 +557,14 @@ class TileSim:
             _check_bounds(len(self.sram), inst.dst, out_b, "ALU dst SRAM")
             self.sram[inst.dst : inst.dst + out_b] = self.sram[inst.src0 : inst.src0 + out_b]
         else:
-            out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "ALU dst SRAM")
-        ranges.append((inst.dst, out_b))
+            _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "ALU dst SRAM")
         ops = rows * cols
         if self.cfg.timing == "rtl":
             any_fp32 = s0_f32 or (is_bin and s1_f32) or out_f32
             dur = self._vec_chunks(rows, cols, any_fp32) * _RTL_ALU_CYC[sub]
         else:
             dur = self._ideal_vec_cycles(ops)
-        self._schedule_comp("VEC", ops, dur, ranges)
+        self._schedule_comp("VEC", inst, ops, dur)
 
     def _exec_sfu(self, inst: Inst) -> None:
         sub, rows, cols = SfuOp(inst.subop), inst.dim0, inst.dim1
@@ -580,14 +580,13 @@ class TileSim:
         else:
             y = np.float32(1.0) / np.sqrt(x)
         y = np.asarray(y, dtype=np.float32)
-        out_b = _write_arr(self.sram, inst.dst, y, out_f32, "SFU dst SRAM")
+        _write_arr(self.sram, inst.dst, y, out_f32, "SFU dst SRAM")
         ops = rows * cols
         if self.cfg.timing == "rtl":
             dur = self._vec_chunks(rows, cols, s0_f32 or out_f32) * _RTL_SFU_CYC[sub]
         else:
             dur = self._ideal_vec_cycles(ops)
-        ranges = [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)]
-        self._schedule_comp("VEC", ops, dur, ranges)
+        self._schedule_comp("VEC", inst, ops, dur)
 
     def _exec_reduce(self, inst: Inst) -> None:
         sub, rows, cols = ReduceOp(inst.subop), inst.dim0, inst.dim1
@@ -602,15 +601,14 @@ class TileSim:
             y = np.sum(x, axis=1, dtype=np.float32)
         else:
             y = np.max(x, axis=1).astype(np.float32)
-        out_b = _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
+        _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
         ops = rows * cols
         if self.cfg.timing == "rtl":
             chunk_cyc = self._vec_chunks(rows, cols, s0_f32) * _RTL_REDUCE_CYC[sub]
             dur = chunk_cyc + rows * _RTL_REDUCE_ROW_CYC[sub]
         else:
             dur = self._ideal_vec_cycles(ops)
-        ranges = [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)]
-        self._schedule_comp("VEC", ops, dur, ranges)
+        self._schedule_comp("VEC", inst, ops, dur)
 
     def _exec_wait(self, inst: Inst) -> None:
         if not (1 <= inst.flags <= 3) or not (0 <= inst.slot <= 0xF):

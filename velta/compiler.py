@@ -20,13 +20,13 @@ import numpy as np
 from velta.helpers import align
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import (
-    ALU_UNARY, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag, alu,
-    decode_program, dma_gather, dma_load, dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, gemm_flags, halt,
-    reduce, sfu, vec_flags, wait_all, wait_comp, wait_dma,
+    AluOp, Bcast, GemmFmt, Inst, Op, ReduceOp, SfuOp, WaitFlag, alu, decode_program, dma_gather, dma_load,
+    dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, gemm_flags, halt, reduce, sfu, sram_ranges, vec_flags,
+    wait_all, wait_comp, wait_dma,
 )
-from velta.quant import GROUP_SIZE, pack_array, pack_blocks, quantize, row_bytes, tensor_nbytes, unpack_array
+from velta.quant import GROUP_SIZE, pack_array, pack_blocks, quantize, row_bytes, unpack_array
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
-from velta.sim import RTL_EXACT_CFG, TileConfig
+from velta.sim import RTL_EXACT_CFG, TileConfig, bank_mask
 
 _DIM_MAX = 4095  # 12-bit fields: GEMM N and K, vector cols, 2-D DMA rows and row bytes
 _ROWS_MAX = 65535  # 16-bit dim0: GEMM M and vector rows
@@ -128,75 +128,6 @@ class BankProof:
     detail: str = ""
 
 
-def _dma_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    sub = DmaOp(inst.subop)
-    if sub in (DmaOp.LOAD_1D, DmaOp.STORE_1D):
-        return [(inst.sram_addr, inst.size)] if inst.size > 0 else []
-    rows = (inst.size >> 12) & 0xFFF
-    nbytes = rows * (inst.size & 0xFFF)
-    if nbytes == 0:
-        return []
-    if sub == DmaOp.GATHER:
-        # The gather's index list sits in SRAM at `stride`, 4 bytes per row.
-        return [(inst.sram_addr, nbytes), (inst.stride, rows * 4)]
-    return [(inst.sram_addr, nbytes)]
-
-
-def _gemm_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    m, n, k = inst.dim0, inst.dim1, inst.dim2
-    fmt = GemmFmt(inst.subop)
-    if fmt == GemmFmt.BF16:
-        w_bytes = n * k * (4 if inst.flags & GemmFlag.SRC1_FP32 else 2)
-    else:
-        w_bytes = tensor_nbytes((n, k), fmt.name.lower())
-    out_fp32 = inst.flags & (GemmFlag.OUT_FP32 | GemmFlag.ACCUMULATE)
-    out_bytes = m * n * (4 if out_fp32 else 2)
-    return [(inst.src0, m * k * 2), (inst.src1, w_bytes), (inst.dst, out_bytes)]
-
-
-def _vec_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
-    rows, cols = inst.dim0, inst.dim1
-    src0_bytes = 4 if inst.flags & VecFlag.SRC0_FP32 else 2
-    out_bytes = 4 if inst.flags & VecFlag.OUT_FP32 else 2
-    out_count = rows if inst.op == Op.REDUCE else rows * cols
-    ranges = [(inst.src0, rows * cols * src0_bytes), (inst.dst, out_count * out_bytes)]
-    if inst.op == Op.ALU and AluOp(inst.subop) not in ALU_UNARY:
-        bcast = Bcast(inst.dim2)
-        counts = {Bcast.ELEM: rows * cols, Bcast.SCALAR: 1, Bcast.ROW: rows, Bcast.COL: cols}
-        src1_bytes = 4 if inst.flags & VecFlag.SRC1_FP32 else 2
-        ranges.append((inst.src1, counts[bcast] * src1_bytes))
-    return ranges
-
-
-def _inst_sram_ranges(inst: Inst) -> tuple[str, list[tuple[int, int]]]:
-    """The engine an instruction uses ("DMA", "COMP", or "CTRL") and the SRAM it touches."""
-    if inst.op == Op.DMA:
-        return "DMA", _dma_sram_ranges(inst)
-    if inst.op == Op.GEMM:
-        return "COMP", _gemm_sram_ranges(inst)
-    if inst.op in (Op.ALU, Op.SFU, Op.REDUCE):
-        return "COMP", _vec_sram_ranges(inst)
-    return "CTRL", []
-
-
-def _bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, bool]:
-    """A bit mask of the SRAM banks that `ranges` touch, and whether all of them fit."""
-    sram_bytes = cfg.sram_kb * 1024
-    bank_bytes = cfg.sram_bank_bytes
-    mask = 0
-    in_bounds = True
-    for addr, size in ranges:
-        if size <= 0:
-            continue
-        if addr < 0 or addr + size > sram_bytes:
-            in_bounds = False
-            continue
-        first = addr // bank_bytes
-        last = min(cfg.sram_banks - 1, (addr + size - 1) // bank_bytes)
-        mask |= ((1 << (last - first + 1)) - 1) << first
-    return mask, in_bounds
-
-
 def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG) -> BankProof:
     """Check a program statically for SRAM bank conflicts, OOB accesses, and a missing HALT.
 
@@ -244,13 +175,13 @@ def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig 
                 comp_banks = 0
             pc += 1
             continue
-        engine, ranges = _inst_sram_ranges(inst)
-        banks, in_bounds = _bank_mask(ranges, cfg)
+        ranges = sram_ranges(inst)
+        banks, in_bounds = bank_mask(ranges, cfg)
         if not in_bounds:
             oob += 1
             msg = f"SRAM OOB at pc={pc} ({inst.op.name}): {ranges} / {sram_bytes}"
             first_err = first_err or msg
-        if engine == "DMA":
+        if inst.op == Op.DMA:
             if banks & comp_banks:
                 conflicts += 1
                 msg = f"DMA/COMP conflict pc={pc}: dma=0x{banks:x} comp=0x{comp_banks:x}"
@@ -258,7 +189,7 @@ def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig 
             elif banks and comp_banks:
                 overlap += 1
             dma_banks[inst.slot] |= banks
-        elif engine == "COMP":
+        else:
             all_dma = dma_banks[0] | dma_banks[1] | dma_banks[2] | dma_banks[3]
             if banks & all_dma:
                 conflicts += 1
