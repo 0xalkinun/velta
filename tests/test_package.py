@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version() -> None:
-    assert velta.__version__ == "0.2.0"
+    assert velta.__version__ == "0.3.0"
     assert velta.ISA_VERSION == "v0.2"
 
 

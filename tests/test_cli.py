@@ -25,7 +25,7 @@ def _velta(*args: str) -> str:
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == "velta 0.2.0 (ISA v0.2)"
+    assert capsys.readouterr().out.strip() == "velta 0.3.0 (ISA v0.2)"
 
 
 def test_verify_mlp_matches_readme(capsys: pytest.CaptureFixture[str]) -> None:

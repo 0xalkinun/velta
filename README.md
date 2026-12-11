@@ -46,7 +46,7 @@ velta verify
 Expected output:
 
 ```text
-velta 0.2.0 (ISA v0.2)
+velta 0.3.0 (ISA v0.2)
 verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 

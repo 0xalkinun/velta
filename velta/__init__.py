@@ -22,7 +22,7 @@ from velta.sim import (
 )
 from velta.weights import SafetensorsStore, resolve_model_path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def compile(*args: Any, **kwargs: Any) -> Any:
