@@ -76,7 +76,8 @@ how `TileSim` counts cycles.
 | `EDGE_LPDDR5X_CFG` | 1 GHz | 68 GB/s | 4 MB | 32 | Idealized | Hypothetical. A chip with LPDDR5X memory. No RTL or silicon implements it. |
 
 All three move DMA data at the configured bandwidth, after a fixed startup cost per
-transfer.
+transfer. The `numerics` field sets how values are computed (section 5): `"rtl"` for
+`RTL_EXACT_CFG`, `"fast"` for the other two. It does not change cycle counts.
 
 The cost model is set by the config's `timing` field:
 
@@ -118,16 +119,50 @@ edge 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
 - **Timing.** The simulator tracks cycles per engine. DMA and compute overlap, and bank
   conflicts add stalls.
 
-`TileSim` runs `GEMM` as a NumPy float32 matrix multiply on dequantized weights, and
-`REDUCE SUM` with `np.sum`. NumPy and the BLAS library set the summation order. Outputs
-are deterministic on one machine, but the last bits can differ across machines. Results
-are not bit-exact against the RTL. Commercial co-simulation compares them within a small
-ULP tolerance.
+`TileConfig.numerics` picks one of two arithmetic models:
+
+- **`numerics="rtl"` (`RTL_EXACT_CFG`).** Bit-exact to the commercial RTL, and the same
+  on every machine (`velta/numerics.py`). Commercial co-simulation compares every output
+  with the RTL at 0 ULP. You cannot run that check with this repo alone.
+  `pytest tests/test_numerics.py` checks rules where the RTL differs from IEEE-754.
+- **`numerics="fast"` (the idealized configs).** NumPy float32. `GEMM` is a matrix
+  multiply on dequantized weights and `REDUCE SUM` uses `np.sum`. BLAS sets the summation
+  order, so the last bits can differ across machines and from the RTL.
+
+The RTL arithmetic is not IEEE-754:
+
+- **FP32 add and multiply** (`ALU`, `REDUCE SUM`, the SFU steps, GEMM accumulation, and the
+  multi-tile all-reduce) round to nearest even. A subnormal input reads as zero.
+  - Adding a zero returns the other operand unchanged, and zero plus zero is +0.
+    Otherwise an Inf or NaN operand gives Inf with the sign of the first one, so
+    Inf - Inf is Inf. A sum below the normal range becomes +0.
+  - Zero times anything, even Inf or NaN, is a signed zero. Otherwise an Inf or NaN
+    operand gives a signed Inf. A product that rounds below the normal range becomes a
+    signed zero.
+- **GEMM** treats each block of 32 K values as one dot product. It shifts every product
+  to the block's largest exponent, keeping 12 guard bits and rounding toward minus
+  infinity. It drops products 29 or more exponent steps below the largest, sums the rest
+  exactly, and rounds once to FP32 (+0 below the normal range). Then it adds the blocks
+  into the FP32 result in K order. BF16 Inf and NaN inputs count as large finite numbers here. An MX block with
+  scale byte 0 counts as zero. With `SRC1_FP32`, GEMM does one FP32 multiply and add per
+  K value, in order.
+- **`ALU MAX` and `MIN`** compare sign and magnitude bits. -0 equals +0, a NaN sorts
+  past Inf, and equal inputs return `src1`.
+- **`REDUCE`** gives lane i the columns i, i + 8, i + 16, and so on (steps of 4 for FP32
+  input). Each lane adds, or keeps the first largest value, in column order. A tree then
+  combines lanes i and i + 4, then i and i + 2, then 0 and 1.
+- **`RECIP` and `RSQRT`** start from a 64-entry seed table and take two Newton steps on
+  the FP32 adder and multiplier. **`EXP2`** rounds x to an integer k, evaluates a degree-6
+  polynomial in x - k the same way, and adds k to the exponent. Zero, Inf, NaN, negative,
+  subnormal, and out-of-range inputs give fixed results (see `sfu` in `velta/numerics.py`).
+- **BF16 outputs** round to nearest even and keep NaN a NaN. `COPY` and `CAST` from BF16
+  to BF16 copy the bits.
 
 ## 6. Co-simulation bundle
 
 `velta.export_cosim_bundle(...)` writes `program.vbin`, `dram_init.bin`,
 `dram_golden.bin`, and `manifest.json` (with `"isa_version": "v0.2"`). Commercial RTL
-co-simulation reads this bundle. `velta.verify_cosim_bundle(...)` re-runs the bundle on a
-fresh `TileSim` and checks that DRAM bytes and cycle count match the golden files. That
-checks the simulator against itself, not against RTL.
+co-simulation reads this bundle and, for `RTL_EXACT_CFG`, requires the RTL output bytes to
+equal the golden ones. `velta.verify_cosim_bundle(...)` re-runs the bundle on a fresh
+`TileSim` and checks that DRAM bytes and cycle count match the golden files. That checks
+the simulator against itself, not against RTL.

@@ -53,8 +53,8 @@ verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` (250 MHz) and compares the
 output to a float32 NumPy reference. `cos` is the cosine similarity to that reference.
 `bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the simulated cycle
-count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos` can vary
-across machines (see Known limitations).
+count: 32,334 cycles, or about 129 µs at 250 MHz. `TileSim` output is the same on every
+machine, but the last digits of `cos` can vary, because the NumPy reference uses BLAS.
 
 Two terms used everywhere:
 
@@ -113,7 +113,7 @@ Each token runs the shortest one that holds its position, so attention reads onl
 slots up to the position, rounded up to a power of two, or to `--max-ctx`.
 
 Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers and 6 attention layers, so each
-token runs 25 programs. The download is about 1.8 GB. A run takes about a minute on a
+token runs 25 programs. The download is about 1.8 GB. A run takes about 70 seconds on a
 desktop CPU:
 
 ```bash
@@ -162,9 +162,9 @@ mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | K
 
 The table comes from `transformers` because it runs the whole text in seconds. `TileSim`
 agrees with it. On the first 64 tokens of the text, with MX8 and `RTL_EXACT_CFG`, the mean
-cosine similarity of the logits is 0.9998, and the top token matches at 63 of 64
+cosine similarity of the logits is 0.9999, and the top token matches at 64 of 64
 positions. `--check-sim 64` runs those tokens on `TileSim` and prints the last line. It
-takes about 20 seconds on a desktop CPU.
+takes about 40 seconds on a desktop CPU.
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
@@ -173,7 +173,7 @@ velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
 ```text
 fp32, 519 tokens: perplexity 9.99
 mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | KL 0.0059
-TileSim, first 64 tokens: mean logit cosine 0.9998 | same top-1 at 63 of 64 positions
+TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 positions
 ```
 
 `pytest tests/test_runner.py -k simulator_matches_transformers` checks the same tokens.
@@ -262,12 +262,14 @@ How to read this table:
 - **MX4 costs accuracy.** On SmolLM-135M, MX4 layers with an MX8 head raise perplexity
   from 9.99 to 12.94. The top token matches float32 at 77.1% of positions
   ([Accuracy](#accuracy) has the command).
-- **Numerics are close, not bit-exact.** The simulator runs GEMM as a NumPy float32
-  matrix multiply on dequantized weights, and `REDUCE SUM` with `np.sum`. BLAS sets
-  summation order, so the last bits can differ across machines. Commercial RTL
-  co-simulation compares against the simulator within a small ULP tolerance.
-  `verify_cosim_bundle` checks only that the simulator reproduces its own output on the
-  same machine.
+- **Bit-exact to the RTL only with `RTL_EXACT_CFG`.** Its `numerics="rtl"` reproduces the
+  commercial RTL's arithmetic bit for bit, and commercial co-simulation checks every
+  output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
+  not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds GEMM
+  products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)). This
+  model is slower than NumPy float32. `KINTEX7_480T_CFG` and `EDGE_LPDDR5X_CFG` use
+  NumPy float32 (`numerics="fast"`), whose last bits can differ across machines.
+  `verify_cosim_bundle` checks only that the simulator reproduces its own output.
 - **The bank-conflict check is narrow.** It catches DMA and compute instructions that may
   touch the same SRAM bank between `WAIT`s. It does not check two DMAs against each
   other, or check the order of DRAM reads and writes.
@@ -312,6 +314,7 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/ir.py` | Graph IR (10 ops) and helpers such as `rmsnorm`, `sdpa`, `conv2d` |
 | `velta/compiler.py` | Compiler and bank-conflict check |
 | `velta/sim.py` | `TileSim` and the three timing configs |
+| `velta/numerics.py` | Bit-exact model of the RTL arithmetic |
 | `velta/torch_frontend.py` | PyTorch frontend |
 | `velta/dsl.py` | `@velta.kernel` DSL |
 | `velta/runner.py` | LLM runner |

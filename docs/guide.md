@@ -469,8 +469,8 @@ conflict.
 | `velta verify --target transformer` | RMSNorm, causal attention, SwiGLU | torch | `cos=0.999991 ... cycles=31902` |
 | `velta verify --target deltanet` | one GatedDeltaNet-style state update | torch | `cos=0.999974 ... cycles=6103` |
 
-The last digits of `cos` can differ across machines because BLAS sets NumPy's matrix
-multiply order.
+`TileSim` output is the same on every machine. The last digits of `cos` can still
+differ, because BLAS sets the summation order of the NumPy or PyTorch reference.
 
 ## 8. Tests
 
