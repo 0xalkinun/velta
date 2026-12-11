@@ -179,6 +179,11 @@ def _accuracy(ns: argparse.Namespace) -> int:
     if tok and tok != ns.model and resolve_model_path(tok, missing_ok=True) != model_dir:
         raise CliError(f"{ns.tokens} holds token ids for {tok}, not for {ns.model}")
     _check_ids(ids, model_dir)
+    import transformers
+
+    # Keep stderr clean: no weight-loading progress bars or fallback warnings.
+    transformers.logging.set_verbosity_error()
+    transformers.logging.disable_progress_bar()
     head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
     ref, _ = hf_logits(model_dir, ids)
     logits, bits = hf_logits(model_dir, ids, ns.fmt, head_fmt)
