@@ -1,7 +1,8 @@
 """TileSim: a functional and cycle-level simulator for Velta's 8-opcode ISA.
 
 Compute timing uses formulas fitted to the commercial RTL for `timing="rtl"` and an idealized model for
-`timing="ideal"`. Numerics come from NumPy, so they are close to the RTL but not bit-exact.
+`timing="ideal"`. Numerics are bit-exact to the RTL for `numerics="rtl"` (velta/numerics.py) and plain
+NumPy float32 for `numerics="fast"`.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from velta import numerics
 from velta.isa import (
     ALU_UNARY, ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag,
     decode_program, encode_program,
@@ -34,6 +36,10 @@ class TileConfig:
     formulas fitted to the commercial RTL. "ideal" charges a GEMM
     mac_pipe_lat + ceil(M*N*K / macs_per_cycle) cycles and every vector instruction
     vec_pipe_lat + ceil(rows*cols / vec_lanes) cycles. DMA timing is the same for both.
+
+    `numerics` picks how TileSim computes values. "rtl" reproduces the RTL's arithmetic bit
+    for bit (velta/numerics.py). "fast" uses NumPy float32 and BLAS, whose summation order
+    can change the last bits across machines. Neither changes cycle counts.
     """
 
     name: str = "Velta-RTL-AXI4"
@@ -52,10 +58,13 @@ class TileConfig:
     mac_pj_per_op: float = 0.25
     vec_pj_per_op: float = 0.8
     timing: Literal["rtl", "ideal"] = "rtl"
+    numerics: Literal["rtl", "fast"] = "rtl"
 
     def __post_init__(self) -> None:
         if self.timing not in ("rtl", "ideal"):
             raise ValueError(f"TileConfig timing must be 'rtl' or 'ideal', got {self.timing!r}")
+        if self.numerics not in ("rtl", "fast"):
+            raise ValueError(f"TileConfig numerics must be 'rtl' or 'fast', got {self.numerics!r}")
 
     @property
     def dram_bytes_per_cyc(self) -> float:
@@ -72,12 +81,12 @@ RTL_EXACT_CFG = TileConfig()
 # 8 lanes, so this does not predict the RTL on that board.
 KINTEX7_480T_CFG = TileConfig(
     name="Velta-Kintex7-480T", clock_ghz=0.2, dram_bw_gbs=12.8, dram_startup_cyc=20,
-    dram_gather_row_cyc=12, vec_lanes=32, timing="ideal",
+    dram_gather_row_cyc=12, vec_lanes=32, timing="ideal", numerics="fast",
 )
 # Hypothetical: a 1 GHz chip with LPDDR5X memory. No RTL or silicon implements it.
 EDGE_LPDDR5X_CFG = TileConfig(
     name="Velta-Edge-LPDDR5X", clock_ghz=1.0, dram_bw_gbs=68.0, dram_gather_row_cyc=12,
-    vec_lanes=32, sram_kb=4096, dram_pj_per_byte=40.0, timing="ideal",
+    vec_lanes=32, sram_kb=4096, dram_pj_per_byte=40.0, timing="ideal", numerics="fast",
 )
 
 # Constants for timing="rtl". All of them are fitted to cycle counts of the commercial
@@ -508,16 +517,18 @@ class TileSim:
             b_shape = (k, n) if trans_b else (n, k)
             b = _read_arr(self.sram, inst.src1, b_shape, src1_f32, "GEMM src1 SRAM")
             w_nbytes = n * k * (4 if src1_f32 else 2)
-            out = (a @ (b if trans_b else b.T)).astype(np.float32)
+            w = b.T if trans_b else b
         else:
             fmt = "mx4" if fmt_e == GemmFmt.MX4 else "mx8"
             w_nbytes = tensor_nbytes((n, k), fmt)
             _check_bounds(len(self.sram), inst.src1, w_nbytes, "GEMM src1 SRAM")
-            packed = memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes]
-            w = dequantize(unpack_blocks(packed, fmt, (n, k)))
-            out = (a @ w.T).astype(np.float32)
-        if acc:
-            out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
+            w = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
+        acc0 = self.sram_read_fp32(inst.dst, (m, n)) if acc else np.zeros((m, n), np.float32)
+        if self.cfg.numerics == "rtl":
+            out = numerics.gemm(a, w, src1_f32, acc0)
+        else:
+            w = w if fmt_e == GemmFmt.BF16 else dequantize(w)
+            out = (a @ w.T + acc0).astype(np.float32) if acc else (a @ w.T).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
         macs = m * n * k
         if self.cfg.timing == "rtl" and m > 0 and n > 0:
@@ -581,15 +592,19 @@ class TileSim:
             s1_shape = s1_shapes[bcast]
             x1 = _read_arr(self.sram, inst.src1, s1_shape, s1_f32, "ALU src1 SRAM")
             ranges.append((inst.src1, int(math.prod(s1_shape)) * (4 if s1_f32 else 2)))
-            y = _ALU_BINARY[sub](x0, x1)
+            y = numerics.alu(sub, x0, x1) if self.cfg.numerics == "rtl" else _ALU_BINARY[sub](x0, x1)
         elif sub == AluOp.NEG:
             y = -x0
         elif sub == AluOp.ABS:
             y = np.abs(x0)
         else:
             y = x0  # COPY and CAST: the dtype changes on write
-        y = np.asarray(y, dtype=np.float32)
-        out_b = _write_arr(self.sram, inst.dst, y, out_f32, "ALU dst SRAM")
+        if sub in (AluOp.COPY, AluOp.CAST) and not (s0_f32 or out_f32):  # BF16 bits, NaN payloads too
+            out_b = rows * cols * 2
+            _check_bounds(len(self.sram), inst.dst, out_b, "ALU dst SRAM")
+            self.sram[inst.dst : inst.dst + out_b] = self.sram[inst.src0 : inst.src0 + out_b]
+        else:
+            out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "ALU dst SRAM")
         ranges.append((inst.dst, out_b))
         ops = rows * cols
         if self.cfg.timing == "rtl":
@@ -604,7 +619,9 @@ class TileSim:
         s0_f32 = bool(inst.flags & VecFlag.SRC0_FP32)
         out_f32 = bool(inst.flags & VecFlag.OUT_FP32)
         x = _read_arr(self.sram, inst.src0, (rows, cols), s0_f32, "SFU src0 SRAM")
-        if sub == SfuOp.EXP2:
+        if self.cfg.numerics == "rtl":
+            y = numerics.sfu(sub, x)
+        elif sub == SfuOp.EXP2:
             y = np.exp2(x)
         elif sub == SfuOp.RECIP:
             y = np.float32(1.0) / x
@@ -627,7 +644,12 @@ class TileSim:
         s0_f32 = bool(inst.flags & VecFlag.SRC0_FP32)
         out_f32 = bool(inst.flags & VecFlag.OUT_FP32)
         x = _read_arr(self.sram, inst.src0, (rows, cols), s0_f32, "REDUCE src0 SRAM")
-        y = np.sum(x, axis=1, dtype=np.float32) if sub == ReduceOp.SUM else np.max(x, axis=1).astype(np.float32)
+        if self.cfg.numerics == "rtl":
+            y = numerics.reduce(sub, x, 4 if s0_f32 else 8)
+        elif sub == ReduceOp.SUM:
+            y = np.sum(x, axis=1, dtype=np.float32)
+        else:
+            y = np.max(x, axis=1).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
         ops = rows * cols
         if self.cfg.timing == "rtl":
@@ -710,6 +732,7 @@ def verify_cosim_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     tile_cfg = dict(manifest["tile_cfg"])
     # Bundles written before `timing` existed chose RTL timing when vec_lanes <= 8.
     tile_cfg.setdefault("timing", "rtl" if tile_cfg["vec_lanes"] <= 8 else "ideal")
+    tile_cfg.setdefault("numerics", "fast")  # bundles written before `numerics` existed
     dram_mb = max(4, (len(dram_init) + (1 << 20) - 1) >> 20)
     sim = TileSim(dram_mb=dram_mb, cfg=TileConfig(**tile_cfg))
     sim.dram_write(0, dram_init)

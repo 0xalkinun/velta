@@ -163,7 +163,7 @@ except ValueError as err:
 
 ```text
 same cfg: 32334 cycles
-Backend config 'Velta-Edge-LPDDR5X' differs from compiled config 'Velta-RTL-AXI4' in clock_ghz, dram_bw_gbs, dram_gather_row_cyc, vec_lanes, sram_kb, dram_pj_per_byte, timing; pass the same cfg= to both
+Backend config 'Velta-Edge-LPDDR5X' differs from compiled config 'Velta-RTL-AXI4' in clock_ghz, dram_bw_gbs, dram_gather_row_cyc, vec_lanes, sram_kb, dram_pj_per_byte, timing, numerics; pass the same cfg= to both
 ```
 
 ## 3. Hand-written kernels (`@velta.kernel`)

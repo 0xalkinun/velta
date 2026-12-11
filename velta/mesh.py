@@ -25,6 +25,7 @@ from velta.compiler import (
 from velta.helpers import align, is_int
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
+from velta.numerics import fold_add
 from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, unpack_array
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
@@ -171,8 +172,8 @@ class CompiledMesh:
 class SimMeshBackend:
     """N-tile Python mesh backend [sim-mesh-*]: one TileSim per tile.
 
-    The all-reduce sums tiles in FP32 with NumPy and rounds to BF16. Its modeled cost goes
-    into `noc_cycles`, not `cycles`.
+    The all-reduce adds the tiles in order in FP32 (the RTL adder when cfg.numerics is "rtl")
+    and rounds to BF16. Its modeled cost goes into `noc_cycles`, not `cycles`.
     """
 
     def __init__(self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG) -> None:
@@ -222,10 +223,13 @@ class SimMeshBackend:
         if st.vec_len == 0:
             return
         nbytes = st.vec_len * 2
-        parts = [bytes(tile.sram[st.src_sram : st.src_sram + nbytes]) for tile in self.tiles]
-        acc = bf16_bytes_to_f32(parts[0], (st.vec_len,))
-        for part in parts[1:]:
-            acc = (acc + bf16_bytes_to_f32(part, (st.vec_len,))).astype(np.float32)
+        parts = [bf16_bytes_to_f32(tile.sram[st.src_sram : st.src_sram + nbytes], (st.vec_len,)) for tile in self.tiles]
+        if self.cfg.numerics == "rtl":
+            acc = fold_add(parts[0], np.stack(parts[1:], -1))
+        else:
+            acc = parts[0]
+            for part in parts[1:]:
+                acc = (acc + part).astype(np.float32)
         total = f32_to_bf16_bytes(acc)
         for tile in self.tiles:
             tile.sram[st.dst_sram : st.dst_sram + nbytes] = total

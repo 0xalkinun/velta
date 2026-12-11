@@ -21,9 +21,9 @@ from velta.sim import (
 )
 
 
-@pytest.fixture
-def sim() -> TileSim:
-    return TileSim(dram_mb=4, cfg=KINTEX7_480T_CFG)
+@pytest.fixture(params=["fast", "rtl"])
+def sim(request) -> TileSim:
+    return TileSim(dram_mb=4, cfg=replace(KINTEX7_480T_CFG, numerics=request.param))
 
 
 # ---------------------------------------------------------------------------
@@ -434,10 +434,10 @@ def _cycles(cfg: TileConfig, prog: list[Inst]) -> int:
     return TileSim(dram_mb=1, cfg=cfg).run(prog).total_cycles
 
 
-def test_each_config_names_its_timing_model() -> None:
-    assert RTL_EXACT_CFG.timing == "rtl"
-    assert KINTEX7_480T_CFG.timing == "ideal"
-    assert EDGE_LPDDR5X_CFG.timing == "ideal"
+def test_each_config_names_its_timing_and_numerics() -> None:
+    assert (RTL_EXACT_CFG.timing, RTL_EXACT_CFG.numerics) == ("rtl", "rtl")
+    assert (KINTEX7_480T_CFG.timing, KINTEX7_480T_CFG.numerics) == ("ideal", "fast")
+    assert (EDGE_LPDDR5X_CFG.timing, EDGE_LPDDR5X_CFG.numerics) == ("ideal", "fast")
 
 
 def test_timing_field_not_vec_lanes_picks_the_cost_model() -> None:
@@ -455,9 +455,11 @@ def test_cfg_none_means_rtl_exact_cfg() -> None:
     assert TileSim(dram_mb=1, cfg=None).cfg is RTL_EXACT_CFG
 
 
-def test_unknown_timing_model_rejected() -> None:
+def test_unknown_timing_model_or_numerics_rejected() -> None:
     with pytest.raises(ValueError, match="timing"):
         TileConfig(timing="RTL")
+    with pytest.raises(ValueError, match="numerics"):
+        TileConfig(numerics="exact")
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +497,7 @@ def small_bundle(sim: TileSim, tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize("cfg", [KINTEX7_480T_CFG, RTL_EXACT_CFG], ids=["kintex7", "rtl"])
 def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_path: Path) -> None:
-    # Bundles written before `timing` existed have no such key in tile_cfg.
+    # Bundles written before `timing` or `numerics` existed have no such keys in tile_cfg.
     bundle = tmp_path / "old"
     export_cosim_bundle(
         bundle, sim=TileSim(dram_mb=4, cfg=cfg), program=COPY_16_BYTES[:-1] + EXP2_X1024, dram_used=32,
@@ -503,7 +505,7 @@ def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_pat
     )
     manifest_path = bundle / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    del manifest["tile_cfg"]["timing"]
+    del manifest["tile_cfg"]["timing"], manifest["tile_cfg"]["numerics"]
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     verify_cosim_bundle(bundle)
 

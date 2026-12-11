@@ -6,12 +6,15 @@ that plain IEEE float32 gets wrong, so a change that breaks them fails here too.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from velta import numerics
-from velta.isa import AluOp, ReduceOp, SfuOp
+from velta.isa import AluOp, GemmFlag, GemmFmt, ReduceOp, SfuOp, alu, gemm, halt, reduce, sfu
 from velta.quant import pack_blocks, quantize, unpack_blocks
+from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
 
 
 @pytest.fixture(autouse=True)
@@ -123,3 +126,26 @@ def test_reduce_sum_lane_order() -> None:
     x[0, [0, 8, 16]] = [2.0**24, 1, -(2.0**24)]
     x[0, [1, 2, 3, 4, 5, 6, 7]] = 1
     assert numerics.reduce(ReduceOp.SUM, x, 8)[0] == 7
+
+
+def test_numerics_do_not_change_cycles() -> None:
+    rng = np.random.default_rng(7)
+    a = rng.standard_normal((4, 64)).astype(np.float32)
+    w = pack_blocks(quantize(rng.standard_normal((64, 64)).astype(np.float32), "mx4"))
+    prog = [
+        gemm(0x8000, 0, 0x1000, 4, 64, 64, fmt=GemmFmt.MX4),
+        gemm(0x9000, 0, 0, 4, 4, 64, fmt=GemmFmt.BF16, flags=GemmFlag.OUT_FP32),
+        alu(AluOp.MUL, 0xA000, 0, 0, 4, 64),
+        sfu(SfuOp.EXP2, 0xB000, 0, 4, 64),
+        reduce(ReduceOp.SUM, 0xC000, 0, 4, 64),
+        halt(),
+    ]
+    for cfg in (RTL_EXACT_CFG, KINTEX7_480T_CFG, EDGE_LPDDR5X_CFG):
+        counts = set()
+        for num in ("rtl", "fast"):
+            sim = TileSim(dram_mb=1, cfg=replace(cfg, numerics=num))
+            sim.sram_write_bf16(0, a)
+            sim.sram[0x1000 : 0x1000 + len(w)] = w
+            st = sim.run(prog)
+            counts.add((st.total_cycles, st.mac_busy_cycles, st.vec_busy_cycles, st.energy_pj))
+        assert len(counts) == 1
