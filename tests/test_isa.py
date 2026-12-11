@@ -5,35 +5,9 @@ from __future__ import annotations
 import pytest
 
 from velta.isa import (
-    INST_BYTES,
-    ISA_VERSION,
-    AluOp,
-    Bcast,
-    DmaOp,
-    GemmFlag,
-    GemmFmt,
-    Inst,
-    Op,
-    ReduceOp,
-    SfuOp,
-    VecFlag,
-    WaitFlag,
-    alu,
-    decode_program,
-    dma_gather,
-    dma_load,
-    dma_load_2d,
-    dma_store,
-    dma_store_2d,
-    encode_program,
-    gemm,
-    halt,
-    loop,
-    reduce,
-    sfu,
-    wait_all,
-    wait_comp,
-    wait_dma,
+    INST_BYTES, ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag, alu,
+    decode_program, dma_gather, dma_load, dma_load_2d, dma_store, dma_store_2d, encode_program, gemm, halt, loop,
+    reduce, sfu, wait_all, wait_comp, wait_dma,
 )
 
 

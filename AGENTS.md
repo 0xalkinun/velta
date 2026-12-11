@@ -11,7 +11,7 @@ are commercial and live elsewhere.
 3. State known limitations plainly. Never call the simulator bit-exact or
    hardware-measured. Always label `EDGE_LPDDR5X_CFG` as hypothetical.
 4. Write in plain English. Short sentences, no marketing words, no em dashes.
-5. No code golf: one idea per line, new lines under 100 characters.
+5. No code golf: one idea per line, lines under 120 characters.
 6. Prefer deleting code to adding it. Keep the core to Python and NumPy. PyTorch stays
    optional.
 7. Keep the ISA small. Add an instruction only if a real model shows it helps.

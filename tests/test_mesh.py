@@ -7,15 +7,8 @@ import pytest
 
 from helpers import SMOLLM, cosine, swiglu
 from velta import (
-    EDGE_LPDDR5X_CFG,
-    KINTEX7_480T_CFG,
-    RTL_EXACT_CFG,
-    IRGraph,
-    SimBackend,
-    SimMeshBackend,
-    TileConfig,
-    VerilatorMeshBackend,
-    compile_mesh,
+    EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, IRGraph, SimBackend, SimMeshBackend, TileConfig,
+    VerilatorMeshBackend, compile_mesh,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
 

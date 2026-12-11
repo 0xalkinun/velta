@@ -18,38 +18,10 @@ from velta.compiler import BankProof, verify_zero_bank_conflicts
 from velta.helpers import align, check_shape
 from velta.ir import DTYPES
 from velta.isa import (
-    AluOp,
-    Bcast,
-    GemmFmt,
-    Inst,
-    ReduceOp,
-    SfuOp,
-    alu,
-    dma_gather,
-    dma_load,
-    dma_load_2d,
-    dma_store,
-    dma_store_2d,
-    encode_program,
-    gemm,
-    gemm_flags,
-    halt,
-    loop,
-    reduce,
-    sfu,
-    vec_flags,
-    wait_all,
-    wait_comp,
-    wait_dma,
+    AluOp, Bcast, GemmFmt, Inst, ReduceOp, SfuOp, alu, dma_gather, dma_load, dma_load_2d, dma_store, dma_store_2d,
+    encode_program, gemm, gemm_flags, halt, loop, reduce, sfu, vec_flags, wait_all, wait_comp, wait_dma,
 )
-from velta.quant import (
-    FORMATS,
-    QuantTensor,
-    pack_array,
-    pack_blocks,
-    tensor_nbytes,
-    unpack_array,
-)
+from velta.quant import FORMATS, QuantTensor, pack_array, pack_blocks, tensor_nbytes, unpack_array
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 

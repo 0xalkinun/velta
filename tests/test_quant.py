@@ -7,22 +7,8 @@ import pytest
 
 from helpers import SMOLLM, cosine
 from velta.quant import (
-    BITS_PER_ELEM,
-    BLOCK_BYTES,
-    FORMATS,
-    FP4_E2M1_LUT,
-    GROUP_SIZE,
-    bf16_bytes_to_f32,
-    bf16_round,
-    bf16_u16_to_f32,
-    dequantize,
-    f32_to_bf16_bytes,
-    f32_to_bf16_u16,
-    pack_blocks,
-    quantize,
-    row_bytes,
-    tensor_nbytes,
-    unpack_blocks,
+    BITS_PER_ELEM, BLOCK_BYTES, FORMATS, FP4_E2M1_LUT, GROUP_SIZE, bf16_bytes_to_f32, bf16_round, bf16_u16_to_f32,
+    dequantize, f32_to_bf16_bytes, f32_to_bf16_u16, pack_blocks, quantize, row_bytes, tensor_nbytes, unpack_blocks,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
 

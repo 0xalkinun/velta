@@ -16,30 +16,11 @@ from typing import Any, Literal
 import numpy as np
 
 from velta.isa import (
-    ALU_UNARY,
-    ISA_VERSION,
-    AluOp,
-    Bcast,
-    DmaOp,
-    GemmFlag,
-    GemmFmt,
-    Inst,
-    Op,
-    ReduceOp,
-    SfuOp,
-    VecFlag,
-    WaitFlag,
-    decode_program,
-    encode_program,
+    ALU_UNARY, ISA_VERSION, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag, WaitFlag,
+    decode_program, encode_program,
 )
 from velta.quant import (
-    QuantTensor,
-    bf16_u16_to_f32,
-    dequantize,
-    f32_to_bf16_bytes,
-    pack_blocks,
-    tensor_nbytes,
-    unpack_blocks,
+    QuantTensor, bf16_u16_to_f32, dequantize, f32_to_bf16_bytes, pack_blocks, tensor_nbytes, unpack_blocks,
 )
 
 

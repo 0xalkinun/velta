@@ -7,23 +7,8 @@ import pytest
 
 from helpers import ALL_FP32, FP32_IN_OUT, align64, cosine, swiglu
 from velta.isa import (
-    AluOp,
-    Bcast,
-    GemmFmt,
-    ReduceOp,
-    SfuOp,
-    VecFlag,
-    alu,
-    dma_load,
-    dma_store,
-    encode_program,
-    gemm,
-    halt,
-    reduce,
-    sfu,
-    wait_all,
-    wait_comp,
-    wait_dma,
+    AluOp, Bcast, GemmFmt, ReduceOp, SfuOp, VecFlag, alu, dma_load, dma_store, encode_program, gemm, halt, reduce, sfu,
+    wait_all, wait_comp, wait_dma,
 )
 from velta.quant import bf16_round, dequantize, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
