@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import itertools
 import math
 from typing import Any
@@ -45,6 +45,17 @@ def _unpack_arr(raw: bytes, shape: tuple[int, ...], dtype: str) -> np.ndarray:
     if dtype in ("fp32", "u32"):
         return np.frombuffer(raw, dtype="<f4" if dtype == "fp32" else "<u4", count=int(math.prod(shape))).reshape(shape).copy()
     raise ValueError(f"Unsupported dtype {dtype!r}")
+
+
+def _check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
+    """Raise ValueError if `backend` runs a TileConfig with other values than `compiled`."""
+    params = [f.name for f in fields(TileConfig) if f.name != "name"]
+    diff = [p for p in params if getattr(backend.cfg, p) != getattr(compiled, p)]
+    if diff:
+        raise ValueError(
+            f"Backend config {backend.cfg.name!r} differs from compiled config "
+            f"{compiled.name!r} in {', '.join(diff)}; pass the same cfg= to both"
+        )
 
 
 def _float_or_bool(arr: np.ndarray) -> bool:
@@ -1087,6 +1098,11 @@ class CompiledGraph:
         return reg is not None and self in reg
 
     def load_into(self, backend: VeltaBackend, *, force: bool = False) -> bool:
+        """Write weights and initial states to backend DRAM. execute() calls this too.
+
+        Raises ValueError if the backend's config differs from the compiled one.
+        """
+        _check_backend_cfg(self.cfg, backend)
         if not force and self._is_resident(backend):
             return False
         if _KNOWN_SEQ.get(backend) != backend._dram_write_seq:

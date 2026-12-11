@@ -9,8 +9,8 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import (
-    BankProof, CompiledGraph, _align, _pack_inputs, _unpack_arr, compile_graph,
-    verify_zero_bank_conflicts,
+    BankProof, CompiledGraph, _align, _check_backend_cfg, _pack_inputs, _unpack_arr,
+    compile_graph, verify_zero_bank_conflicts,
 )
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
@@ -67,8 +67,7 @@ class CompiledMesh:
 
     def execute(self, backend: Any, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], ExecResult]:
         if isinstance(backend, (VeltaBackend, SimMeshBackend, VerilatorMeshBackend)):
-            if (self.cfg.sram_kb, self.cfg.sram_banks) != (backend.cfg.sram_kb, backend.cfg.sram_banks):
-                raise ValueError(f"Backend SRAM ({backend.cfg.sram_kb}KB, {backend.cfg.sram_banks} banks) != compiled ({self.cfg.sram_kb}KB, {self.cfg.sram_banks} banks)")
+            _check_backend_cfg(self.cfg, backend)
         if self.n_tiles == 1 and isinstance(backend, VeltaBackend):
             assert self._single is not None
             return self._single.execute(backend, inputs)

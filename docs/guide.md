@@ -118,11 +118,10 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 
 ### Use the same config everywhere
 
-**Warning:** nothing checks that the compiler and backend use the same config.
-`compile_graph` defaults to `RTL_EXACT_CFG`, while `SimBackend()` without `cfg=` defaults
-to the hypothetical `EDGE_LPDDR5X_CFG`. A program compiled for `RTL_EXACT_CFG` then
-silently runs with EDGE timing. Pass the same `cfg=` to both. This example runs the
-`velta verify --target mlp` graph both ways:
+A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
+`CompiledKernel.run`, and `CompiledMesh.execute` raise a `ValueError` if the backend
+uses a config with other values. This example runs the `velta verify --target mlp`
+graph on a matching backend, then on an `EDGE_LPDDR5X_CFG` backend:
 
 ```python
 import numpy as np
@@ -139,16 +138,17 @@ g.mark_output(g.swiglu(x, *ws, fmt="mx8"))
 cg = velta.compile_graph(g, cfg=velta.RTL_EXACT_CFG)
 xin = {"x": rng.standard_normal((2, 128)).astype(np.float32)}
 _, same = cg.execute(velta.SimBackend(dram_mb=16, cfg=velta.RTL_EXACT_CFG), xin)
-_, mixed = cg.execute(velta.SimBackend(dram_mb=16), xin)
-print("same cfg:", same.cycles, "cycles; default SimBackend():", mixed.cycles, "cycles")
+print("same cfg:", same.cycles, "cycles")
+try:
+    cg.execute(velta.SimBackend(dram_mb=16, cfg=velta.EDGE_LPDDR5X_CFG), xin)
+except ValueError as err:
+    print(err)
 ```
 
 ```text
-same cfg: 32334 cycles; default SimBackend(): 3485 cycles
+same cfg: 32334 cycles
+Backend config 'Velta-Edge-LPDDR5X' differs from compiled config 'Velta-RTL-AXI4' in clock_ghz, dram_bw_gbs, dram_gather_row_cyc, vec_lanes, sram_kb, dram_pj_per_byte, timing; pass the same cfg= to both
 ```
-
-The second run uses `EDGE_LPDDR5X_CFG` (1 GHz) timing. Its cycle count is 9.3x smaller
-and says nothing about the RTL.
 
 ## 3. Hand-written kernels (`@velta.kernel`)
 

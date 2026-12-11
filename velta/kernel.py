@@ -9,7 +9,9 @@ import math
 from typing import Any
 import numpy as np
 
-from velta.compiler import BankProof, _align, _pack_arr, _unpack_arr, verify_zero_bank_conflicts
+from velta.compiler import (
+    BankProof, _align, _check_backend_cfg, _pack_arr, _unpack_arr, verify_zero_bank_conflicts,
+)
 from velta.ir import DTYPES
 from velta.isa import (
     AluOp, Bcast, GemmFlag, GemmFmt, Inst, ReduceOp, SfuOp, VecFlag, alu, dma_gather,
@@ -192,6 +194,7 @@ class CompiledKernel:
     dram_used: int
 
     def run(self, backend: VeltaBackend, **kwargs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
+        _check_backend_cfg(self.cfg, backend)
         for nm, arg in self.args.items():
             if arg.is_output:
                 continue

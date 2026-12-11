@@ -8,6 +8,7 @@ import pytest
 from helpers import SMOLLM, cosine, swiglu
 from velta import (
     EDGE_LPDDR5X_CFG,
+    KINTEX7_480T_CFG,
     RTL_EXACT_CFG,
     IRGraph,
     SimBackend,
@@ -360,9 +361,13 @@ def two_linear_graph(two_layer_weights) -> IRGraph:
             2, lambda: SimMeshBackend(2, dram_mb=8, cfg=FOUR_BANK_CFG), id="2x-bank-count"
         ),
         pytest.param(1, lambda: SimBackend(dram_mb=8, cfg=EDGE_LPDDR5X_CFG), id="1x-sram-size"),
+        pytest.param(
+            2, lambda: SimMeshBackend(2, dram_mb=8, cfg=KINTEX7_480T_CFG), id="2x-timing"
+        ),
+        pytest.param(1, lambda: SimBackend(dram_mb=8, cfg=KINTEX7_480T_CFG), id="1x-timing"),
     ],
 )
-def test_execute_rejects_backend_with_other_sram_layout(two_linear_graph, n_tiles, make_backend):
+def test_execute_rejects_backend_with_other_cfg(two_linear_graph, n_tiles, make_backend):
     shard = {"w1": "col", "w2": "row"} if n_tiles > 1 else {}
     cm = compile_mesh(two_linear_graph, n_tiles, shard, cfg=RTL_EXACT_CFG)
     with pytest.raises(ValueError):

@@ -202,13 +202,6 @@ How to read this table:
 
 ## Known limitations
 
-- **Mixing configs is silent.** Compiling for `RTL_EXACT_CFG` and running on a default
-  `SimBackend()` gets EDGE timing (9.3x fewer cycles in
-  [one example](docs/guide.md#use-the-same-config-everywhere)). Pass the same `cfg=` to
-  both. `SimBackend()`, `TileSim()`, `NativeBackend(kind="sim")`, and
-  `velta.load_model()` default to the hypothetical `EDGE_LPDDR5X_CFG`. `velta.compile`,
-  `compile_graph`, `@velta.kernel`, `compile_mesh`, and `velta run` default to
-  `RTL_EXACT_CFG`.
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
 - **Numerics are close, not bit-exact.** The simulator runs GEMM as a NumPy float32
   matrix multiply on dequantized weights, and `REDUCE SUM` with `np.sum`. BLAS sets

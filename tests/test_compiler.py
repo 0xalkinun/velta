@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -12,7 +13,7 @@ from velta.compiler import compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph
 from velta.isa import dma_load, halt, loop
 from velta.runtime import SimBackend
-from velta.sim import RTL_EXACT_CFG, TileConfig
+from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
 
 # 32 KB of SRAM (4 KB per bank) forces spills and DRAM-streamed tensors.
@@ -572,6 +573,45 @@ def test_gather_input_index_checked_through_view_and_slice() -> None:
 )
 def test_bank_check_rejects_malformed_program(prog) -> None:
     assert not verify_zero_bank_conflicts(prog, RTL_EXACT_CFG).verified
+
+
+# ---------------------------------------------------------------------------
+# Compiled config versus backend config
+# ---------------------------------------------------------------------------
+
+NEG_INPUT = {"x": np.ones((1, 8), np.float32)}
+
+
+def _neg_graph() -> IRGraph:
+    g = IRGraph("neg")
+    g.mark_output(g.alu("neg", g.input("x", (1, 8), "bf16")))
+    return g
+
+
+@pytest.mark.parametrize(
+    ("compiled", "backend", "field"),
+    [
+        (RTL_EXACT_CFG, EDGE_LPDDR5X_CFG, "sram_kb"),
+        (EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, "sram_kb"),
+        (RTL_EXACT_CFG, KINTEX7_480T_CFG, "vec_lanes"),
+        (RTL_EXACT_CFG, replace(RTL_EXACT_CFG, timing="ideal"), "timing"),
+    ],
+    ids=["rtl-on-edge", "edge-on-rtl", "rtl-on-kintex7", "timing-only"],
+)
+def test_execute_rejects_backend_with_other_cfg(compiled, backend, field: str) -> None:
+    cg = compile_graph(_neg_graph(), cfg=compiled)
+    with pytest.raises(ValueError) as info:
+        cg.execute(_backend(backend), NEG_INPUT)
+    msg = str(info.value)
+    assert f"Backend config {backend.name!r}" in msg
+    assert f"compiled config {compiled.name!r}" in msg
+    assert field in msg
+
+
+def test_execute_ignores_cfg_name() -> None:
+    cg = compile_graph(_neg_graph(), cfg=RTL_EXACT_CFG)
+    outs, _ = cg.execute(_backend(replace(RTL_EXACT_CFG, name="my-rtl")), NEG_INPUT)
+    assert np.array_equal(next(iter(outs.values())), -NEG_INPUT["x"])
 
 
 # ---------------------------------------------------------------------------

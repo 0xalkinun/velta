@@ -13,7 +13,7 @@ from velta.isa import GemmFmt, dma_load, gemm, halt
 from velta.kernel import KernelBuilder, kernel
 from velta.quant import dequantize, quantize
 from velta.runtime import SimBackend
-from velta.sim import RTL_EXACT_CFG
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 
 
 @kernel
@@ -101,6 +101,13 @@ def test_loop_kernel_repeats_body() -> None:
     outs, res = lk.run(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), x=v)
     assert res.bank_conflicts == 0
     assert np.allclose(outs["y"], v * 8.0)
+
+
+def test_run_rejects_backend_with_other_cfg() -> None:
+    lk = loop_add_kernel()
+    backend = SimBackend(dram_mb=8, cfg=KINTEX7_480T_CFG)
+    with pytest.raises(ValueError, match="'Velta-Kintex7-480T'.*'Velta-RTL-AXI4'"):
+        lk.run(backend, x=np.ones((1, 16), np.float32))
 
 
 def test_bank_check_flags_dma_and_gemm_on_same_bank() -> None:

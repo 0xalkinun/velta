@@ -143,7 +143,10 @@ def _run_model(ns: argparse.Namespace) -> int:
     if ns.backend == "verilator":
         be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
     elif ns.backend == "fpga":
-        be = FPGAMmioBackend(ns.ctrl_path or os.environ.get("VELTA_FPGA_CTRL", "/dev/uio0"), ns.dram_path or os.environ.get("VELTA_FPGA_DRAM", "/dev/mem"), dram_size=(ns.dram_mb or 256) * 1024 * 1024, cfg=KINTEX7_480T_CFG)
+        ctrl = ns.ctrl_path or os.environ.get("VELTA_FPGA_CTRL", "/dev/uio0")
+        dram = ns.dram_path or os.environ.get("VELTA_FPGA_DRAM", "/dev/mem")
+        dram_size = (ns.dram_mb or 256) * 1024 * 1024
+        be = FPGAMmioBackend(ctrl, dram, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
         cfg = RUN_CFGS[ns.cfg][1]
         model = load_model(

@@ -12,7 +12,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.runner import load_model
 from velta.runtime import SimBackend
-from velta.sim import RTL_EXACT_CFG
+from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
 
 
 def test_softplus_is_stable_from_minus_50_to_50() -> None:
@@ -197,6 +197,12 @@ def test_load_model_rejects_too_small_backend() -> None:
     backend = SimBackend(dram_mb=1, cfg=RTL_EXACT_CFG)
     with pytest.raises(MemoryError):
         load_model(SMOLLM, fmt="mx8", backend=backend, **ONE_LAYER)
+
+
+def test_load_model_rejects_cfg_that_differs_from_backend() -> None:
+    backend = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
+    with pytest.raises(ValueError, match="'Velta-RTL-AXI4'.*'Velta-Edge-LPDDR5X'"):
+        load_model(SMOLLM, backend=backend, cfg=EDGE_LPDDR5X_CFG, **ONE_LAYER)
 
 
 @pytest.mark.hf(SMOLLM)
