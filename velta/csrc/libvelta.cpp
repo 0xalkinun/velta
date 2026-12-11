@@ -413,12 +413,14 @@ int run_process(velta_ctx* ctx, std::vector<std::string>& args, std::string& out
     write_end.close();
     const bool has_timeout = ctx->timeout_ms > 0;
     const auto deadline = Clock::now() + std::chrono::milliseconds(ctx->timeout_ms);
+    bool timed_out = false;
     char buf[4096];
     for (;;) {
-        int poll_ms = -1;  // Wait forever.
+        int poll_ms = -1;
         if (has_timeout) {
             auto now = Clock::now();
             if (now >= deadline) {
+                timed_out = true;
                 break;
             }
             long long left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -446,6 +448,18 @@ int run_process(velta_ctx* ctx, std::vector<std::string>& args, std::string& out
     }
     read_end.close();
 
+    // Kills the whole process group, so no grandchild that still holds the pipe outlives the run.
+    auto kill_and_reap = [&]() noexcept {
+        if (::kill(-pid, SIGKILL) != 0) {
+            ::kill(pid, SIGKILL);
+        }
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return fail(ctx, VELTA_ERR_TIMEOUT, "verilator process timed out");
+    };
+    if (timed_out) {
+        return kill_and_reap();
+    }
     // With a timeout, poll the child, since it can close its output and keep running.
     const int wait_flags = has_timeout ? WNOHANG : 0;
     for (;;) {
@@ -457,13 +471,7 @@ int run_process(velta_ctx* ctx, std::vector<std::string>& args, std::string& out
             return fail(ctx, VELTA_ERR_EXEC, "waitpid() failed");
         }
         if (has_timeout && Clock::now() >= deadline) {
-            // A negative pid signals the whole process group.
-            if (::kill(-pid, SIGKILL) != 0) {
-                ::kill(pid, SIGKILL);
-            }
-            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
-            return fail(ctx, VELTA_ERR_TIMEOUT, "verilator process timed out");
+            return kill_and_reap();
         }
         if (got == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

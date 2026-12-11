@@ -83,3 +83,14 @@ def test_mmio_on_plain_files_checks_programs_in_libvelta(tmp_path) -> None:
         # The control file never sets STATUS.halted.
         with pytest.raises(TimeoutError, match="timed out"):
             be.execute(bytes(16), 0)
+
+
+@pytest.mark.parametrize("body", ["sleep 5", "sleep 5 &\necho '[verilator-axi4] cycles=1'"])
+def test_verilator_harness_past_the_deadline_times_out(tmp_path, body) -> None:
+    """A harness that runs too long, or exits but leaves a child holding stdout, is killed with its group."""
+    harness = tmp_path / "harness.sh"
+    harness.write_text(f"#!/bin/sh\n{body}\n")
+    harness.chmod(0o755)
+    be = NativeBackend("verilator", verilator_bin=harness, dram_size=4096, timeout_ms=300)
+    with be, pytest.raises(TimeoutError, match="timed out"):
+        be.execute(bytes(16), 0)
