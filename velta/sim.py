@@ -523,12 +523,13 @@ class TileSim:
             w_nbytes = tensor_nbytes((n, k), fmt)
             _check_bounds(len(self.sram), inst.src1, w_nbytes, "GEMM src1 SRAM")
             w = unpack_blocks(memoryview(self.sram)[inst.src1 : inst.src1 + w_nbytes], fmt, (n, k))
-        acc0 = self.sram_read_fp32(inst.dst, (m, n)) if acc else np.zeros((m, n), np.float32)
         if self.cfg.numerics == "rtl":
+            acc0 = self.sram_read_fp32(inst.dst, (m, n)) if acc else np.zeros((m, n), np.float32)
             out = numerics.gemm(a, w, src1_f32, acc0)
         else:
-            w = w if fmt_e == GemmFmt.BF16 else dequantize(w)
-            out = (a @ w.T + acc0).astype(np.float32) if acc else (a @ w.T).astype(np.float32)
+            out = (a @ (w if fmt_e == GemmFmt.BF16 else dequantize(w)).T).astype(np.float32)
+            if acc:
+                out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
         macs = m * n * k
         if self.cfg.timing == "rtl" and m > 0 and n > 0:
