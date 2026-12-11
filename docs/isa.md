@@ -26,12 +26,11 @@ with each other or check the order of DRAM reads and writes. It unrolls each `LO
 
 ## 2. Number formats
 
-MX4 and MX8 follow the idea of the OCP Microscaling (MX) formats: blocks of 32 values
-share one 8-bit power-of-two scale (E8M0, bias 127). MX4 elements are FP4 E2M1. MX8
-elements are plain INT8 in [-127, 127], with no implied fraction bits. An element's value
-is its FP4 or INT8 value times 2^(scale - 127). Each block stores `[scale | data]`. This
-byte layout is Velta's own. Do not expect the bytes to match other MX implementations.
-`velta/quant.py` is the reference.
+MX4 and MX8 follow the idea of OCP Microscaling (MX): blocks of 32 values share one 8-bit
+power-of-two scale (E8M0, bias 127). An element's value is its FP4 E2M1 or plain INT8
+value (no implied fraction bits) times 2^(scale - 127). Each block stores `[scale | data]`.
+This byte layout is Velta's own; do not expect it to match other MX implementations
+(`velta/quant.py` is the reference).
 
 | Format | Bytes per 32 values | Bits per value | Layout |
 | :--- | :--- | :--- | :--- |
@@ -65,19 +64,18 @@ The other 112 bits use one of two layouts:
 
 ## 4. Timing configs
 
-`velta/sim.py` defines two `TileConfig`s. They set clock, DRAM bandwidth, SRAM size, and
-how `TileSim` counts cycles.
+`velta/sim.py` defines two `TileConfig`s setting clock, DRAM bandwidth, SRAM size, and
+cycle model:
 
 | Config | Clock | DRAM bandwidth | SRAM | Vector lanes | Cost model | What it stands for |
 | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
 | `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | 1 MB | 8 | Compute fitted to the RTL | The commercial RTL with a 128-bit AXI memory bus |
 | `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | 1 MB | 32 | Idealized | A what-if for a Kintex-7 480T FPGA board. It has 32 vector lanes, the RTL has 8. It does not predict the RTL on that board. |
 
-Both move DMA data at the configured bandwidth, after a fixed startup cost per
-transfer. The `numerics` field sets how values are computed (section 5): `"rtl"` for
-`RTL_EXACT_CFG`, `"fast"` for `KINTEX7_480T_CFG`. It does not change cycle counts.
-
-The cost model is set by the config's `timing` field:
+Both transfer DMA data at the configured bandwidth after a fixed startup cost per
+transfer. The `numerics` field sets arithmetic (section 5: `"rtl"` for `RTL_EXACT_CFG`,
+`"fast"` for `KINTEX7_480T_CFG`) without changing cycle counts. The `timing` field sets
+the cost model:
 
 - **`timing="rtl"` (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
   GEMM and vector units. Cost depends on the op, format, and tile shape. For example, a

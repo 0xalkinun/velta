@@ -1,25 +1,19 @@
 # Velta guide
 
-This guide covers the PyTorch frontend, graph IR, hand-written kernels, the LLM runner,
-multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU. Section 4
-needs the SmolLM-135M weights (541 MB), and its accuracy subsection needs torch and
-transformers. Section 6 needs `g++` or `clang++`. See the [README](../README.md) for what
-is open versus commercial, and [isa.md](isa.md) for the instruction set and timing
-configs.
-
-All cycle counts come from `TileSim`. Unless stated otherwise, they use `RTL_EXACT_CFG`
-(250 MHz, 3.2 GB/s).
+Every example runs on a CPU. Section 4 needs the SmolLM-135M weights (541 MB); its
+accuracy subsection needs torch and transformers; section 6 needs `g++` or `clang++`. All
+cycle counts come from `TileSim` with `RTL_EXACT_CFG` (250 MHz, 3.2 GB/s) unless stated
+otherwise. See the [README](../README.md) for open vs commercial parts, and
+[isa.md](isa.md) for the instruction set and timing configs.
 
 ## 1. PyTorch frontend (`velta.compile`, `torch.compile`)
 
-Needs torch 2.9 or newer (`pip install -e '.[torch]'`). Older versions are not supported.
-
+Needs torch 2.9 or newer (`pip install -e '.[torch]'`); older versions are not supported.
 `velta.compile(model, example_inputs, linear_fmt=...)` runs four steps:
 
 1. Export the module with `torch.export` (`strict=False`).
 2. Convert each ATen op to Velta's graph IR, one handler per op.
-3. Quantize linear weights to `"mx4"`, `"mx8"`, or `"bf16"`. Use `fmt_overrides` to set
-   the format per weight.
+3. Quantize linear weights to `"mx4"`, `"mx8"`, or `"bf16"` (per weight via `fmt_overrides`).
 4. Compile the graph and run the bank-conflict check.
 
 Buffers that the module changes in place (such as running state) stay in simulated DRAM
@@ -63,12 +57,11 @@ assert compiled(x).shape == (1, 32)
 
 Supported ops: `linear`, `matmul`/`bmm`/`addmm`, `conv1d`/`conv2d` (not transposed),
 `embedding`, `layer_norm`, `group_norm`, `batch_norm` (inference), `rms_norm`, `softmax`,
-`scaled_dot_product_attention`, `avg_pool2d`, `max_pool2d`, `adaptive_avg_pool2d` to 1x1,
-common activations (`silu`, `gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`),
-elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`,
-`cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support dropout. Its boolean mask must be
-constant, while a float mask can be an input. The `_LOWERINGS` table at the top of
-`velta/torch_frontend.py` lists every op, and `gelu` supports both forms.
+`scaled_dot_product_attention` (no dropout; boolean masks must be constant, float masks
+can be inputs), `avg_pool2d`, `max_pool2d`, `adaptive_avg_pool2d` to 1x1, activations
+(`silu`, `gelu` in both forms, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`), elementwise
+math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`, `cat`,
+`split`, `slice`, and others). `_LOWERINGS` in `velta/torch_frontend.py` lists every op.
 
 ### Known limitations
 
@@ -96,18 +89,17 @@ These compile without an error but differ from PyTorch:
 ## 2. Graph IR (`velta.IRGraph`, `velta.compile_graph`)
 
 The IR has 10 ops: `linear`, `gemm`, `alu`, `sfu`, `reduce`, `gather`, `view`, `slice`,
-`permute`, `cat`. Helpers build common layers from them: `rmsnorm`, `layernorm`,
-`softmax`, `silu`, `gelu` (tanh form), `rope`, `swiglu`, `sdpa`, `conv2d`.
-
-Where you can leave out a weight format, it defaults to MX8: `g.weight`, `velta.compile`,
-`velta.torch_backend`, `load_model`, and `velta run`. `g.conv2d` defaults to BF16. `k.gemm`
-in kernels (section 3) and `velta.isa.gemm` read packed weights, so they need `fmt`.
+`permute`, `cat`. Helpers build `rmsnorm`, `layernorm`, `softmax`, `silu`, `gelu` (tanh
+form), `rope`, `swiglu`, `sdpa`, and `conv2d`. Where you can omit a weight format, it
+defaults to MX8 (`g.weight`, `velta.compile`, `velta.torch_backend`, `load_model`,
+`velta run`); `g.conv2d` defaults to BF16. `k.gemm` (section 3) and `velta.isa.gemm` read
+packed weights and require `fmt`.
 
 The compiler runs three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
-places tensors in the 8 SRAM banks. When SRAM fills up, it spills to DRAM the tensor
-whose next use is furthest away (Belady's rule). Pass 3 emits instructions. It splits
-large GEMMs along K and N and loads the next weight tile into another bank while the
-current tile computes. The bank-conflict check runs last.
+places tensors in the 8 SRAM banks. When SRAM fills, it spills the tensor whose next use
+is furthest away (Belady's rule) to DRAM. Pass 3 emits instructions. It splits large
+GEMMs along K and N to load the next weight tile into another bank while computing. The
+bank-conflict check runs last.
 
 ```python
 import numpy as np
@@ -133,11 +125,10 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 
 ### Use the same config everywhere
 
-A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
-`CompiledKernel.execute`, and `CompiledMesh.execute` raise a `ValueError` if the backend
-uses a config with other values. `load_model(cfg=, backend=)` and
-`velta.compile(backend=)` raise the same error. This example runs the `velta verify` graph
-on a matching backend, then on a `KINTEX7_480T_CFG` backend:
+A program compiles for one `TileConfig`. `CompiledGraph.execute`, `CompiledKernel.execute`,
+`CompiledMesh.execute`, `load_model(cfg=, backend=)`, and `velta.compile(backend=)` raise
+`ValueError` if the backend config differs. Example on the `velta verify` graph, matching
+and then `KINTEX7_480T_CFG`:
 
 ```python
 import numpy as np
@@ -168,14 +159,11 @@ Backend config 'Velta-Kintex7-480T' differs from compiled config 'Velta-RTL-AXI4
 
 ## 3. Hand-written kernels (`@velta.kernel`)
 
-`@velta.kernel` compiles a Python function into Velta instructions. Declare DRAM arguments
-(`k.arg`) and SRAM buffers (`k.sram`), then issue loads, stores, and compute. At build
-time it checks bounds, banks, and dtypes, and runs the bank-conflict check. The decorator
-defaults to `RTL_EXACT_CFG`. `ck.cfg` holds that config, so pass it to the backend.
-`ck.execute(backend, inputs)` runs the kernel, like `CompiledGraph.execute`. Each input
-is a NumPy array, a `velta.quantize` result for an argument with `fmt`, or raw bytes.
-
-A single MX4 linear layer:
+`@velta.kernel` compiles a Python function to Velta instructions. Declare DRAM args
+(`k.arg`) and SRAM buffers (`k.sram`), then emit loads, stores, and compute. Build time
+checks bounds, banks, dtypes, and bank conflicts. It defaults to `RTL_EXACT_CFG` (pass
+`ck.cfg` to the backend). `ck.execute(backend, inputs)` takes NumPy arrays,
+`velta.quantize` results for `fmt` args, or raw bytes. Single MX4 linear layer:
 
 ```python
 import numpy as np
@@ -204,10 +192,9 @@ out, res = ck.execute(velta.SimBackend(dram_mb=16, cfg=ck.cfg), {"x": x, "w": w_
 assert ck.bank_proof.verified and res.bank_conflicts == 0 and out["y"].shape == (4, 64)
 ```
 
-A tile has 8 SRAM banks (0 to 7) and 4 DMA slots (0 to 3). To overlap a DMA load with
-compute, put the loaded buffer in a bank that compute does not read or write.
-`with k.loop(count):` emits a hardware `LOOP`. `TileSim` charges zero cycles for `LOOP`
-itself. Up to 4 loops can nest.
+A tile has 8 SRAM banks (0 to 7) and 4 DMA slots (0 to 3). To overlap DMA with compute,
+load into a bank compute does not read or write. `with k.loop(count):` emits a hardware
+`LOOP` (zero cycles in `TileSim`; up to 4 nested):
 
 ```python
 import numpy as np
@@ -252,25 +239,21 @@ assert ck.bank_proof.verified and res.bank_conflicts == 0 and res.overlap_cycles
 assert out["y"].shape == (4, 64)
 ```
 
-`TileSim` applies each instruction's data effect on issue, so it does not catch a missing
-`WAIT`. The bank-conflict check catches a compute instruction that touches a bank used by
-a pending DMA, but it does not catch two overlapping DMAs.
+Note that `TileSim` does not catch missing `WAIT`s, and the bank-conflict check does not
+compare two DMAs ([isa.md section 1](isa.md#1-tile), [section 5](isa.md#5-simulator-semantics)).
 
 ## 4. LLM runner (`velta.load_model`, `velta run`)
 
-`velta.load_model(model_id, ...)` reads a safetensors model from a local path or the
-Hugging Face cache. It compiles each layer and the output head once and places them in
-one shared simulated DRAM. You then call `step()` one token at a time. The KV cache write
-address changes with position. `set_pos(pos)` patches those DMA addresses in place
+`velta.load_model(model_id, ...)` reads safetensors from a local path or the Hugging Face
+cache, compiles each layer and the output head once into one shared simulated DRAM, and
+runs one token per `step()`. `set_pos(pos)` patches KV cache write DMA addresses in place
 instead of recompiling.
 
-Attention cost follows the position, not `max_ctx`. For each attention layer,
-`load_model` also compiles programs that read only the first 16, 32, 64, and so on cache
-slots, up to `max_ctx`. It compiles them with `compile_graph(..., share=cg)`, so they use
-the layer's weights and KV cache in DRAM, not copies. `step()` runs the shortest program
-that holds the position, so attention reads only up to the position rounded up to a power
-of two or to `max_ctx`. This prints the simulated cycles of one SmolLM-135M layer (MX8,
-`RTL_EXACT_CFG`, 250 MHz) at a few positions:
+Attention cost follows position, not `max_ctx`. For each attention layer, `load_model`
+compiles programs for 16, 32, 64, and so on cache slots up to `max_ctx` via
+`compile_graph(..., share=cg)`, sharing the weights and KV cache in DRAM. `step()` runs
+the shortest program holding the position (rounded up to a power of two or `max_ctx`).
+Simulated cycles for one SmolLM-135M layer (MX8, `RTL_EXACT_CFG`, 250 MHz):
 
 ```python
 import velta
@@ -290,13 +273,11 @@ position 128: 667,491 cycles
 position 256: 1,224,355 cycles
 ```
 
-Positions 0 to 15 run the 16-slot program, 16 to 31 the 32-slot one, and so on. From 512
-slots on, attention no longer fits in SRAM, so each slot costs more.
-
-Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and `Qwen/Qwen3.5-0.8B`
-(18 GatedDeltaNet linear-attention and 6 attention layers). Batch size is 1.
-
-`load_model` defaults to `RTL_EXACT_CFG`. Pass `cfg=` to pick another config:
+Positions 0 to 15 run the 16-slot program, 16 to 31 the 32-slot one, and so on; from 512
+slots on, attention no longer fits in SRAM, so each slot costs more. Tested models (batch
+size 1): `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and `Qwen/Qwen3.5-0.8B` (18
+GatedDeltaNet linear-attention and 6 attention layers). `load_model` defaults to
+`RTL_EXACT_CFG`; pass `cfg=` to pick another:
 
 ```python
 import velta
@@ -310,9 +291,9 @@ assert model.bank_proof_verified and res.bank_conflicts == 0
 assert hidden.shape == (model.hidden_size,)
 ```
 
-`velta run` runs the full model from the command line. It defaults to `RTL_EXACT_CFG`.
-Use `--cfg kintex7` for the other config. Text prompts need
-`tokenizers` (`pip install tokenizers`). `--token-ids` does not.
+`velta run` runs the full model from the CLI (defaults to `RTL_EXACT_CFG`; use
+`--cfg kintex7` for the other config). Text prompts need `tokenizers`
+(`pip install tokenizers`); `--token-ids` does not:
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 8
@@ -322,67 +303,59 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --c
 
 The output prints the config and clock and marks `tok/s` as simulated. All 13 positions in
 a 5-prompt, 8-generated run fit in the 16-slot attention programs, so `--max-ctx` (default
-128) hardly changes it. For SmolLM-135M MX8 on `RTL_EXACT_CFG` (250 MHz), it gives 16.92
-tok/s at `--max-ctx 16`, and 16.91 at 128 and at 1024 (swap `--max-ctx 16` for
-`--max-ctx 1024`):
+128) hardly changes it. SmolLM-135M MX8 on `RTL_EXACT_CFG` (250 MHz) gives 16.92 tok/s at
+`--max-ctx 16`, and 16.91 at 128 and 1024 (swap `--max-ctx 16` for `--max-ctx 1024`):
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 \
     --max-ctx 16
 ```
 
-Host work is not counted (see the [README](../README.md#simulated-performance)).
+Host work is not counted ([README](../README.md#simulated-performance)).
 `--backend verilator` and `--backend fpga` need commercial binaries or a bitstream.
-`--backend fpga` also needs `--ctrl-path` and `--dram-path`; it reads cycles from the
-board's cycle counters and labels `tok/s` with the clock it assumes, such as
-`tok/s at 250 MHz, from cycle counters`.
-
-If the model is not in the Hugging Face cache, `velta run` prints the `hf download`
-command to fetch it and exits with status 2.
+`--backend fpga` also needs `--ctrl-path` and `--dram-path`. It reads board cycle
+counters and labels `tok/s` with the assumed clock, such as
+`tok/s at 250 MHz, from cycle counters`. If the model is not cached, `velta run` prints
+the `hf download` command and exits with status 2.
 
 ### Check accuracy against transformers
 
-`velta accuracy` runs float32 Hugging Face `transformers` on a CPU twice on a JSON file of
-token IDs. The first run uses the original weights. The second unties the output head from
-the embedding and sets each linear weight to the value Velta stores after quantizing it,
-as `load_model` would. It prints perplexity, top-1 match (the share of positions whose top
-token equals the float32 top token), mean KL divergence from the float32 next-token
-distribution in nats, and bits per weight. Bits per weight count the layers and the output
-head; the embedding lookup runs on the host in float32.
-
-It needs `pip install -e '.[torch,hf]'`. On Linux, the default torch wheel includes CUDA
-and is several GB. Optional, on Linux, for CPU-only torch:
+`velta accuracy` runs float32 Hugging Face `transformers` on a CPU twice on a JSON
+token-ID file. The first run uses the original weights. The second unties the output head
+from the embedding and sets each linear weight to Velta's quantized value, as `load_model`
+does. It prints perplexity, top-1 match (share of positions matching the float32 top
+token), and mean KL divergence from float32 in nats. It also prints bits per weight for
+the layers and output head; the embedding runs on the host in float32. Needs
+`pip install -e '.[torch,hf]'`. On Linux, the default torch wheel includes CUDA and is
+several GB. Optional, on Linux, for CPU-only torch:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e '.[torch,hf]'
 ```
 
-SmolLM-135M (`tests/accuracy_text.json`) and Qwen3.5-0.8B (`tests/accuracy_text_qwen.json`)
-are tested. Qwen3.5 needs a `transformers` release with Qwen3.5 (tested with 5.27.1). The
-[README](../README.md#accuracy) has both result tables.
+Tested: SmolLM-135M (`tests/accuracy_text.json`) and Qwen3.5-0.8B
+(`tests/accuracy_text_qwen.json`; needs `transformers` with Qwen3.5, tested with 5.27.1).
+The [README](../README.md#accuracy) has both result tables. Why `--fmt mx4` keeps the
+output head at MX8 by default:
 
-Why MX4 keeps the output head at MX8 by default:
-
-- In SmolLM-135M, the output head (49,152 x 576, shared with the embedding) is the most
+- **SmolLM-135M:** the output head (49,152 x 576, shared with embedding) is the most
   sensitive weight. With bf16 layers and an MX4 head, perplexity is 14.02, worse than MX4
   in all 30 layers with an MX8 head (12.94). The checkpoint is bf16, so bf16 layers lose
-  nothing; reproduce with `--fmt bf16 --head-fmt mx4`. So with `fmt="mx4"` (`--fmt mx4`),
-  `load_model` and `velta run` keep the head at MX8 unless you pass `head_fmt="mx4"`
-  (`--head-fmt mx4`).
-- In Qwen3.5-0.8B, the output head (248,320 x 1,024, shared with the embedding) holds 34%
-  of the linear weights. GatedDeltaNet layers keep their small `in_proj_a` and `in_proj_b`
-  weights in bf16, as `load_model` does, so MX8 comes to 8.26 bits per weight, not 8.25.
-  Here the head is not the main cost: bf16 layers with an MX4 head give perplexity 10.21
+  nothing (`--fmt bf16 --head-fmt mx4`). So `load_model` and `velta run` keep the head at
+  MX8 with `fmt="mx4"` (`--fmt mx4`) unless you pass `head_fmt="mx4"` (`--head-fmt mx4`).
+- **Qwen3.5-0.8B:** the output head (248,320 x 1,024, shared with embedding) holds 34% of
+  linear weights. GatedDeltaNet keeps small `in_proj_a` and `in_proj_b` weights in bf16
+  (as `load_model` does), so MX8 is 8.26 bits/weight, not 8.25. Here the head is not the
+  main cost: bf16 layers with an MX4 head give perplexity 10.21
   (`--fmt bf16 --head-fmt mx4`). The MX8 head lowers perplexity from 11.97 to 11.61 and
-  raises top-1 match from 76.2% to 80.1%, for 1.35 more bits per weight.
+  raises top-1 match from 76.2% to 80.1%, for 1.35 more bits/weight.
 
-The tables come from `transformers` because it runs the whole text in seconds, though it
-leaves out `TileSim` and does not round activations to bf16. `--check-sim N` also runs the
-first N tokens on `TileSim` (`RTL_EXACT_CFG`) with the same weights and prints the mean
-logit cosine similarity and the number of positions with the same top token. On
-SmolLM-135M (first 64 tokens, MX8, `RTL_EXACT_CFG`), mean cosine similarity is 0.9999 and
-the top token matches at 64 of 64 positions (about 40 seconds on a desktop CPU):
+The tables use `transformers` because it runs in seconds, though it skips `TileSim` and
+does not round activations to bf16. `--check-sim N` also runs the first N tokens on
+`TileSim` (`RTL_EXACT_CFG`) with the same weights and prints mean logit cosine similarity
+and top-1 agreement. On SmolLM-135M (first 64 tokens, MX8, `RTL_EXACT_CFG`), mean cosine
+is 0.9999 and top-1 matches at 64 of 64 positions (about 40 seconds on a desktop CPU):
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
@@ -395,24 +368,23 @@ TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 posi
 ```
 
 On Qwen3.5-0.8B (first 16 tokens, MX4 layers with MX8 head, `RTL_EXACT_CFG`), mean logit
-cosine is 1.0000 to four places and the top token matches at 16 of 16 positions; MX8 gives
-the same. That takes about 2.5 minutes on a desktop CPU, or about 20 seconds without
+cosine is 1.0000 to four places and top-1 matches at 16 of 16 positions. MX8 gives the
+same. That takes about 2.5 minutes on a desktop CPU, or about 20 seconds without
 `--check-sim 16`.
 
-`tests/test_runner.py` holds the regression bounds: on 64 SmolLM-135M tokens with MX8
-(`simulator_matches_transformers`), mean cosine similarity at least 0.999 and same top-1
-at 90% of positions or more; MX8 perplexity at most 1.02 times float32 and top-1 match at
-least 93%. Each top-1 bound sits about 3 points below the measured value (1.5 to 3
-standard errors on 519 tokens). A slow test checks Qwen3.5-0.8B with MX4 layers and an MX8
-head on the same text: top-1 match at least 77%, against 80.1% measured.
+`tests/test_runner.py` checks regression bounds. On 64 SmolLM-135M MX8 tokens
+(`simulator_matches_transformers`), mean cosine must be at least 0.999 and top-1 at least
+90%. For MX8 on all 519 tokens, perplexity must be at most 1.02x float32 and top-1 at
+least 93%. Each top-1 bound sits about 3 points (1.5 to 3 standard errors) below measured.
+A slow test checks Qwen3.5-0.8B (MX4 layers, MX8 head) for top-1 at least 77%, against
+80.1% measured:
 
 ```bash
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
 ```
 
-This command built `tests/accuracy_text_qwen.json`. It needs `tokenizers` and an installed
-velta (`pip install -e .`). Given `HuggingFaceTB/SmolLM-135M`, it rebuilds
-`tests/accuracy_text.json` byte for byte:
+Token-id file script (needs `tokenizers` and `pip install -e .`; given
+`HuggingFaceTB/SmolLM-135M`, rebuilds `tests/accuracy_text.json` byte for byte):
 
 ```bash
 python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
@@ -420,16 +392,13 @@ python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > test
 
 ## 5. Multiple tiles (`velta.compile_mesh`)
 
-`velta.compile_mesh(graph, n_tiles, shard, cfg=...)` splits a graph across 2 or 4
-tiles. Mark each weight `"col"` (split output features) or `"row"` (split input
-features), as in Megatron-LM. After each row-split projection, the compiler inserts a sum
-all-reduce across tiles. It runs the bank-conflict check on every tile's program.
-Graphs with state are not supported. For one tile, use `velta.compile_graph`.
-
-`SimMeshBackend` runs each tile on its own `TileSim`. NumPy computes the all-reduce, and
-its modeled cost goes into `res.noc_cycles`. `res.cycles` omits it, so compare
-`cycles + noc_cycles` when judging speedup. `VerilatorMeshBackend` needs a commercial
-Verilator binary.
+`velta.compile_mesh(graph, n_tiles, shard, cfg=...)` splits a stateless graph across 2 or
+4 tiles (for one tile, use `velta.compile_graph`). Mark each weight `"col"` (split output
+features) or `"row"` (split input features), as in Megatron-LM; each row-split projection
+adds a sum all-reduce, and every tile gets the bank-conflict check. `SimMeshBackend` runs
+each tile on its own `TileSim` and computes the all-reduce in NumPy; its modeled cost goes
+into `res.noc_cycles` (omitted from `res.cycles`, so compare `cycles + noc_cycles`).
+`VerilatorMeshBackend` needs a commercial Verilator binary.
 
 ```python
 import numpy as np
@@ -458,19 +427,18 @@ assert outs[y].shape == (1, 128)
   `velta.SafetensorsStore.open(path)` reads single or sharded safetensors (BF16, FP16,
   FP32), one tensor at a time. `velta.resolve_model_path(repo_or_path)` finds a local path
   or a cached Hugging Face snapshot and honors `HF_HUB_CACHE` and `HF_HOME`.
-- **Co-simulation files** (`velta/sim.py`): `velta.export_cosim_bundle(...)` writes
-  `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json`.
-  `velta.verify_cosim_bundle(...)` re-runs them on `TileSim` and checks the simulator
-  against its own golden output. See [isa.md](isa.md#6-co-simulation-bundle).
+- **Co-simulation files** (`velta/sim.py`): `velta.export_cosim_bundle(...)` and
+  `velta.verify_cosim_bundle(...)` write and replay simulator bundles
+  ([isa.md section 6](isa.md#6-co-simulation-bundle)).
 - **C/C++ runtime** (`velta/csrc/`): `velta.h` defines a C ABI (`velta_open`,
   `velta_write_dram`, `velta_read_dram`, `velta_execute`, `velta_close`) built as C++17
-  `libvelta.so`. `velta.NativeBackend` compiles it with `g++` or `clang++` on first use
-  and loads it with `ctypes`. It has three kinds:
-  - `kind="sim"`: host memory plus a callback into `TileSim`. Works with this repo.
-  - `kind="verilator"`: talks to an out-of-process Verilator binary over AXI4. Needs the
-    commercial binary (`verilator_bin=...` or `VELTA_VERILATOR_BIN`).
-  - `kind="mmio"`: maps an FPGA's AXI4-Lite registers and DRAM through `/dev/uio*`,
-    `/dev/mem`, or `/dev/xdma*`. Needs the commercial bitstream on a board.
+  `libvelta.so`. `velta.NativeBackend` builds it with `g++` or `clang++` on first use and
+  loads it via `ctypes`:
+  - `kind="sim"`: host memory plus a `TileSim` callback (works with this repo).
+  - `kind="verilator"`: out-of-process Verilator binary over AXI4; needs commercial
+    binary (`verilator_bin=...` or `VELTA_VERILATOR_BIN`).
+  - `kind="mmio"`: maps FPGA AXI4-Lite registers and DRAM via `/dev/uio*`, `/dev/mem`, or
+    `/dev/xdma*`; needs commercial bitstream on a board.
 
 ```python
 import numpy as np
@@ -499,28 +467,18 @@ assert np.allclose(out["y"], -x_arr, atol=2e-2)
 
 ## 7. `velta verify`
 
-`velta verify` builds and compiles a SwiGLU MLP with MX8 weights, runs it on `TileSim`
-with `RTL_EXACT_CFG` (250 MHz), and compares the output to a float32 NumPy reference. It
-needs only NumPy and prints `cos=0.999909 ... cycles=32334`. It exits non-zero if cosine
-similarity is too low or if it finds a bank conflict.
-
-The last digits of `cos` can differ across machines. With `numerics="rtl"`, `TileSim`
-gives the same bytes on every machine for the same program and DRAM contents. But the
-host builds those contents with NumPy, and BLAS sets the summation order of the reference.
+`velta verify` runs the SwiGLU MLP check from [Quickstart](../README.md#quickstart) using
+only NumPy. It exits non-zero if cosine similarity is too low or if it finds a bank
+conflict. The last digits of `cos` can differ across machines. With `numerics="rtl"`,
+`TileSim` gives the same bytes on every machine for the same program and DRAM contents.
+The host builds those contents with NumPy, and BLAS sets the reference summation order.
 
 ## 8. Tests
 
-The tests use pytest. Install it with the `dev` extra and run everything:
-
-```bash
-pip install -e '.[dev]'
-pytest
-```
-
-With torch and both models, `pytest` takes about 5 minutes on a 20-core desktop and
-`pytest -m "not slow"` about 50 seconds. Pytest skips a test that needs a missing optional
-piece; it never passes it. The summary lists each skipped test, the reason, and the
-command to fix it. Markers show what a test needs:
+Install with `pip install -e '.[dev]'` and run `pytest` (commands in
+[README](../README.md#tests)). With torch and both models, `pytest` takes about 5 minutes
+on a 20-core desktop and `pytest -m "not slow"` about 50 seconds. Pytest skips tests
+missing optional pieces (never passes them) and lists the reason and install command:
 
 | Marker | Needs | How to get it |
 | :--- | :--- | :--- |
@@ -529,13 +487,11 @@ command to fix it. Markers show what a test needs:
 | `native` | a C++17 compiler (`g++` or `clang++`) | your system package manager |
 | `slow` | nothing; the test takes more than about 5 seconds | |
 
-The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. Tests that
-compare against Hugging Face `transformers` also need `pip install -e '.[torch,hf]'`. The
-Qwen3.5 comparison needs a `transformers` version with `qwen3_5`. In `tests/test_mesh.py`,
-the SwiGLU and transformer block tests run with random weights, and run again with
-SmolLM-135M weights when cached. Other multi-tile tests use random weights only.
-
-Pick tests with `-m` and `-k`:
+The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. Comparisons
+against `transformers` also need `pip install -e '.[torch,hf]'` (and a version with
+`qwen3_5` for Qwen3.5). In `tests/test_mesh.py`, the SwiGLU and transformer block tests
+run with random weights, and again with cached SmolLM-135M weights; other multi-tile tests
+use random weights only. Pick tests with `-m` and `-k`:
 
 ```bash
 pytest -m "not slow"              # the fast set
@@ -544,11 +500,8 @@ pytest tests/test_mesh.py -k swiglu
 ```
 
 `tests/test_docs.py` runs every Python example in the README, this guide, and
-[isa.md](isa.md). When a `text` block follows an example, the example's output must
-match it exactly.
-
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14, with NumPy only
-and with CPU PyTorch, and once more from the sdist. CI has no model weights, so it skips the `hf`
-tests. CI also runs `ruff check .` (rules in `pyproject.toml`) and prints the line count
-of each module in `velta/` with `python scripts/sz.py`. It fails if `velta/` has more lines
-than the `MAX_LINE_COUNT` ceiling in `ci.yml`.
+[isa.md](isa.md) and checks any following `text` block for an exact stdout match. CI
+(`.github/workflows/ci.yml`) runs tests on Python 3.10 and 3.14 with NumPy only, with CPU
+PyTorch, and from the sdist. It skips `hf` tests because CI has no weights. CI also runs
+`ruff check .` (rules in `pyproject.toml`) and fails if `velta/` exceeds `MAX_LINE_COUNT`
+in `ci.yml` (`python scripts/sz.py`).

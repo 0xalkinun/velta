@@ -1,10 +1,9 @@
 # Velta
 
 Velta is a compiler, simulator, and runtime for an AI accelerator that exists only in
-simulation. Its hardware design (the RTL) is commercial and not in this repo.
-It compiles PyTorch modules, NumPy graphs, and hand-written kernels into programs for an
-instruction set with 8 opcodes and 128-bit instructions. A cycle-level simulator in Python
-and NumPy runs those programs.
+simulation. Its hardware design (the RTL) is commercial and not in this repo. It compiles
+PyTorch modules, NumPy graphs, and hand-written kernels to an 8-opcode, 128-bit ISA and
+runs them on a cycle-level simulator in Python and NumPy.
 
 ## What is in this repo, and what is not
 
@@ -33,8 +32,7 @@ performance number below comes from the simulator.
 
 ## Quickstart
 
-Needs Python 3.10 or newer and NumPy 1.24 or newer. Velta is not on PyPI, so install it
-from source:
+Install from source (needs Python 3.10+ and NumPy 1.24+; Velta is not on PyPI):
 
 ```bash
 git clone https://github.com/0xalkinun/velta && cd velta
@@ -51,28 +49,21 @@ velta 0.2.0 (ISA v0.2)
 verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 
-`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
-weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` and compares the output to
-a float32 NumPy reference. `cos` is the cosine similarity to that reference.
-`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the
-simulated cycle count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos`
-can vary across machines. With `numerics="rtl"`, `TileSim` gives the same bytes on every
-machine for the same program and DRAM contents, but the host quantizes the weights and
-computes the reference with NumPy and BLAS.
+`velta verify` compiles a SwiGLU MLP (input 2x128, hidden 256, MX8 weights) and runs it on
+`TileSim` (`RTL_EXACT_CFG`, 250 MHz). `cos` is cosine similarity to a float32 NumPy
+reference, `bank_proof=True` means the bank-conflict check passed, and `cycles` is the
+simulated count (32,334 cycles, about 129 µs at 250 MHz). The last digits of `cos` can
+vary across machines ([guide section 7](docs/guide.md#7-velta-verify)).
 
 Terms used everywhere:
 
-- **MX4 and MX8** follow the idea of [OCP Microscaling (MX)][ocp-mx]: each block of 32
-  values shares one 8-bit power-of-two scale. MX4 stores 4-bit floats (FP4 E2M1), 4.25
-  bits per value. MX8 stores 8-bit integers in [-127, 127], 8.25 bits per value. The byte
-  layout is Velta's own. Do not expect it to match other MX implementations
-  ([details](docs/isa.md#2-number-formats)).
-- **Bank conflict.** On-chip SRAM has 8 banks. Here a bank conflict means the DMA engine
-  and a compute engine use the same bank at once. The compiler checks that this cannot
-  happen between `WAIT` instructions, which stall until earlier DMA or compute work ends.
-- **`RTL_EXACT_CFG`** is the timing config whose compute cycles are fitted to the
-  commercial RTL (250 MHz). It computes with `numerics="rtl"`, which models the RTL
-  arithmetic bit for bit.
+- **MX4 and MX8**: 32-value blocks sharing an 8-bit power-of-two scale, after
+  [OCP Microscaling (MX)][ocp-mx] (4.25 and 8.25 bits/value; Velta's own byte layout,
+  [isa.md](docs/isa.md#2-number-formats)).
+- **Bank conflict**: DMA and compute using one of the 8 SRAM banks at once; `WAIT` stalls
+  until earlier work ends ([isa.md](docs/isa.md#1-tile)).
+- **`RTL_EXACT_CFG`**: timing config with compute cycles fitted to the commercial RTL
+  (250 MHz) and bit-exact `numerics="rtl"` ([isa.md](docs/isa.md#4-timing-configs)).
 
 [ocp-mx]: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
@@ -109,36 +100,29 @@ The capital of France is Paris, the capital of France is Paris
 
 It then prints the same `cfg:` and `run` lines as above.
 
-Velta compiles each of the 30 layers and the output head into its own program. Each
-token runs these 31 programs on `TileSim`. The host runs the embedding lookup and argmax
-in NumPy. Tokens pass through the model one at a time, including the prompt. `tok/s` is
-the clock rate divided by the average simulated cycles per token. `avg DRAM` is the DRAM
-bytes read and written per second of simulated time.
-
-Attention layers run the shortest compiled program that holds the current position,
-rather than all `--max-ctx` slots
+Velta compiles each of the 30 layers and the output head into its own program (31 programs
+per token on `TileSim`; embedding and argmax run on the host in NumPy). Tokens pass
+through one at a time, including the prompt. `tok/s` is clock rate over average simulated
+cycles per token; `avg DRAM` is DRAM bytes per second of simulated time. Attention layers
+run the shortest program that holds the current position, not all `--max-ctx` slots
 ([guide section 4](docs/guide.md#4-llm-runner-veltaload_model-velta-run)).
 
-Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers (linear attention with a
-fixed-size state) and 6 attention layers, so each token runs 25 programs. The download is
-about 1.8 GB. A run takes about 70 seconds on a desktop CPU:
+Qwen3.5-0.8B is the only other tested model: 18 GatedDeltaNet linear-attention layers
+(fixed-size state) and 6 attention layers, 25 programs per token. The download is about
+1.8 GB, and a run takes about 70 seconds on a desktop CPU:
 
 ```bash
 hf download Qwen/Qwen3.5-0.8B --include "*.json" --include "*.safetensors"
 velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8
 ```
 
-These two are the only models tested.
-
 ### Accuracy
 
-Tool: float32 Hugging Face `transformers` on a CPU, with each linear weight set to the
-value Velta stores after quantizing it. This table is for SmolLM-135M on a 519-token
-English text (`tests/accuracy_text.json`). The text is one genre, and top-1 match has a
-standard error of about 1 point for MX8 and 2 points for MX4. So this is a regression
-check, not a general accuracy claim. See
-[guide section 4](docs/guide.md#check-accuracy-against-transformers) for the method,
-`TileSim` cross-checks, and how the token-id files are built.
+Tool: float32 Hugging Face `transformers` on a CPU with Velta's quantized linear weights.
+SmolLM-135M on a 519-token English text (`tests/accuracy_text.json`; one genre, top-1
+standard error about 1 point for MX8 and 2 for MX4, so a regression check, not a general
+accuracy claim). See [guide section 4](docs/guide.md#check-accuracy-against-transformers)
+for method, `TileSim` cross-checks, and the token-id script.
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL |
 | :--- | ---: | ---: | ---: | ---: |
@@ -161,9 +145,8 @@ fp32, 519 tokens: perplexity 9.99
 mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | KL 0.2275
 ```
 
-Qwen3.5-0.8B on the same text, as 512 Qwen token ids in `tests/accuracy_text_qwen.json`
-(same tool and caveats; top-1 standard error about 0.6 points for MX8 and 2 points for
-MX4):
+Qwen3.5-0.8B on the same text as 512 Qwen token ids (`tests/accuracy_text_qwen.json`;
+top-1 standard error about 0.6 points for MX8 and 2 for MX4):
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL |
 | :--- | ---: | ---: | ---: | ---: |
@@ -209,23 +192,19 @@ assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), di
 ```
 
 The frontend handles common layers (linear, conv2d, norms, softmax, attention, and
-elementwise math). Unknown ops, and the unsupported arguments in Known limitations, raise
-`NotImplementedError` at compile time. Known limitations also lists the cases we know of
-that compile but differ from PyTorch.
-
-For hand-written kernels with `@velta.kernel`, see
-[guide section 3](docs/guide.md#3-hand-written-kernels-veltakernel). The
-[guide](docs/guide.md) also covers graph IR, stateful modules, multi-tile, and the C++
+elementwise math). See
+[guide section 1](docs/guide.md#1-pytorch-frontend-veltacompile-torchcompile) for
+supported ops, stateful modules, and [known limitations](docs/guide.md#known-limitations).
+The [guide](docs/guide.md) also covers graph IR, `@velta.kernel`, multi-tile, and the C++
 runtime.
 
 ## Simulated performance
 
-Tool: `TileSim`, simulated cycles. No numbers here come from silicon or an FPGA.
-Workload: 5 prompt tokens, then 8 generated tokens, batch 1, `--max-ctx 128` (the
-default). `--max-ctx` hardly changes short runs, while longer sequences cost more cycles
-per token ([guide section 4](docs/guide.md#4-llm-runner-veltaload_model-velta-run)).
-Host work is not counted: embedding, RoPE and mask setup, moving activations between
-per-layer programs, and argmax.
+Tool: `TileSim`, simulated cycles. No numbers here come from silicon or an FPGA. Workload:
+5 prompt tokens, then 8 generated tokens, batch 1, `--max-ctx 128` (default). `--max-ctx`
+hardly changes short runs; longer sequences cost more cycles per token
+([guide section 4](docs/guide.md#4-llm-runner-veltaload_model-velta-run)). Host work is
+not counted: embedding, RoPE and mask setup, inter-layer moves, and argmax.
 
 | Config | Clock | DRAM bandwidth | Timing model | SmolLM-135M MX8 | SmolLM-135M MX4, MX8 head | Qwen3.5-0.8B MX8 | Flag |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
@@ -251,17 +230,16 @@ board ([isa.md section 4](docs/isa.md#4-timing-configs)).
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
 - **MX4 costs accuracy.** Velta rounds each weight to the nearest FP4 value at its block's
   scale, with no GPTQ or other calibration ([Accuracy](#accuracy)).
-- **Bit-exact to the RTL only with `numerics="rtl"`.** You cannot verify that claim with
-  this repo alone. `numerics="rtl"` models the non-IEEE-754 RTL math and runs slower than
-  `KINTEX7_480T_CFG`'s NumPy float32 (`numerics="fast"`). See
-  [isa.md section 5](docs/isa.md#5-simulator-semantics).
+- **Bit-exact to the RTL only with `numerics="rtl"`.** You cannot verify that with this
+  repo alone. It models the non-IEEE-754 RTL math and runs slower than `KINTEX7_480T_CFG`'s
+  NumPy float32 (`numerics="fast"`), see [isa.md section 5](docs/isa.md#5-simulator-semantics).
 - **The bank-conflict check is narrow.** It checks DMA against compute between `WAIT`s,
   not two DMAs or DRAM ordering ([isa.md section 1](docs/isa.md#1-tile)).
 - **The simulator does not catch missing `WAIT`s.** It updates data on issue and tracks
   timing separately ([isa.md section 5](docs/isa.md#5-simulator-semantics)).
-- **PyTorch frontend gaps.** Some ops and arguments raise `NotImplementedError`, and a
-  few cases compile with different numerics from PyTorch (for example, float inputs round
-  to bf16). See [guide section 1](docs/guide.md#known-limitations) for the full list.
+- **PyTorch frontend gaps.** Some ops and arguments raise `NotImplementedError`, and some
+  cases differ from PyTorch (for example, float inputs round to bf16;
+  [full list](docs/guide.md#known-limitations)).
 - **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
   all-reduce cost in `noc_cycles`, not in `cycles`.
 
