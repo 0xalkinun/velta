@@ -15,7 +15,7 @@ Open source, in this repo (AGPL-3.0-or-later):
 - `@velta.kernel`, a small Python DSL for writing kernels by hand
 - an LLM runner for SmolLM-135M and Qwen3.5-0.8B
 - a tensor-parallel compiler and simulator for 2 or 4 tiles
-- `libvelta`, a C/C++ host runtime, and safetensors/GGUF weight readers
+- `libvelta`, a C/C++ host runtime, and a safetensors weight reader
 
 Commercial, not in this repo:
 
@@ -231,8 +231,6 @@ How to read this table:
   all-reduce cost in `noc_cycles`, not in `cycles`.
 - **Energy figures are placeholders.** `energy_mj` uses per-byte and per-op constants
   not calibrated to any hardware.
-- **GGUF reader is untested.** `velta.GGUFStore` has no tests, and `velta.load_model`
-  only reads safetensors.
 
 ## Tests
 
@@ -261,7 +259,7 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/runner.py` | LLM runner |
 | `velta/mesh.py` | Multi-tile compiler and backends |
 | `velta/runtime.py`, `velta/native.py` | Backends and the `ctypes` bridge to `libvelta` |
-| `velta/weights.py` | safetensors and GGUF readers, HF cache lookup |
+| `velta/weights.py` | safetensors reader, HF cache lookup |
 | `velta/helpers.py` | Small helpers shared by the modules above |
 | `velta/csrc/` | `libvelta` C/C++ runtime |
 | `velta/__main__.py` | `velta` command line |

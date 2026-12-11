@@ -376,12 +376,10 @@ assert outs[y].shape == (1, 128)
 
 ## 6. Weights, co-simulation files, and the C/C++ runtime
 
-- **Weight readers** (`velta/weights.py`, stdlib and NumPy only):
+- **Weight reader** (`velta/weights.py`, stdlib and NumPy only):
   `velta.SafetensorsStore.open(path)` reads single or sharded safetensors (BF16, FP16,
   FP32), one tensor at a time. `velta.resolve_model_path(repo_or_path)` finds a local path
   or a cached Hugging Face snapshot and honors `HF_HUB_CACHE` and `HF_HOME`.
-  `velta.GGUFStore.open(path)` reads GGUF v2/v3 (F32, F16, BF16, Q4_0, Q8_0). It has no
-  tests, and `load_model` does not use it.
 - **Co-simulation files** (`velta/sim.py`): `velta.export_cosim_bundle(...)` writes
   `program.vbin`, `dram_init.bin`, `dram_golden.bin`, and `manifest.json`.
   `velta.verify_cosim_bundle(...)` re-runs them on `TileSim` and checks the simulator

@@ -20,7 +20,7 @@ from velta.sim import (
     EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, SimStats, TileConfig, TileSim, TraceEvent, export_cosim_bundle,
     verify_cosim_bundle,
 )
-from velta.weights import GGUFStore, SafetensorsStore, resolve_model_path
+from velta.weights import SafetensorsStore, resolve_model_path
 
 __version__ = "0.2.0"
 
@@ -46,5 +46,5 @@ __all__ = [
     "TileSim", "SimStats", "TraceEvent", "KINTEX7_480T_CFG", "EDGE_LPDDR5X_CFG", "RTL_EXACT_CFG", "export_cosim_bundle",
     "verify_cosim_bundle", "ExecResult", "VeltaBackend", "SimBackend", "VerilatorAXIBackend", "FPGAMmioBackend",
     "NativeBackend", "ensure_libvelta", "mesh", "MeshStage", "CompiledMesh", "SimMeshBackend", "VerilatorMeshBackend",
-    "compile_mesh", "runner", "VeltaModel", "load_model", "SafetensorsStore", "GGUFStore", "resolve_model_path",
+    "compile_mesh", "runner", "VeltaModel", "load_model", "SafetensorsStore", "resolve_model_path",
 ]
