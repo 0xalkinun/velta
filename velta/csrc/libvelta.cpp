@@ -41,12 +41,9 @@ constexpr uint64_t kProgAlign = 64;
 constexpr size_t kMinCtrlBytes = 0x60;
 constexpr uint32_t kMmioDefaultTimeoutMs = 30000;
 constexpr double kDefaultClkMhz = 250.0;
-// A read that no device answers, for example over a PCIe link that is down, returns all ones.
-constexpr uint32_t kDeadBusRead = 0xFFFFFFFFu;
 
 struct ScopedFd {
     int fd = -1;
-    ScopedFd() noexcept = default;
     explicit ScopedFd(int f) noexcept : fd(f) {}
     ~ScopedFd() noexcept { close(); }
     ScopedFd(const ScopedFd&) = delete;
@@ -149,7 +146,70 @@ int api_guard(velta_ctx* ctx, const char* fn_name, Fn&& fn) noexcept {
     }
 }
 
+int exec_sim(velta_ctx* ctx, const uint8_t* program, size_t prog_bytes, uint64_t dram_used, velta_exec_result_t* res) {
+    if (ctx->sim_fn == nullptr) {
+        return fail(ctx, VELTA_ERR_UNSUPPORTED, "no sim_fn callback registered");
+    }
+    int rc = ctx->sim_fn(ctx->sim_user_data, ctx->dram, ctx->dram_size, program, prog_bytes, dram_used, res);
+    // The callback may leave the tag empty or unterminated.
+    res->tag[sizeof(res->tag) - 1] = '\0';
+    if (res->tag[0] == '\0') {
+        copy_tag(res->tag, "[sim]");
+    }
+    if (rc != VELTA_OK) {
+        set_err(ctx, "sim_fn callback failed");
+    }
+    return rc;
+}
+
+// Clears the last error, then checks the buffer and that [addr, addr + nbytes) is inside DRAM.
+int check_dram_access(velta_ctx* ctx, uint64_t addr, const void* buf, size_t nbytes, const char* fn_name) noexcept {
+    clear_err(ctx);
+    char msg[64];
+    if (nbytes > 0 && buf == nullptr) {
+        std::snprintf(msg, sizeof(msg), "%s: NULL buffer", fn_name);
+        return fail(ctx, VELTA_ERR_INVALID_ARG, msg);
+    }
+    if (!in_range(addr, nbytes, ctx->dram_size)) {
+        std::snprintf(msg, sizeof(msg), "%s out of bounds", fn_name);
+        return fail(ctx, VELTA_ERR_OOB, msg);
+    }
+    return VELTA_OK;
+}
+
 // ---- Verilator backend ----
+
+int open_verilator(const velta_open_opts_t* opts, velta_ctx* ctx) {
+    const char* bin = is_set(opts->verilator_bin) ? opts->verilator_bin : std::getenv("VELTA_VERILATOR_BIN");
+    if (!is_set(bin)) {
+        return VELTA_ERR_INVALID_ARG;
+    }
+    char resolved[PATH_MAX];
+    if (::realpath(bin, resolved) == nullptr) {
+        return VELTA_ERR_IO;
+    }
+    struct stat st;
+    if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) || ::access(resolved, X_OK) != 0) {
+        return VELTA_ERR_IO;
+    }
+    ctx->verilator_bin = resolved;
+
+    if (is_set(opts->dram_mode)) {
+        std::string mode = opts->dram_mode;
+        if (mode != "fixed" && mode != "ddr4" && mode != "lpddr5x") {
+            return VELTA_ERR_INVALID_ARG;
+        }
+        ctx->dram_mode = mode;
+    }
+    if (!std::isfinite(opts->clk_mhz)) {
+        return VELTA_ERR_INVALID_ARG;
+    }
+    if (opts->clk_mhz > 0.0) {
+        ctx->clk_mhz = opts->clk_mhz;
+    }
+    ctx->timeout_ms = opts->timeout_ms;
+    return VELTA_OK;
+}
 
 void remove_tree(const char* dir_path) noexcept {
     DIR* dp = ::opendir(dir_path);
@@ -231,7 +291,8 @@ int read_file_exact(velta_ctx* ctx, const std::string& path, uint8_t* dst, size_
     }
     struct stat st;
     if (::fstat(fd.fd, &st) != 0 || st.st_size < 0 || static_cast<uint64_t>(st.st_size) != nbytes) {
-        return fail(ctx, VELTA_ERR_IO, "unexpected dram_rtl.bin size (expected " + std::to_string(nbytes) + " bytes)");
+        return fail(ctx, VELTA_ERR_IO,
+                    "unexpected size for " + path + " (expected " + std::to_string(nbytes) + " bytes)");
     }
     size_t got = 0;
     while (got < nbytes) {
@@ -250,7 +311,7 @@ int read_file_exact(velta_ctx* ctx, const std::string& path, uint8_t* dst, size_
     return VELTA_OK;
 }
 
-// Accepts only plain decimal digits: strtoull alone would also take a sign or leading spaces.
+// Rejects a sign, which strtoull accepts.
 bool parse_u64(const std::string& s, uint64_t& out) noexcept {
     if (s.empty() || s[0] == '-' || s[0] == '+') {
         return false;
@@ -310,8 +371,8 @@ int parse_telemetry(velta_ctx* ctx, const std::string& output, velta_exec_result
     double avg_wr_beats = 0.0;
     struct Field {
         const char* key;
-        uint64_t* count;  // Set for counts.
-        double* average;  // Set for averages.
+        uint64_t* count;
+        double* average;
         bool required;
         bool seen = false;
     };
@@ -551,7 +612,8 @@ int wait_for_status(velta_ctx* ctx, uint32_t mask, uint32_t expected, Clock::tim
     uint32_t spins = 0;
     for (;;) {
         uint32_t status = mmio_read32(ctx, VELTA_REG_STATUS);
-        if (status == kDeadBusRead) {
+        // A read that no device answers, for example over a PCIe link that is down, returns all ones.
+        if (status == 0xFFFFFFFFu) {
             return fail(ctx, VELTA_ERR_IO, "MMIO status read returned 0xFFFFFFFF (PCIe dead link)");
         }
         if ((status & mask) == expected) {
@@ -567,7 +629,7 @@ int wait_for_status(velta_ctx* ctx, uint32_t mask, uint32_t expected, Clock::tim
     }
 }
 
-// The host sequence in section 9 of the RTL integration guide, in DRAM program mode.
+// DRAM program mode only.
 int exec_mmio(velta_ctx* ctx, const uint8_t* program, size_t prog_bytes, uint64_t prog_base,
               velta_exec_result_t* res) noexcept {
     if (!in_range(prog_base, prog_bytes, ctx->dram_size)) {
@@ -664,71 +726,6 @@ int open_mmio(const velta_open_opts_t* opts, velta_ctx* ctx) noexcept {
         return VELTA_ERR_IO;
     }
     ctx->timeout_ms = (opts->timeout_ms > 0) ? opts->timeout_ms : kMmioDefaultTimeoutMs;
-    return VELTA_OK;
-}
-
-// ---- Verilator and simulator setup ----
-
-int open_verilator(const velta_open_opts_t* opts, velta_ctx* ctx) {
-    const char* bin = is_set(opts->verilator_bin) ? opts->verilator_bin : std::getenv("VELTA_VERILATOR_BIN");
-    if (!is_set(bin)) {
-        return VELTA_ERR_INVALID_ARG;
-    }
-    char resolved[PATH_MAX];
-    if (::realpath(bin, resolved) == nullptr) {
-        return VELTA_ERR_IO;
-    }
-    struct stat st;
-    if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) || ::access(resolved, X_OK) != 0) {
-        return VELTA_ERR_IO;
-    }
-    ctx->verilator_bin = resolved;
-
-    if (is_set(opts->dram_mode)) {
-        std::string mode = opts->dram_mode;
-        if (mode != "fixed" && mode != "ddr4" && mode != "lpddr5x") {
-            return VELTA_ERR_INVALID_ARG;
-        }
-        ctx->dram_mode = mode;
-    }
-    if (!std::isfinite(opts->clk_mhz)) {
-        return VELTA_ERR_INVALID_ARG;
-    }
-    if (opts->clk_mhz > 0.0) {
-        ctx->clk_mhz = opts->clk_mhz;
-    }
-    ctx->timeout_ms = opts->timeout_ms;
-    return VELTA_OK;
-}
-
-int exec_sim(velta_ctx* ctx, const uint8_t* program, size_t prog_bytes, uint64_t dram_used, velta_exec_result_t* res) {
-    if (ctx->sim_fn == nullptr) {
-        return fail(ctx, VELTA_ERR_UNSUPPORTED, "no sim_fn callback registered");
-    }
-    int rc = ctx->sim_fn(ctx->sim_user_data, ctx->dram, ctx->dram_size, program, prog_bytes, dram_used, res);
-    // The callback may leave the tag empty or unterminated.
-    res->tag[sizeof(res->tag) - 1] = '\0';
-    if (res->tag[0] == '\0') {
-        copy_tag(res->tag, "[sim]");
-    }
-    if (rc != VELTA_OK) {
-        set_err(ctx, "sim_fn callback failed");
-    }
-    return rc;
-}
-
-// Clears the last error, then checks the buffer and that [addr, addr + nbytes) is inside DRAM.
-int check_dram_access(velta_ctx* ctx, uint64_t addr, const void* buf, size_t nbytes, const char* fn_name) noexcept {
-    clear_err(ctx);
-    char msg[64];
-    if (nbytes > 0 && buf == nullptr) {
-        std::snprintf(msg, sizeof(msg), "%s: NULL buffer", fn_name);
-        return fail(ctx, VELTA_ERR_INVALID_ARG, msg);
-    }
-    if (!in_range(addr, nbytes, ctx->dram_size)) {
-        std::snprintf(msg, sizeof(msg), "%s out of bounds", fn_name);
-        return fail(ctx, VELTA_ERR_OOB, msg);
-    }
     return VELTA_OK;
 }
 

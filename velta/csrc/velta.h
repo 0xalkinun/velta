@@ -22,8 +22,8 @@ extern "C" {
 #endif
 
 /* AXI4-Lite registers: byte offsets of 32-bit little-endian registers, named as in the RTL register map.
- * libvelta does not use the IMEM_* registers (MMIO program mode). It does not yet read FAULT (0x5C) or
- * FAULT_PC (0x60), or set WDOG_LIMIT (0x64). */
+ * libvelta does not use the IMEM_* registers (MMIO program mode). It does not yet read FAULT or FAULT_PC, or
+ * set WDOG_LIMIT. */
 #define VELTA_REG_CTRL 0x00u
 #define VELTA_REG_STATUS 0x04u
 #define VELTA_REG_CYCLE_COUNT 0x08u
@@ -46,6 +46,9 @@ extern "C" {
 #define VELTA_REG_ICACHE_MISSES 0x50u
 #define VELTA_REG_AXI_WR_BEATS 0x54u
 #define VELTA_REG_AXI_WR_BURSTS 0x58u
+#define VELTA_REG_FAULT 0x5Cu
+#define VELTA_REG_FAULT_PC 0x60u
+#define VELTA_REG_WDOG_LIMIT 0x64u
 
 /* VELTA_REG_CTRL bits. Soft reset takes priority over start. */
 #define VELTA_CTRL_START 0x1u
@@ -54,6 +57,7 @@ extern "C" {
 /* VELTA_REG_STATUS bits. */
 #define VELTA_STATUS_HALTED 0x1u
 #define VELTA_STATUS_SOFT_RST_PEND 0x2u
+#define VELTA_STATUS_FAULT 0x4u
 
 /* The longest program in instructions (PROG_LEN has 24 bits), and the size of the 40-bit DRAM address space. */
 #define VELTA_PROG_LEN_MAX 0xFFFFFFu
