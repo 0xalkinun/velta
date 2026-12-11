@@ -14,6 +14,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lines per module
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      # Print the size of each module so growth shows on every run.
+      - name: Count lines in velta/
+        run: python scripts/sz.py
+
   test:
     name: Python ${{ matrix.python }}, ${{ matrix.deps }}
     runs-on: ubuntu-latest
