@@ -346,8 +346,10 @@ IDs. The first run uses the original weights. The second sets each linear weight
 value Velta stores after quantizing it, as `load_model` would. It unties the output head
 from the embedding first. It then prints the perplexity, the share of positions whose top
 token matches float32, the mean KL divergence from float32, and the bits per weight. It
-needs torch and transformers (`pip install -e '.[torch,hf]'`). Only SmolLM-135M is
-tested.
+needs torch and transformers (`pip install -e '.[torch,hf]'`). SmolLM-135M and
+Qwen3.5-0.8B are tested. Qwen3.5 needs a `transformers` release that has it, such as
+5.27.1, and its own token ids, `tests/accuracy_text_qwen.json`. The GatedDeltaNet
+`in_proj_a` and `in_proj_b` weights stay bf16, as in `load_model`.
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx8

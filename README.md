@@ -143,11 +143,11 @@ The embedding lookup runs on the host in float32.
 | MX4 layers, MX8 head (the default for MX4) | 5.09 | 12.94 | 77.1% | 0.2275 |
 | MX4 layers, MX4 head | 4.25 | 18.44 | 52.0% | 0.6394 |
 
-MX4 costs real accuracy. The output head (49,152 x 576, shared with the embedding) is
-the most sensitive weight. With bf16 layers and an MX4 head, perplexity is 14.02. That is
-worse than MX4 in all 30 layers with an MX8 head. (The checkpoint is bf16, so bf16 layers
-lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So with `--fmt mx4`,
-`velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
+MX4 costs real accuracy. In SmolLM-135M, the output head (49,152 x 576, shared with the
+embedding) is the most sensitive weight. With bf16 layers and an MX4 head, perplexity is
+14.02. That is worse than MX4 in all 30 layers with an MX8 head. (The checkpoint is bf16,
+so bf16 layers lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So with
+`--fmt mx4`, `velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
 (`head_fmt="mx4"`) to quantize the head to MX4 too.
 
 This command prints one row. It needs `pip install -e '.[torch,hf]'`. Use `--fmt mx8`, or
@@ -179,6 +179,51 @@ TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 posi
 ```
 
 `pytest tests/test_runner.py -k simulator_matches_transformers` checks the same tokens.
+
+This table is for Qwen3.5-0.8B on the same text, as 512 Qwen token ids in
+`tests/accuracy_text_qwen.json`. The tool and the caveats are the same: one genre of
+text, and a top-1 standard error of about 0.6 points for MX8 and 2 points for MX4. The
+output head (248,320 x 1,024, shared with the embedding) holds 34% of the linear weights.
+The GatedDeltaNet layers keep their small `in_proj_a` and `in_proj_b` weights in bf16,
+as `load_model` does. So MX8 comes to 8.26 bits per weight, not 8.25.
+
+| Weights | Bits per weight | Perplexity | Top-1 match | KL |
+| :--- | ---: | ---: | ---: | ---: |
+| float32 | 32 | 9.88 | 100% | 0 |
+| MX8 | 8.26 | 9.94 | 98.0% | 0.0009 |
+| MX4 layers, MX8 head (the default for MX4) | 5.61 | 11.61 | 80.1% | 0.1239 |
+| MX4 layers, MX4 head | 4.26 | 11.97 | 76.2% | 0.1618 |
+
+MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but it still costs accuracy. With MX4 in
+the layers and the head, perplexity rises 21% (SmolLM-135M: 85%). With the default MX8
+head, it rises 18% (SmolLM-135M: 30%). The top token differs from float32 at 20% to 24%
+of positions. Here the head is not the main cost: bf16 layers with an MX4 head give
+perplexity 10.21 (`--fmt bf16 --head-fmt mx4`). So the MX8 head lowers perplexity only
+from 11.97 to 11.61, for 1.35 more bits per weight.
+
+This needs a `transformers` release with Qwen3.5. 5.1.0 has none; the table used 5.27.1.
+The command below prints the MX4 row, then runs the first 16 tokens on `TileSim`. With MX4
+layers, an MX8 head, and `RTL_EXACT_CFG`, the mean cosine similarity of the logits is
+1.0000 to four places, and the top token matches at 16 of 16 positions. MX8 gives the
+same. It takes about 2.5 minutes on a desktop CPU. Without `--check-sim 16`, it takes
+about 20 seconds. Use `--fmt mx8`, or add `--head-fmt mx4`, for the other rows.
+
+```bash
+velta accuracy Qwen/Qwen3.5-0.8B tests/accuracy_text_qwen.json --fmt mx4 --check-sim 16
+```
+
+```text
+fp32, 512 tokens: perplexity 9.88
+mx4 layers, mx8 head, 5.61 bits/weight: perplexity 11.61 | top-1 match 80.1% | KL 0.1239
+TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 positions
+```
+
+This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers`. Given
+`HuggingFaceTB/SmolLM-135M`, it rebuilds `tests/accuracy_text.json` byte for byte.
+
+```bash
+python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
+```
 
 ## Compile a PyTorch module
 
@@ -262,8 +307,10 @@ How to read this table:
 
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
 - **MX4 costs accuracy.** On SmolLM-135M, MX4 layers with an MX8 head raise perplexity
-  from 9.99 to 12.94. The top token matches float32 at 77.1% of positions
-  ([Accuracy](#accuracy) has the command).
+  from 9.99 to 12.94. The top token matches float32 at 77.1% of positions. On
+  Qwen3.5-0.8B, they raise it from 9.88 to 11.61, with 80.1% top-1 match. Both use one
+  text ([Accuracy](#accuracy) has the commands). Velta rounds each weight to the nearest
+  FP4 value at its block's scale. It has no GPTQ or other calibration.
 - **Bit-exact to the RTL only with `numerics="rtl"`.** `RTL_EXACT_CFG` uses it. It
   reproduces the commercial RTL's arithmetic bit for bit, and commercial co-simulation
   checks every output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
