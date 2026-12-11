@@ -12,4 +12,4 @@ $(TARGET): libvelta.cpp velta.h
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ libvelta.cpp
 
 clean:
-	rm -f $(TARGET) test_c_api
+	rm -f $(TARGET)
