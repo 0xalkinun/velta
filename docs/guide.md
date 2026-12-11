@@ -3,7 +3,7 @@
 Every example runs on a CPU. Section 4 needs the SmolLM-135M weights (541 MB); its
 accuracy subsection needs torch and transformers; section 6 needs `g++` or `clang++`. All
 cycle counts come from `TileSim` with `RTL_EXACT_CFG` (250 MHz, 3.2 GB/s) unless stated
-otherwise. See the [README](../README.md) for open vs commercial parts, and
+otherwise. See the [README](../README.md) for open versus commercial parts, and
 [isa.md](isa.md) for the instruction set and timing configs.
 
 ## 1. PyTorch frontend (`velta.compile`, `torch.compile`)
@@ -98,7 +98,7 @@ packed weights and require `fmt`.
 The compiler runs three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
 places tensors in the 8 SRAM banks. When SRAM fills, it spills the tensor whose next use
 is furthest away (Belady's rule) to DRAM. Pass 3 emits instructions. It splits large
-GEMMs along K and N to load the next weight tile into another bank while computing. The
+GEMMs along K and N, and loads the next weight tile into another bank while computing. The
 bank-conflict check runs last.
 
 ```python
@@ -340,9 +340,9 @@ The [README](../README.md#accuracy) has both result tables. Why `--fmt mx4` keep
 output head at MX8 by default:
 
 - **SmolLM-135M:** the output head (49,152 x 576, shared with embedding) is the most
-  sensitive weight. With bf16 layers and an MX4 head, perplexity is 14.02, worse than MX4
-  in all 30 layers with an MX8 head (12.94). The checkpoint is bf16, so bf16 layers lose
-  nothing (`--fmt bf16 --head-fmt mx4`). So `load_model` and `velta run` keep the head at
+  sensitive weight. With bf16 layers and an MX4 head (`--fmt bf16 --head-fmt mx4`),
+  perplexity is 14.02, worse than MX4 in all 30 layers with an MX8 head (12.94). The
+  checkpoint is bf16, so bf16 layers lose nothing. So `load_model` and `velta run` keep the head at
   MX8 with `fmt="mx4"` (`--fmt mx4`) unless you pass `head_fmt="mx4"` (`--head-fmt mx4`).
 - **Qwen3.5-0.8B:** the output head (248,320 x 1,024, shared with embedding) holds 34% of
   linear weights. GatedDeltaNet keeps small `in_proj_a` and `in_proj_b` weights in bf16
@@ -370,14 +370,15 @@ TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 posi
 On Qwen3.5-0.8B (first 16 tokens, MX4 layers with MX8 head, `RTL_EXACT_CFG`), mean logit
 cosine is 1.0000 to four places and top-1 matches at 16 of 16 positions. MX8 gives the
 same. That takes about 2.5 minutes on a desktop CPU, or about 20 seconds without
-`--check-sim 16`.
+`--check-sim 16`. The command is in the [README](../README.md#accuracy).
 
 `tests/test_runner.py` checks regression bounds. On 64 SmolLM-135M MX8 tokens
 (`simulator_matches_transformers`), mean cosine must be at least 0.999 and top-1 at least
 90%. For MX8 on all 519 tokens, perplexity must be at most 1.02x float32 and top-1 at
-least 93%. Each top-1 bound sits about 3 points (1.5 to 3 standard errors) below measured.
+least 93%. These two 519-token top-1 bounds sit about 3 points below measured, which is
+1.5 to 3 standard errors on 519 tokens.
 A slow test checks Qwen3.5-0.8B (MX4 layers, MX8 head) for top-1 at least 77%, against
-80.1% measured:
+80.1% measured. The bounds catch regressions. They are not a general accuracy claim.
 
 ```bash
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
@@ -428,8 +429,8 @@ assert outs[y].shape == (1, 128)
   FP32), one tensor at a time. `velta.resolve_model_path(repo_or_path)` finds a local path
   or a cached Hugging Face snapshot and honors `HF_HUB_CACHE` and `HF_HOME`.
 - **Co-simulation files** (`velta/sim.py`): `velta.export_cosim_bundle(...)` and
-  `velta.verify_cosim_bundle(...)` write and replay simulator bundles
-  ([isa.md section 6](isa.md#6-co-simulation-bundle)).
+  `velta.verify_cosim_bundle(...)` write and replay simulator bundles; replaying checks the simulator against itself, not the
+  RTL ([isa.md section 6](isa.md#6-co-simulation-bundle)).
 - **C/C++ runtime** (`velta/csrc/`): `velta.h` defines a C ABI (`velta_open`,
   `velta_write_dram`, `velta_read_dram`, `velta_execute`, `velta_close`) built as C++17
   `libvelta.so`. `velta.NativeBackend` builds it with `g++` or `clang++` on first use and
@@ -471,7 +472,7 @@ assert np.allclose(out["y"], -x_arr, atol=2e-2)
 only NumPy. It exits non-zero if cosine similarity is too low or if it finds a bank
 conflict. The last digits of `cos` can differ across machines. With `numerics="rtl"`,
 `TileSim` gives the same bytes on every machine for the same program and DRAM contents.
-The host builds those contents with NumPy, and BLAS sets the reference summation order.
+But the host builds those contents with NumPy, and BLAS sets the reference summation order.
 
 ## 8. Tests
 

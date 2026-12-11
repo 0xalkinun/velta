@@ -2,7 +2,8 @@
 
 Velta is a compiler, simulator, and runtime for an AI accelerator that exists only in
 simulation. Its hardware design (the RTL) is commercial and not in this repo. It compiles
-PyTorch modules, NumPy graphs, and hand-written kernels to an 8-opcode, 128-bit ISA and
+PyTorch modules, NumPy graphs, and hand-written kernels to an instruction set (ISA) with
+8 opcodes and 128-bit instructions, and
 runs them on a cycle-level simulator in Python and NumPy.
 
 ## What is in this repo, and what is not
@@ -50,7 +51,7 @@ verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 
 `velta verify` compiles a SwiGLU MLP (input 2x128, hidden 256, MX8 weights) and runs it on
-`TileSim` (`RTL_EXACT_CFG`, 250 MHz). `cos` is cosine similarity to a float32 NumPy
+`TileSim` (`RTL_EXACT_CFG`). `cos` is cosine similarity to a float32 NumPy
 reference, `bank_proof=True` means the bank-conflict check passed, and `cycles` is the
 simulated count (32,334 cycles, about 129 µs at 250 MHz). The last digits of `cos` can
 vary across machines ([guide section 7](docs/guide.md#7-velta-verify)).
@@ -60,10 +61,11 @@ Terms used everywhere:
 - **MX4 and MX8**: 32-value blocks sharing an 8-bit power-of-two scale, after
   [OCP Microscaling (MX)][ocp-mx] (4.25 and 8.25 bits/value; Velta's own byte layout,
   [isa.md](docs/isa.md#2-number-formats)).
-- **Bank conflict**: DMA and compute using one of the 8 SRAM banks at once; `WAIT` stalls
+- **Bank conflict**: DMA and compute using the same SRAM bank (of 8) at once; `WAIT` stalls
   until earlier work ends ([isa.md](docs/isa.md#1-tile)).
 - **`RTL_EXACT_CFG`**: timing config with compute cycles fitted to the commercial RTL
-  (250 MHz) and bit-exact `numerics="rtl"` ([isa.md](docs/isa.md#4-timing-configs)).
+  (250 MHz). It uses `numerics="rtl"`, which models the RTL arithmetic bit for bit
+  ([isa.md](docs/isa.md#4-timing-configs)).
 
 [ocp-mx]: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
@@ -124,7 +126,7 @@ standard error about 1 point for MX8 and 2 for MX4, so a regression check, not a
 accuracy claim). See [guide section 4](docs/guide.md#check-accuracy-against-transformers)
 for method, `TileSim` cross-checks, and the token-id script.
 
-| Weights | Bits per weight | Perplexity | Top-1 match | KL |
+| Weights | Bits per weight | Perplexity | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: |
 | float32 | 32 | 9.99 | 100% | 0 |
 | MX8 | 8.25 | 10.02 | 95.6% | 0.0059 |
@@ -146,9 +148,10 @@ mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | K
 ```
 
 Qwen3.5-0.8B on the same text as 512 Qwen token ids (`tests/accuracy_text_qwen.json`;
-top-1 standard error about 0.6 points for MX8 and 2 for MX4):
+top-1 standard error about 0.6 points for MX8 and 2 for MX4; same caveats. MX8 is 8.26
+bits because the small GatedDeltaNet gate weights stay bf16):
 
-| Weights | Bits per weight | Perplexity | Top-1 match | KL |
+| Weights | Bits per weight | Perplexity | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: |
 | float32 | 32 | 9.88 | 100% | 0 |
 | MX8 | 8.26 | 9.94 | 98.0% | 0.0009 |
@@ -158,7 +161,7 @@ top-1 standard error about 0.6 points for MX8 and 2 for MX4):
 MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but perplexity still rises 21% with MX4
 everywhere (SmolLM-135M: 85%) and 18% with the default MX8 head (SmolLM-135M: 30%). The
 top token differs from float32 at 20% to 24% of positions. Needs a `transformers` release
-with Qwen3.5 (tested with 5.27.1). Use `--fmt mx8` or `--head-fmt mx4` for the other
+with Qwen3.5 (tested with 5.27.1). Use `--fmt mx8`, or add `--head-fmt mx4`, for the other
 rows, or drop `--check-sim 16` to skip the `TileSim` (`RTL_EXACT_CFG`) cross-check:
 
 ```bash
@@ -173,7 +176,7 @@ TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 posi
 
 ## Compile a PyTorch module
 
-Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch on Linux, see
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer). CPU-only torch install steps are in
 [guide section 4](docs/guide.md#check-accuracy-against-transformers).
 
 ```python
@@ -222,7 +225,7 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 \
 
 `RTL_EXACT_CFG` is the only config with compute cycles fitted to the commercial RTL, and
 you cannot check that fit with this repo alone. `KINTEX7_480T_CFG` is an idealized
-what-if (32 vector lanes vs 8 in the RTL) that does not predict the RTL on a Kintex-7
+what-if (32 vector lanes versus 8 in the RTL) that does not predict the RTL on a Kintex-7
 board ([isa.md section 4](docs/isa.md#4-timing-configs)).
 
 ## Known limitations
@@ -231,8 +234,9 @@ board ([isa.md section 4](docs/isa.md#4-timing-configs)).
 - **MX4 costs accuracy.** Velta rounds each weight to the nearest FP4 value at its block's
   scale, with no GPTQ or other calibration ([Accuracy](#accuracy)).
 - **Bit-exact to the RTL only with `numerics="rtl"`.** You cannot verify that with this
-  repo alone. It models the non-IEEE-754 RTL math and runs slower than `KINTEX7_480T_CFG`'s
-  NumPy float32 (`numerics="fast"`), see [isa.md section 5](docs/isa.md#5-simulator-semantics).
+  repo alone. `numerics="rtl"` models the non-IEEE-754 RTL math and takes more host CPU
+  time than NumPy float32 (`numerics="fast"`, used by `KINTEX7_480T_CFG`). See
+  [isa.md section 5](docs/isa.md#5-simulator-semantics).
 - **The bank-conflict check is narrow.** It checks DMA against compute between `WAIT`s,
   not two DMAs or DRAM ordering ([isa.md section 1](docs/isa.md#1-tile)).
 - **The simulator does not catch missing `WAIT`s.** It updates data on issue and tracks
