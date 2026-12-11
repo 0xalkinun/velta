@@ -841,11 +841,34 @@ def _bcast_of(rows: int, cols: int, out_rows: int, out_cols: int) -> Bcast:
     return Bcast.SCALAR
 
 
+@dataclass
+class _LinearTiles:
+    """How pass 3 tiles a linear y[m, n] = x[m, k] @ w[n, k].T.
+
+    A weight tile must fit one bank and the 12-bit fields. Direct x or y means the GEMM uses it in place in SRAM,
+    without the scratch bank.
+    """
+
+    x: TensorSpec
+    y: TensorSpec
+    x_loc: Loc
+    y_loc: Loc
+    fmt: str
+    m: int
+    n: int
+    k: int
+    k_tiles: list[tuple[int, int]]
+    n_tiles: list[tuple[int, int]]
+    m_tile: int
+    direct_x: bool
+    direct_y: bool
+
+
 class _Lowerer:
     """Pass 3: emit the instructions for an AllocationPlan.
 
-    Compute reads and writes SRAM only. Operands in DRAM go through the scratch bank,
-    which holds three buffers: a (first quarter), b (second quarter), and c (second half).
+    Compute reads and writes SRAM only. Operands in DRAM go through the scratch bank, which holds three buffers:
+    a at scr (first quarter), b at scr_b (second quarter), and c at scr_c (second half).
     A WAIT is emitted only when a DMA or compute it must wait for is in flight.
     """
 
@@ -856,7 +879,6 @@ class _Lowerer:
         self.scr = plan.scratch_bank * self.bsz
         self.scr_q = self.bsz // 4
         self.scr_h = self.bsz // 2
-        self.scr_a = self.scr
         self.scr_b = self.scr + self.scr_q
         self.scr_c = self.scr + self.scr_h
         self.insts: list[Inst] = []
@@ -937,7 +959,7 @@ class _Lowerer:
         """Move `nbytes` from SRAM address `src` to loc + off."""
         if loc[0] == "sram":
             if loc[1] + off != src:
-                self._copy_elems_sram(loc[1] + off, src, nbytes // (4 if wide32 else 2), wide32)
+                self._convert_sram(loc[1] + off, src, nbytes // (4 if wide32 else 2), wide32, wide32)
             return
         self.sync_comp()
         self._dma_wait(dma_store(src, loc[1] + off, nbytes, slot=0))
@@ -949,26 +971,16 @@ class _Lowerer:
         for off, rows, cols in _flat_chunks(n):
             self.emit_comp(make(dst + off * dst_bytes, src + off * src_bytes, rows, cols))
 
-    def _copy_elems_sram(self, dst: int, src: int, n: int, wide32: bool) -> None:
-        """Copy n elements (fp32 if wide32, else bf16) within SRAM."""
-        if dst == src or n <= 0:
+    def _convert_sram(self, dst: int, src: int, n: int, src_fp32: bool, dst_fp32: bool) -> None:
+        """Copy n elements within SRAM, casting between fp32 and bf16 when the two sides differ."""
+        if dst == src and src_fp32 == dst_fp32:
             return
-        eb = 4 if wide32 else 2
-        flags = vec_flags(src0_fp32=wide32, out_fp32=wide32)
-        for off, rows, cols in _flat_chunks(n):
-            d = dst + off * eb
-            s = src + off * eb
-            self.emit_comp(alu(AluOp.COPY, d, s, 0, rows, cols, Bcast.ELEM, flags))
-
-    def _cast_sram(self, dst: int, src: int, n: int, src_fp32: bool, dst_fp32: bool) -> None:
-        """Convert n elements within SRAM between fp32 and bf16."""
-        src_bytes = 4 if src_fp32 else 2
-        dst_bytes = 4 if dst_fp32 else 2
+        op = AluOp.COPY if src_fp32 == dst_fp32 else AluOp.CAST
         flags = vec_flags(src0_fp32=src_fp32, out_fp32=dst_fp32)
         for off, rows, cols in _flat_chunks(n):
-            d = dst + off * dst_bytes
-            s = src + off * src_bytes
-            self.emit_comp(alu(AluOp.CAST, d, s, 0, rows, cols, Bcast.ELEM, flags))
+            d = dst + off * (4 if dst_fp32 else 2)
+            s = src + off * (4 if src_fp32 else 2)
+            self.emit_comp(alu(op, d, s, 0, rows, cols, Bcast.ELEM, flags))
 
     def _copy_loc(self, dst: Loc, dst_off: int, src: Loc, src_off: int, nbytes: int, wide32: bool) -> None:
         """Copy nbytes between any two locations. DRAM to DRAM goes through scratch."""
@@ -977,7 +989,7 @@ class _Lowerer:
         dst_addr = dst[1] + dst_off
         src_addr = src[1] + src_off
         if dst[0] == "sram" and src[0] == "sram":
-            self._copy_elems_sram(dst_addr, src_addr, nbytes // (4 if wide32 else 2), wide32)
+            self._convert_sram(dst_addr, src_addr, nbytes // (4 if wide32 else 2), wide32, wide32)
         elif dst[0] == "sram":
             self.sync_comp()
             self._dma_wait(dma_load(dst_addr, src_addr, nbytes, slot=0))
@@ -1022,7 +1034,7 @@ class _Lowerer:
         chunk = max(1, min(self.scr_q // xeb, self.scr_h // oeb))
         for off in range(0, so.numel, chunk):
             cnt = min(chunk, so.numel - off)
-            src = self._to_sram(xl, off * xeb, cnt * xeb, self.scr_a)
+            src = self._to_sram(xl, off * xeb, cnt * xeb, self.scr)
             dst = yl[1] + off * oeb if yl[0] == "sram" else self.scr_c
             self._emit_flat(make, dst, src, cnt, xeb, oeb)
             if yl[0] == "dram":
@@ -1035,58 +1047,48 @@ class _Lowerer:
 
         While one weight tile computes, the next one loads into the other bank.
         """
-        x_nm, w_nm = nd.inputs
-        xs = self.qg.tensors[x_nm]
-        ys = self.qg.tensors[nd.output]
-        n, k = self.qg.tensors[w_nm].shape
-        m = xs.numel // xs.shape[-1]
-        fmt = self.qg.linear_fmts[nd.output]
-        x_loc, y_loc = locs[x_nm], locs[nd.output]
-        tiling = self._linear_tiles(m, n, k, fmt, xs, x_loc, y_loc)
-        k_tiles, n_tiles, m_tile, direct_x, direct_y = tiling
-        w_dram = locs[w_nm][1]
-        w_row = row_bytes(k, fmt)
+        t = self._linear_tiles(nd, locs)
+        w_dram = locs[nd.inputs[1]][1]
+        w_row = row_bytes(t.k, t.fmt)
         bufs = [b * self.bsz for b in self.plan.weight_banks[:2]]
-        gemm_fmt = GemmFmt[fmt.upper()]
-        sched = [(n0, nc, k0, kc, ki) for n0, nc in n_tiles for ki, (k0, kc) in enumerate(k_tiles)]
+        gemm_fmt = GemmFmt[t.fmt.upper()]
+        sched = [(n0, nc, k0, kc, ki) for n0, nc in t.n_tiles for ki, (k0, kc) in enumerate(t.k_tiles)]
 
         def load_w(buf: int, tile: tuple[int, int, int, int, int], slot: int) -> None:
             n0, nc, k0, kc, _ = tile
-            addr = w_dram + n0 * w_row + (row_bytes(k0, fmt) if k0 > 0 else 0)
-            if kc == k:
+            addr = w_dram + n0 * w_row + (row_bytes(k0, t.fmt) if k0 > 0 else 0)
+            if kc == t.k:
                 self.emit_dma(dma_load(buf, addr, nc * w_row, slot=slot))
             else:
-                self.emit_dma(dma_load_2d(buf, addr, nc, row_bytes(kc, fmt), w_row, slot=slot))
+                self.emit_dma(dma_load_2d(buf, addr, nc, row_bytes(kc, t.fmt), w_row, slot=slot))
 
-        for m0 in range(0, m, m_tile):
-            mc = min(m_tile, m - m0)
+        for m0, mc in _tiles(t.m, t.m_tile):
             self.sync_all()
             load_w(bufs[0], sched[0], 0)
             for ti, (n0, nc, k0, kc, ki) in enumerate(sched):
                 slot = ti & 1  # tile ti is in bufs[slot], loaded on DMA slot `slot`
-                x_sram = x_loc[1] + m0 * k * 2 if direct_x else self._stage_linear_x(x_loc, xs, m0, mc, k, k0, kc)
+                x_sram = t.x_loc[1] + m0 * t.k * 2 if t.direct_x else self._stage_linear_x(t, m0, mc, k0, kc)
                 if ti > 0:
                     self.sync_comp()
                 self.sync_dma(1 << slot)
                 if ti + 1 < len(sched):
                     load_w(bufs[slot ^ 1], sched[ti + 1], slot ^ 1)
-                last_k = ki == len(k_tiles) - 1
-                out_fp32 = not last_k or ys.dtype == "fp32" or not direct_y
+                last_k = ki == len(t.k_tiles) - 1
+                out_fp32 = not last_k or t.y.dtype == "fp32" or not t.direct_y
                 flags = gemm_flags(accumulate=ki > 0, out_fp32=out_fp32)
-                dst = y_loc[1] + (m0 * n + n0) * ys.elem_bytes if direct_y else self.scr_c
+                dst = t.y_loc[1] + (m0 * t.n + n0) * t.y.elem_bytes if t.direct_y else self.scr_c
                 self.emit_comp(gemm(dst, x_sram, bufs[slot], mc, nc, kc, gemm_fmt, flags))
-                if last_k and not direct_y:
-                    self._store_linear_tile(y_loc, ys, m0, mc, n, n0, nc)
+                if last_k and not t.direct_y:
+                    self._store_linear_tile(t, m0, mc, n0, nc)
             self.sync_all()
 
-    def _linear_tiles(
-        self, m: int, n: int, k: int, fmt: str, xs: TensorSpec, x_loc: Loc, y_loc: Loc
-    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], int, bool, bool]:
-        """(k tiles, n tiles, m tile, direct x, direct y) for a linear.
-
-        A weight tile must fit one bank and the 12-bit fields. Direct x or y means the
-        GEMM uses it in place in SRAM, without the scratch bank.
-        """
+    def _linear_tiles(self, nd: IRNode, locs: dict[str, Loc]) -> _LinearTiles:
+        x_nm, w_nm = nd.inputs
+        xs = self.qg.tensors[x_nm]
+        n, k = self.qg.tensors[w_nm].shape
+        m = xs.numel // xs.shape[-1]
+        fmt = self.qg.linear_fmts[nd.output]
+        x_loc, y_loc = locs[x_nm], locs[nd.output]
         x_bytes = xs.elem_bytes
         x_fp32 = xs.dtype == "fp32"
         k_step = GROUP_SIZE if fmt in ("mx4", "mx8") else 1  # MX tiles hold whole blocks
@@ -1112,58 +1114,56 @@ class _Lowerer:
             m_tile = min(m_tile, self.scr_q // (k_tile * max(x_bytes, 2)))
         if not direct_y:
             m_tile = min(m_tile, self.scr_h // (n_tile * 4))
-        return k_tiles, n_tiles, max(1, m_tile), direct_x, direct_y
+        return _LinearTiles(
+            x=xs, y=self.qg.tensors[nd.output], x_loc=x_loc, y_loc=y_loc, fmt=fmt, m=m, n=n, k=k, k_tiles=k_tiles,
+            n_tiles=n_tiles, m_tile=max(1, m_tile), direct_x=direct_x, direct_y=direct_y,
+        )
 
-    def _stage_linear_x(self, x_loc: Loc, xs: TensorSpec, m0: int, mc: int, k: int, k0: int, kc: int) -> int:
+    def _stage_linear_x(self, t: _LinearTiles, m0: int, mc: int, k0: int, kc: int) -> int:
         """Copy rows m0:m0+mc, columns k0:k0+kc of x into scratch a as bf16."""
         self.sync_comp()
-        x_bytes = xs.elem_bytes
-        x_fp32 = xs.dtype == "fp32"
-        if x_loc[0] == "sram":
+        x_bytes = t.x.elem_bytes
+        x_fp32 = t.x.dtype == "fp32"
+        if t.x_loc[0] == "sram":
             for r in range(mc):
-                dst = self.scr_a + r * kc * 2
-                src = x_loc[1] + ((m0 + r) * k + k0) * x_bytes
-                if x_fp32:
-                    self._cast_sram(dst, src, kc, True, False)
-                else:
-                    self._copy_elems_sram(dst, src, kc, False)
-            return self.scr_a
+                src = t.x_loc[1] + ((m0 + r) * t.k + k0) * x_bytes
+                self._convert_sram(self.scr + r * kc * 2, src, kc, x_fp32, False)
+            return self.scr
         # fp32 x from DRAM lands in scratch b, then is cast into a.
-        staging = self.scr_b if x_fp32 else self.scr_a
-        if kc == k:
-            self.emit_dma(dma_load(staging, x_loc[1] + m0 * k * x_bytes, mc * k * x_bytes, slot=2))
+        staging = self.scr_b if x_fp32 else self.scr
+        if kc == t.k:
+            self.emit_dma(dma_load(staging, t.x_loc[1] + m0 * t.k * x_bytes, mc * t.k * x_bytes, slot=2))
         else:
             for r in range(mc):
-                src = x_loc[1] + ((m0 + r) * k + k0) * x_bytes
+                src = t.x_loc[1] + ((m0 + r) * t.k + k0) * x_bytes
                 self.emit_dma(dma_load(staging + r * kc * x_bytes, src, kc * x_bytes, slot=2))
         self.sync_dma(1 << 2)
         if x_fp32:
-            self._cast_sram(self.scr_a, self.scr_b, mc * kc, True, False)
-        return self.scr_a
+            self._convert_sram(self.scr, self.scr_b, mc * kc, True, False)
+        return self.scr
 
-    def _store_linear_tile(self, y_loc: Loc, ys: TensorSpec, m0: int, mc: int, n: int, n0: int, nc: int) -> None:
+    def _store_linear_tile(self, t: _LinearTiles, m0: int, mc: int, n0: int, nc: int) -> None:
         """Move a finished [mc, nc] fp32 tile from scratch c to y, as bf16 unless y is fp32."""
-        out_fp32 = ys.dtype == "fp32"
-        eb = ys.elem_bytes
+        out_fp32 = t.y.dtype == "fp32"
+        eb = t.y.elem_bytes
+        n = t.n
         if out_fp32:
             src = self.scr_c
         else:
-            self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
+            self._convert_sram(self.scr_b, self.scr_c, mc * nc, True, False)
             src = self.scr_b
-        if y_loc[0] == "sram":
+        if t.y_loc[0] == "sram":
             for r in range(mc):
-                dst = y_loc[1] + ((m0 + r) * n + n0) * eb
-                self._copy_elems_sram(dst, src + r * nc * eb, nc, out_fp32)
+                self._convert_sram(t.y_loc[1] + ((m0 + r) * n + n0) * eb, src + r * nc * eb, nc, out_fp32, out_fp32)
             return
         self.sync_comp()
         if nc == n:
-            self.emit_dma(dma_store(src, y_loc[1] + m0 * n * eb, mc * n * eb, slot=2))
+            self.emit_dma(dma_store(src, t.y_loc[1] + m0 * n * eb, mc * n * eb, slot=2))
         elif nc * eb <= _DIM_MAX and mc <= _DIM_MAX:
-            dst = y_loc[1] + (m0 * n + n0) * eb
-            self.emit_dma(dma_store_2d(src, dst, mc, nc * eb, n * eb, slot=2))
+            self.emit_dma(dma_store_2d(src, t.y_loc[1] + (m0 * n + n0) * eb, mc, nc * eb, n * eb, slot=2))
         else:
             for r in range(mc):
-                dst = y_loc[1] + ((m0 + r) * n + n0) * eb
+                dst = t.y_loc[1] + ((m0 + r) * n + n0) * eb
                 self.emit_dma(dma_store(src + r * nc * eb, dst, nc * eb, slot=2))
         self.sync_dma(1 << 2)
 
@@ -1225,11 +1225,11 @@ class _Lowerer:
                     self._stage_gemm_a(a_loc, sa, a_off, k, (m0, mc), (k0, kc))
                     self._stage_gemm_b(b_loc, sb, b_off, b_is_nk, n, k, (n0, nc), (k0, kc))
                     flags = base_flags | gemm_flags(accumulate=ki > 0, out_fp32=True)
-                    self.emit_comp(gemm(self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, flags))
+                    self.emit_comp(gemm(self.scr_c, self.scr, self.scr_b, mc, nc, kc, GemmFmt.BF16, flags))
                 if c_fp32:
                     src = self.scr_c
                 else:
-                    self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
+                    self._convert_sram(self.scr_b, self.scr_c, mc * nc, True, False)
                     src = self.scr_b
                 for r in range(mc):
                     dst_off = c_off + ((m0 + r) * n + n0) * ceb
@@ -1242,10 +1242,10 @@ class _Lowerer:
         (m0, mc), (k0, kc) = m_tile, k_tile
         for r in range(mc):
             row = (m0 + r) * k + k0
-            dst = self.scr_a + r * kc * 2
+            dst = self.scr + r * kc * 2
             if sa.dtype == "fp32":
                 src = self._to_sram(a_loc, a_off + row * 4, kc * 4, self.scr_b)
-                self._cast_sram(dst, src, kc, True, False)
+                self._convert_sram(dst, src, kc, True, False)
             else:
                 self._copy_loc(("sram", dst), 0, a_loc, a_off + row * 2, kc * 2, False)
 
@@ -1375,7 +1375,7 @@ class _Lowerer:
         mc = min(cols, _DIM_MAX, max(1, min(self.scr_q // in_bytes, self.scr_h // oeb)))
         mr = min(self.scr_q // (mc * in_bytes), self.scr_h // (mc * oeb))
         mr = min(rows, _ROWS_MAX, max(1, mr))
-        scr_a, scr_b, scr_c = ("sram", self.scr_a), ("sram", self.scr_b), ("sram", self.scr_c)
+        scr_a, scr_b, scr_c = ("sram", self.scr), ("sram", self.scr_b), ("sram", self.scr_c)
         for r0, rc in _tiles(rows, mr):
             for c0, cc in _tiles(cols, mc):
                 if all_sram and cc == cols:
@@ -1405,7 +1405,7 @@ class _Lowerer:
                     else:
                         off1, n1 = r0 * eb1, rc * eb1
                     src1_addr = self._to_sram(l1, o1 + off1, n1, self.scr_b)
-                self.emit_comp(alu(op, self.scr_c, self.scr_a, src1_addr, rc, cc, bcast, flags))
+                self.emit_comp(alu(op, self.scr_c, self.scr, src1_addr, rc, cc, bcast, flags))
                 for rr in range(rc):
                     off = (r0 + rr) * cols + c0
                     self._copy_loc(dl, do + off * oeb, scr_c, rr * cc * oeb, cc * oeb, of)
@@ -1419,9 +1419,9 @@ class _Lowerer:
         add_flags = vec_flags(src0_fp32=True, src1_fp32=xf, out_fp32=of)
         x_addr = self._to_sram(xl, xo, xeb, self.scr_b)
         for off, cnt in _tiles(n, chunk):
-            y_addr = self._to_sram(yl, yo + off * yeb, cnt * yeb, self.scr_a)
+            y_addr = self._to_sram(yl, yo + off * yeb, cnt * yeb, self.scr)
             self.emit_comp(alu(AluOp.NEG, self.scr_c, y_addr, 0, 1, cnt, Bcast.ELEM, neg_flags))
-            dst = ol[1] + oo + off * oeb if ol[0] == "sram" else self.scr_a
+            dst = ol[1] + oo + off * oeb if ol[0] == "sram" else self.scr
             self.emit_comp(alu(AluOp.ADD, dst, self.scr_c, x_addr, 1, cnt, Bcast.SCALAR, add_flags))
             if ol[0] == "dram":
                 self._from_sram(ol, oo + off * oeb, cnt * oeb, dst, wide32=of)
@@ -1448,7 +1448,7 @@ class _Lowerer:
             mr = min(rows, _ROWS_MAX, max(1, min(self.scr_q // (cols * xeb), self.scr_h // oeb)))
             for r0, rc in _tiles(rows, mr):
                 dst = yl[1] + r0 * oeb if yl[0] == "sram" else self.scr_c
-                src = self._to_sram(xl, r0 * cols * xeb, rc * cols * xeb, self.scr_a)
+                src = self._to_sram(xl, r0 * cols * xeb, rc * cols * xeb, self.scr)
                 self.emit_comp(reduce(op, dst, src, rc, cols, flags))
                 if yl[0] == "dram":
                     self._from_sram(yl, r0 * oeb, rc * oeb, dst, wide32=out_fp32)
@@ -1459,7 +1459,7 @@ class _Lowerer:
         chunks = _tiles(cols, min(cols, _DIM_MAX, max(1, self.scr_q // xeb)))
         for r in range(rows):
             for ci, (c0, cc) in enumerate(chunks):
-                src = self._to_sram(xl, (r * cols + c0) * xeb, cc * xeb, self.scr_a)
+                src = self._to_sram(xl, (r * cols + c0) * xeb, cc * xeb, self.scr)
                 self.emit_comp(reduce(op, self.scr_c + ci * 4, src, 1, cc, partial_flags))
             dst = yl[1] + r * oeb if yl[0] == "sram" else self.scr_b
             self.emit_comp(reduce(op, dst, self.scr_c, 1, len(chunks), final_flags))
@@ -1476,7 +1476,7 @@ class _Lowerer:
         red = sx.shape[axis]
         inner = int(math.prod(sx.shape[axis + 1 :]))
         chunks = _tiles(red, min(red, _DIM_MAX, max(1, self.scr_q // xeb)))
-        scr_a = ("sram", self.scr_a)
+        scr_a = ("sram", self.scr)
         for o in range(outer):
             for j in range(inner):
                 for ci, (e0, cnt) in enumerate(chunks):
@@ -1484,7 +1484,7 @@ class _Lowerer:
                         src_off = ((o * red + e0 + e) * inner + j) * xeb
                         self._copy_loc(scr_a, e * xeb, xl, src_off, xeb, x_fp32)
                     partial = self.scr_c + ci * 4
-                    self.emit_comp(reduce(op, partial, self.scr_a, 1, cnt, partial_flags))
+                    self.emit_comp(reduce(op, partial, self.scr, 1, cnt, partial_flags))
                 dst_off = (o * inner + j) * oeb
                 if len(chunks) > 1:
                     self.emit_comp(reduce(op, self.scr_b, self.scr_c, 1, len(chunks), final_flags))
@@ -1492,7 +1492,7 @@ class _Lowerer:
                 elif out_fp32:
                     self._copy_loc(yl, dst_off, ("sram", self.scr_c), 0, oeb, out_fp32)
                 else:
-                    self._cast_sram(self.scr_b, self.scr_c, 1, True, False)
+                    self._convert_sram(self.scr_b, self.scr_c, 1, True, False)
                     self._copy_loc(yl, dst_off, ("sram", self.scr_b), 0, oeb, out_fp32)
 
     # --- data movement ---
