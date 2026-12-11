@@ -119,6 +119,76 @@ def test_run_model_dir_without_safetensors(tmp_path: Path, capsys: pytest.Captur
     assert "No .safetensors files found" in err
 
 
+def _one_line_error(capsys: pytest.CaptureFixture[str], argv: list[str]) -> str:
+    """Run main(argv), check that it fails with one `velta: ...` line, and return that line."""
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("velta: ") and err.count("\n") == 1, err
+    return err
+
+
+@pytest.mark.parametrize("ids", ["1, 2,x", ",", "-1"])
+def test_run_rejects_bad_token_ids(ids: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert "--token-ids needs comma-separated" in _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", ids])
+
+
+def test_run_checks_token_ids_against_the_vocab(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "config.json").write_text('{"vocab_size": 10}')
+    err = _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", "1,10"])
+    assert "token id 10 is outside the model's vocabulary, 0 to 9" in err
+
+
+def test_run_prompt_and_token_ids_exclude_each_other(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", "x", "--prompt", "hi", "--token-ids", "1"])
+    assert exc_info.value.code == 2
+    assert "not allowed with" in capsys.readouterr().err
+
+
+def test_run_help_shows_the_default_prompt(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--help"])
+    assert repr(cli.DEFAULT_PROMPT) in " ".join(capsys.readouterr().out.split())
+
+
+def test_run_name_without_slash_lists_tested_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    err = _one_line_error(capsys, ["run", "smollm", "--token-ids", "1"])
+    assert cli.TESTED_MODELS in err and "hf download" not in err
+
+
+def test_run_verilator_without_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("VELTA_VERILATOR_BIN", raising=False)
+    err = _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator"])
+    assert "--verilator-bin" in err and "VELTA_VERILATOR_BIN" in err
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "cannot read"),
+        ("not json", 'is not a JSON file with a list of token ids under "ids"'),
+        ('{"tokenizer": "org/other", "ids": [1]}', "holds token ids for org/other"),
+    ],
+    ids=["missing", "not-json", "other-tokenizer"],
+)
+def test_accuracy_checks_the_token_file(
+    content: str | None, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_has_mod", lambda name: True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    tokens = tmp_path / "ids.json"
+    if content is not None:
+        tokens.write_text(content)
+    assert message in _one_line_error(capsys, ["accuracy", str(tmp_path), str(tokens)])
+
+
 def _snapshot(repo: Path, name: str, mtime: float) -> Path:
     snap = repo / "snapshots" / name
     snap.mkdir(parents=True)

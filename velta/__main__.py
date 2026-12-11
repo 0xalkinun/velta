@@ -26,6 +26,12 @@ RUN_CFGS: dict[str, tuple[str, TileConfig]] = {
     "rtl": ("RTL_EXACT_CFG", RTL_EXACT_CFG),
     "kintex7": ("KINTEX7_480T_CFG (idealized)", KINTEX7_480T_CFG),
 }
+TESTED_MODELS = "HuggingFaceTB/SmolLM-135M and Qwen/Qwen3.5-0.8B"
+DEFAULT_PROMPT = "The capital of France is"
+
+
+class CliError(Exception):
+    """A user error. main() prints it as one `velta: ...` line and exits with status 2."""
 
 
 def _cfg_label(cfg: TileConfig) -> str:
@@ -85,44 +91,60 @@ def _load_tokenizer(model_dir: object) -> tuple[object, object] | str:
     return (lambda s: list(tok.encode(s).ids)), tok.decode
 
 
+def _model_dir(name: str) -> Path:
+    if "/" not in name and resolve_model_path(name, missing_ok=True) is None:
+        raise CliError(f"{name} is not a model directory or an org/name repo id. Tested models: {TESTED_MODELS}")
+    return resolve_model_path(name)
+
+
+def _check_ids(ids: list[int], model_dir: Path) -> None:
+    """Raise CliError if a token id is outside the vocabulary. Skip a directory without config.json."""
+    cfg_file = model_dir / "config.json"
+    if not cfg_file.is_file():
+        return
+    raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    vocab = int(raw.get("text_config", raw)["vocab_size"])
+    bad = [i for i in ids if not 0 <= i < vocab]
+    if bad:
+        raise CliError(f"token id {bad[0]} is outside the model's vocabulary, 0 to {vocab - 1}")
+
+
 def _run_model(ns: argparse.Namespace) -> int:
-    try:
-        model_dir = resolve_model_path(ns.model)
-    except FileNotFoundError as exc:
-        print(f"velta: {exc}", file=sys.stderr)
-        return 2
-    tokenizer = None
-    if ns.token_ids is None:
+    model_dir = _model_dir(ns.model)
+    if ns.token_ids is not None:
+        parts = [t.strip() for t in ns.token_ids.split(",") if t.strip()]
+        if not parts or not all(t.isdigit() for t in parts):
+            raise CliError(f"--token-ids needs comma-separated non-negative integers, got {ns.token_ids!r}")
+        pids = [int(t) for t in parts]
+        _check_ids(pids, model_dir)
+    else:
         tokenizer = _load_tokenizer(model_dir)
         if isinstance(tokenizer, str):
             what = "--prompt" if ns.prompt is not None else "the default prompt"
-            reason = f"cannot tokenize {what}: {tokenizer}"
-            print(f"velta: {reason}. Or pass --token-ids.", file=sys.stderr)
-            return 2
+            raise CliError(f"cannot tokenize {what}: {tokenizer}. Or pass --token-ids.")
+        prompt = DEFAULT_PROMPT if ns.prompt is None else ns.prompt
+        enc, dec = tokenizer
+        pids = enc(prompt)
     be: VeltaBackend | None = None
     if ns.backend == "verilator":
-        be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
+        try:
+            be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
+        except FileNotFoundError:
+            bin_help = "pass --verilator-bin or set VELTA_VERILATOR_BIN"
+            raise CliError(f"--backend verilator needs the commercial Verilator binary: {bin_help}") from None
     elif ns.backend == "fpga":
         dram_size = (ns.dram_mb or 256) * 1024 * 1024
         be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
-        try:
-            model = load_model(
-                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb,
-                head_fmt=ns.head_fmt,
-            )
-        except FileNotFoundError as exc:
-            print(f"velta: {exc}", file=sys.stderr)
-            return 2
+        model = load_model(
+            ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb,
+            head_fmt=ns.head_fmt,
+        )
+        gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
         if ns.token_ids is not None:
-            pids = [int(t) for t in ns.token_ids.split(",") if t.strip()]
-            gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
             print(f"tokens: {pids} -> {gen_ids}")
         else:
-            prompt = ns.prompt if ns.prompt is not None else "The capital of France is"
-            enc, dec = tokenizer
-            gen_ids, results = model.generate(enc(prompt), max_new_tokens=ns.max_tokens)
             print(f"{prompt}{dec(gen_ids)}")
         tot_cyc = sum(r.cycles for r in results)
         cyc_tok = tot_cyc / max(1, len(results))
@@ -144,14 +166,19 @@ def _run_model(ns: argparse.Namespace) -> int:
 
 def _accuracy(ns: argparse.Namespace) -> int:
     if not (_has_mod("torch") and _has_mod("transformers")):
-        print("velta: accuracy needs torch and transformers: pip install -e '.[torch,hf]'", file=sys.stderr)
-        return 2
+        raise CliError("accuracy needs torch and transformers: pip install -e '.[torch,hf]'")
+    model_dir = _model_dir(ns.model)
     try:
-        model_dir = resolve_model_path(ns.model)
-    except FileNotFoundError as exc:
-        print(f"velta: {exc}", file=sys.stderr)
-        return 2
-    ids = json.loads(Path(ns.tokens).read_text(encoding="utf-8"))["ids"]
+        data = json.loads(Path(ns.tokens).read_text(encoding="utf-8"))
+        ids = [int(i) for i in data["ids"]]
+    except OSError as exc:
+        raise CliError(f"cannot read {ns.tokens}: {exc.strerror}") from None
+    except (ValueError, TypeError, KeyError):
+        raise CliError(f'{ns.tokens} is not a JSON file with a list of token ids under "ids"') from None
+    tok = data.get("tokenizer")
+    if tok and tok != ns.model and resolve_model_path(tok, missing_ok=True) != model_dir:
+        raise CliError(f"{ns.tokens} holds token ids for {tok}, not for {ns.model}")
+    _check_ids(ids, model_dir)
     head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
     ref, _ = hf_logits(model_dir, ids)
     logits, bits = hf_logits(model_dir, ids, ns.fmt, head_fmt)
@@ -174,16 +201,22 @@ def _accuracy(ns: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
-    ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
+    ap.add_argument("--version", action="store_true", help="print the Velta and ISA versions")
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("verify", help="Compile a small MLP, run it on TileSim, and check it against NumPy")
-    rp = sub.add_parser("run", help="Run autoregressive inference on a cached HuggingFace model")
-    rp.add_argument("model", help="HF repo id in the local cache, or a local model directory")
-    rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
-    rp.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
+    sub.add_parser("verify", help="compile a small MLP, run it on TileSim, and check it against NumPy")
+    rp = sub.add_parser("run", help="generate tokens with a model from the Hugging Face cache or a local directory")
+    ap_acc = sub.add_parser("accuracy", help="compare a weight format to fp32, in Hugging Face transformers")
+    for p in (rp, ap_acc):
+        p.add_argument("model", help="Hugging Face repo id in the local cache, or a local model directory")
+        p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
+        p.add_argument("--head-fmt", choices=FORMATS, help="output head format (default: --fmt, but mx8 for mx4)")
+    prompt = rp.add_mutually_exclusive_group()
+    prompt.add_argument("--prompt", default=None, help=f"text prompt, needs tokenizers (default: {DEFAULT_PROMPT!r})")
+    prompt.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
     rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
     rp.add_argument(
-        "--backend", choices=("sim", "verilator", "fpga"), default="sim", help="where to run (default: sim)"
+        "--backend", choices=("sim", "verilator", "fpga"), default="sim",
+        help="where to run (default: sim); verilator and fpga need commercial files",
     )
     rp.add_argument("--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)")
     rp.add_argument(
@@ -191,21 +224,22 @@ def main(argv: list[str] | None = None) -> int:
         help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",
     )
     rp.add_argument("--layers", type=int, default=None, help="run only the first N layers")
-    rp.add_argument("--verilator-bin", default=None, help="Verilator AXI model binary")
-    rp.add_argument("--dram-mb", type=int, default=None, help="device DRAM size in MB")
+    rp.add_argument("--verilator-bin", default=None, help="Verilator AXI model binary (default: $VELTA_VERILATOR_BIN)")
+    rp.add_argument(
+        "--dram-mb", type=int, default=None,
+        help="device DRAM size in MB (default: what the model needs on sim, 256 on verilator and fpga)",
+    )
     rp.add_argument("--ctrl-path", default=None, help="FPGA register device (needed for fpga)")
     rp.add_argument("--dram-path", default=None, help="FPGA DRAM device (needed for fpga)")
-    ap_acc = sub.add_parser("accuracy", help="Compare a weight format to fp32, in Hugging Face transformers")
-    ap_acc.add_argument("model", help="HF repo id in the local cache, or a local model directory")
     ap_acc.add_argument("tokens", help="JSON file with the token ids under 'ids', such as tests/accuracy_text.json")
     ap_acc.add_argument("--check-sim", type=int, default=0, metavar="N", help="also run the first N tokens on TileSim")
-    for p in (rp, ap_acc):
-        p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
-        p.add_argument("--head-fmt", choices=FORMATS, help="output head format (default: --fmt, but mx8 for mx4)")
     ns = ap.parse_args(argv)
     if ns.version:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
         return 0
+    if ns.cmd is None:
+        ap.print_help(sys.stderr)
+        return 2
     if ns.cmd == "verify":
         return _verify_mlp()
     if ns.cmd == "run":
@@ -213,11 +247,11 @@ def main(argv: list[str] | None = None) -> int:
             rp.error("--cfg applies only to --backend sim")
         if ns.backend == "fpga" and (ns.ctrl_path is None or ns.dram_path is None):
             rp.error("--backend fpga needs --ctrl-path and --dram-path")
-        return _run_model(ns)
-    if ns.cmd == "accuracy":
-        return _accuracy(ns)
-    ap.print_help(sys.stderr)
-    return 2
+    try:
+        return _run_model(ns) if ns.cmd == "run" else _accuracy(ns)
+    except (CliError, FileNotFoundError) as exc:
+        print(f"velta: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
