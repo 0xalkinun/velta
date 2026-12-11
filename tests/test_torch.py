@@ -375,6 +375,16 @@ IMAGE = (1, 4, 5, 5)
         pytest.param(
             lambda: nn.RMSNorm([5, 5]), lambda: torch.randn(IMAGE), id="rms-norm-2d",
         ),
+        pytest.param(
+            lambda: Lambda(lambda x: x.double()), lambda: torch.randn(4, 8), id="cast-to-float64",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: x.half()), lambda: torch.randn(4, 8), id="cast-to-float16",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: x.sum(-1, dtype=torch.float16)), lambda: torch.randn(4, 8),
+            id="sum-dtype-float16",
+        ),
     ],
 )
 def test_unsupported_op_raises_not_implemented(make_module, make_inputs) -> None:
@@ -430,6 +440,10 @@ def test_rms_norm_default_eps_matches_pytorch() -> None:
         pytest.param(lambda x: F.hardtanh(x * 3), id="hardtanh-defaults"),
         pytest.param(lambda x: F.max_pool2d(x, 2, return_indices=True)[0], id="maxpool-values"),
         pytest.param(lambda x: torch.sum(x, -1, dtype=torch.float32), id="sum-dtype"),
+        pytest.param(lambda x: torch.sum(x, -1, dtype=torch.float64), id="sum-dtype-float64"),
+        pytest.param(
+            lambda x: torch.softmax(x, -1, dtype=torch.float64), id="softmax-dtype-float64"
+        ),
     ],
 )
 def test_one_op_matches_pytorch(fn) -> None:
@@ -440,6 +454,24 @@ def test_one_op_matches_pytorch(fn) -> None:
         got, ref = vm(x), model(x)
     assert got.shape == ref.shape
     assert cosine(got.numpy(), ref.numpy()) > 0.999
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x: torch.sum(x, -1, dtype=torch.float64), id="sum"),
+        pytest.param(lambda x: torch.mean(x, -1, dtype=torch.float64), id="mean"),
+        pytest.param(lambda x: torch.softmax(x, -1, dtype=torch.float64), id="softmax"),
+    ],
+)
+def test_float64_dtype_argument_computes_in_fp32(fn) -> None:
+    # Inputs exact in bf16, so only the output dtype sets the error. bf16 output would
+    # be off by about 1e-2.
+    torch.manual_seed(99)
+    x = torch.randn(4, 8).bfloat16().float()
+    vm = velta.compile(Lambda(fn).eval(), x)
+    with torch.no_grad():
+        assert torch.allclose(vm(x).double(), fn(x), atol=1e-6)
 
 
 def test_grouped_conv1d() -> None:

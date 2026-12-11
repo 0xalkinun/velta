@@ -25,6 +25,8 @@ _ERF_P = 0.3275911
 _ERF_COEFFS = (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592)
 # The same coefficients halved, for GELU.
 _HALF_ERF_COEFFS = tuple(0.5 * c for c in _ERF_COEFFS)
+# Velta has no fp16 or fp64 tensors.
+_NO_VELTA_DTYPE = (torch.float16, torch.float64)
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -35,7 +37,19 @@ def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
 
 
 def _vdt(dt: torch.dtype, default_float: str = "bf16") -> str:
-    return "u32" if dt in _INT_DTYPES else ("fp32" if (dt == torch.float32 and default_float == "fp32") else "bf16")
+    """Map a torch dtype to a Velta dtype. float64 maps like float32."""
+    if dt in _INT_DTYPES:
+        return "u32"
+    if dt in (torch.float32, torch.float64) and default_float == "fp32":
+        return "fp32"
+    return "bf16"
+
+
+def _requested_vdt(dt: torch.dtype, what: str) -> str:
+    """The Velta dtype for a dtype= argument. Raises for fp16, which Velta cannot honor."""
+    if dt == torch.float16:
+        raise NotImplementedError(f"{what} with dtype=torch.float16 is not supported")
+    return _vdt(dt, "fp32")
 
 
 def _pair(v: Any) -> tuple[int, int]:
@@ -338,7 +352,7 @@ class _TorchLowerer:
         if op in ("aten._softmax", "aten.softmax"):
             out_dt = g.spec(args[0]).dtype
             if op == "aten.softmax" and len(args) > 2 and args[2] is not None:
-                out_dt = _vdt(args[2], "fp32")
+                out_dt = _requested_vdt(args[2], "softmax")
             self.env[nd.name] = g.softmax(args[0], axis=int(args[1]), out_dtype=out_dt)
             return
         if op == "aten.scaled_dot_product_attention":
@@ -428,7 +442,7 @@ class _TorchLowerer:
             if kw.get("dtype") is not None:
                 if kw["dtype"] in _INT_DTYPES:
                     raise NotImplementedError(f"{op[5:]} dtype={kw['dtype']} is not supported")
-                out_dt = _vdt(kw["dtype"], "fp32")
+                out_dt = _requested_vdt(kw["dtype"], op[5:])
             cur, cnt = x, 1
             for ax in sorted({d if d >= 0 else sx.ndim + d for d in dims}, reverse=True):
                 cnt *= g.spec(cur).shape[ax]
@@ -557,6 +571,8 @@ class _TorchLowerer:
             else:
                 dtypes = [a for a in args[1:] if isinstance(a, torch.dtype)]
                 tgt_dt = kw.get("dtype") or (dtypes[0] if dtypes else None)
+                if tgt_dt in _NO_VELTA_DTYPE:
+                    raise NotImplementedError(f"{op[5:]} to dtype={tgt_dt} is not supported")
                 if tgt_dt is not None:
                     tgt_vdt = _vdt(tgt_dt, "fp32")
             if tgt_vdt is not None and tgt_vdt != src_dt:
