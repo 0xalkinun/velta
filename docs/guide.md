@@ -66,7 +66,7 @@ common activations (`silu`, `gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`)
 elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`,
 `cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support
 dropout. Its boolean mask must be constant, while a float mask can be an input. The
-`if op == ...` chain in `velta/torch_frontend.py` has the full list. `gelu` supports
+`@_handles(...)` lines in `velta/torch_frontend.py` list every op. `gelu` supports
 both forms. The exact form computes erf with the Abramowitz and Stegun 7.1.26
 polynomial.
 
