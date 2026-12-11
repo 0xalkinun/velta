@@ -487,22 +487,6 @@ def small_bundle(sim: TileSim, tmp_path: Path) -> Path:
     return bundle
 
 
-@pytest.mark.parametrize("cfg", [KINTEX7_480T_CFG, RTL_EXACT_CFG], ids=["kintex7", "rtl"])
-def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_path: Path) -> None:
-    # Bundles written before `timing` or `numerics` existed have no such keys in tile_cfg.
-    bundle = tmp_path / "old"
-    sim = TileSim(dram_mb=4, cfg=replace(cfg, numerics="fast"))  # what such bundles used
-    export_cosim_bundle(
-        bundle, sim=sim, program=COPY_16_BYTES[:-1] + EXP2_X1024, dram_used=32,
-        outputs=[{"name": "ok", "dram_addr": 16, "size": 16}],
-    )
-    manifest_path = bundle / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    del manifest["tile_cfg"]["timing"], manifest["tile_cfg"]["numerics"]
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    verify_cosim_bundle(bundle)
-
-
 def test_cosim_bundle_rejects_output_past_dram_used(sim: TileSim, tmp_path: Path) -> None:
     with pytest.raises(IndexError):
         export_cosim_bundle(

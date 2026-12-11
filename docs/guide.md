@@ -311,7 +311,7 @@ assert hidden.shape == (model.hidden_size,)
 
 `velta run` runs the full model from the command line. It defaults to `RTL_EXACT_CFG`.
 Use `--cfg kintex7` for the other config. Text prompts need
-`tokenizers` or `transformers`. `--token-ids` needs neither.
+`tokenizers` (`pip install tokenizers`). `--token-ids` does not.
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 8

@@ -12,7 +12,7 @@ import pytest
 from helpers import QWEN35, SMOLLM, align64, cosine
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
-from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
+from velta.runner import _parse_spec, accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import SimBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path
@@ -290,6 +290,13 @@ def test_load_model_defaults_to_rtl_exact_cfg() -> None:
     model = load_model(SMOLLM, fmt="mx8", max_ctx=16, **ONE_LAYER)
     assert model.cfg is RTL_EXACT_CFG
     assert model.backend.cfg is RTL_EXACT_CFG
+
+
+@pytest.mark.parametrize("model_type", ["qwen2", "qwen3", "mistral", "qwen3_5_text"])
+def test_parse_spec_rejects_untested_model_types(tmp_path: Path, model_type: str) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    with pytest.raises(ValueError, match="Velta runs llama"):
+        _parse_spec(tmp_path, None, None)
 
 
 def test_default_head_fmt_is_mx8_for_mx4() -> None:

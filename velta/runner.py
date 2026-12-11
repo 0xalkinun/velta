@@ -59,12 +59,13 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
     mtype = raw.get("model_type", "")
     if mtype == "qwen3_5" and isinstance(raw.get("text_config"), dict):
         cfg, arch = raw["text_config"], "qwen3_5"
-    elif mtype == "qwen3_5_text":
-        cfg, arch = raw, "qwen3_5"
-    elif mtype in ("llama", "qwen2", "qwen3", "mistral"):
+    elif mtype == "llama":
         cfg, arch = raw, "llama"
     else:
-        raise ValueError(f"Unsupported model_type {mtype!r} in {model_dir / 'config.json'}")
+        raise ValueError(
+            f"Unsupported model_type {mtype!r} in {model_dir / 'config.json'}. "
+            "Velta runs llama (such as SmolLM-135M) and qwen3_5 (Qwen3.5-0.8B)."
+        )
     prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     hidden = int(cfg["hidden_size"])
     n_total = int(cfg["num_hidden_layers"])
@@ -150,29 +151,22 @@ def _build_attn_layer(
     wk = g.weight("wk", st.load(lp + "self_attn.k_proj.weight"), fmt)
     wv = g.weight("wv", st.load(lp + "self_attn.v_proj.weight"), fmt)
     wo = g.weight("wo", st.load(lp + "self_attn.o_proj.weight"), fmt)
-    biases = {}
-    for name in ("q", "k", "v", "o"):
-        key = f"{lp}self_attn.{name}_proj.bias"
-        biases[name] = g.const(f"b{name}", st.load(key), "fp32") if key in st else None
     gate: str | None = None
     if is_q35:
         # q_proj gives a query and an output gate per head.
-        qg = g.linear(h, wq, bias=biases["q"], fmt=fmt, out_dtype="bf16")
+        qg = g.linear(h, wq, fmt=fmt, out_dtype="bf16")
         qg = g.view(qg, (n_h, 2, hd))
         q = g.view(g.slice(qg, 1, 0, 1), (n_h, 1, hd))
         gate = g.view(g.slice(qg, 1, 1, 2), (1, n_h * hd))
         q_norm = g.const("q_norm", st.load(lp + "self_attn.q_norm.weight") + 1.0, "fp32")
         q = g.rmsnorm(q, q_norm, eps=eps, out_dtype="bf16")
     else:
-        q = g.view(g.linear(h, wq, bias=biases["q"], fmt=fmt, out_dtype="bf16"), (n_h, 1, hd))
-        if (lp + "self_attn.q_norm.weight") in st:
-            q_norm = g.const("q_norm", st.load(lp + "self_attn.q_norm.weight"), "fp32")
-            q = g.rmsnorm(q, q_norm, eps=eps, out_dtype="bf16")
-    k = g.view(g.linear(h, wk, bias=biases["k"], fmt=fmt, out_dtype="bf16"), (n_kv, 1, hd))
-    if (lp + "self_attn.k_norm.weight") in st:
-        k_norm = g.const("k_norm", st.load(lp + "self_attn.k_norm.weight") + off, "fp32")
+        q = g.view(g.linear(h, wq, fmt=fmt, out_dtype="bf16"), (n_h, 1, hd))
+    k = g.view(g.linear(h, wk, fmt=fmt, out_dtype="bf16"), (n_kv, 1, hd))
+    if is_q35:
+        k_norm = g.const("k_norm", st.load(lp + "self_attn.k_norm.weight") + 1.0, "fp32")
         k = g.rmsnorm(k, k_norm, eps=eps, out_dtype="bf16")
-    v = g.view(g.linear(h, wv, bias=biases["v"], fmt=fmt, out_dtype="bf16"), (n_kv, 1, hd))
+    v = g.view(g.linear(h, wv, fmt=fmt, out_dtype="bf16"), (n_kv, 1, hd))
     q = _rope_part(g, q, cos, sin, spec.rot_dim, hd)
     k = _rope_part(g, k, cos, sin, spec.rot_dim, hd)
     g.write_state_row(kc, k, axis=1)
@@ -182,7 +176,7 @@ def _build_attn_layer(
     attn = g.view(g.sdpa(q, kc, vc, attn_mask=mask, out_dtype="bf16"), (1, n_h * hd))
     if gate is not None:
         attn = g.alu("mul", attn, g.sigmoid(gate, out_dtype="fp32"), out_dtype="bf16")
-    o = g.linear(attn, wo, bias=biases["o"], fmt=fmt, out_dtype="bf16")
+    o = g.linear(attn, wo, fmt=fmt, out_dtype="bf16")
     x1 = g.alu("add", x, o, out_dtype="bf16")
     g.mark_output(_mlp_tail(g, x1, st, lp, off, eps, fmt))
     return g

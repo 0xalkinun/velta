@@ -75,20 +75,14 @@ def _verify_mlp() -> int:
 def _load_tokenizer(model_dir: object) -> tuple[object, object] | str:
     """Return (encode, decode), or a short reason why no tokenizer could be loaded."""
     tok_file = f"{model_dir}/tokenizer.json"
-    has_file = os.path.isfile(tok_file)
-    if has_file and _has_mod("tokenizers"):
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(tok_file)
-        return (lambda s: list(tok.encode(s).ids)), tok.decode
-    # transformers builds a dummy tokenizer for a dir without tokenizer files, so check.
-    has_config = os.path.isfile(f"{model_dir}/tokenizer_config.json")
-    if (has_file or has_config) and _has_mod("transformers"):
-        from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
-        return (lambda s: list(tok.encode(s, add_special_tokens=False))), tok.decode
-    if not has_file:
+    if not os.path.isfile(tok_file):
         return f"there is no tokenizer.json in {model_dir}"
-    return "tokenizers is not installed (pip install tokenizers)"
+    if not _has_mod("tokenizers"):
+        return "tokenizers is not installed (pip install tokenizers)"
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(tok_file)
+    return (lambda s: list(tok.encode(s).ids)), tok.decode
 
 
 def _run_model(ns: argparse.Namespace) -> int:
