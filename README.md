@@ -150,8 +150,9 @@ assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), di
 ```
 
 The frontend handles common layers (linear, conv2d, norms, softmax, attention, and
-elementwise math). Unknown ops, and arguments the frontend cannot handle, raise
-`NotImplementedError` at compile time. See Known limitations.
+elementwise math). Unknown ops raise `NotImplementedError` at compile time. So do the
+unsupported arguments listed in Known limitations. Some cases compile without an error
+but give results that differ from PyTorch. Known limitations lists the ones we know of.
 
 For hand-written kernels with `@velta.kernel`, see
 [guide section 3](docs/guide.md#3-hand-written-kernels-veltakernel). The
@@ -214,11 +215,18 @@ How to read this table:
   other, or check the order of DRAM reads and writes.
 - **The simulator does not catch missing `WAIT`s.** It applies each instruction's data
   effect on issue and tracks timing separately.
-- **PyTorch frontend gaps.** Some ops and arguments raise `NotImplementedError`:
-  `div` with a `rounding_mode`, `addmm` with `beta` or `alpha` other than 1, and
-  `layer_norm` or `rms_norm` over more than the last dim. The mean and rstd outputs of the
-  native norm ops and the indices from `max_pool2d_with_indices` also raise, but only if
-  the graph uses them. Exact `gelu` computes erf with a polynomial (error below 1.5e-7).
+- **PyTorch frontend gaps.** These raise `NotImplementedError` at compile time: `div`
+  with a `rounding_mode` or by a literal 0, `addmm` with `beta` or `alpha` other than 1,
+  `layer_norm` or `rms_norm` over more than the last dim, conv with a string `padding`
+  such as `"same"`, `repeat_interleave` with a tensor of repeats, `batch_norm` in
+  training mode, casts to fp16 or float64, and `dtype=torch.float16` in `sum`, `mean`,
+  or `softmax`. The mean and rstd outputs of the native norm ops and the indices from
+  `max_pool2d_with_indices` also raise, but only if the graph uses them.
+- **PyTorch frontend differences that do not raise.** Float user inputs are rounded to
+  bf16, whatever their dtype (fp32, fp16, or float64). `dtype=torch.float64` in `sum`,
+  `mean`, or `softmax` computes in fp32. `sqrt(x)` and `pow(x, 0.5)` of a negative `x`
+  give a large negative number, not NaN. Exact `gelu` computes erf with the Abramowitz
+  and Stegun 7.1.26 polynomial.
 - **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
   all-reduce cost in `noc_cycles`, not in `cycles`.
 - **Energy figures are placeholders.** `energy_mj` uses per-byte and per-op constants

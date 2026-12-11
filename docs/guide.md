@@ -67,18 +67,30 @@ elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `pe
 `cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support
 dropout. Its boolean mask must be constant, while a float mask can be an input. The
 `if op == ...` chain in `velta/torch_frontend.py` has the full list. `gelu` supports
-both forms. The exact form computes erf with a polynomial, with error below 1.5e-7.
+both forms. The exact form computes erf with the Abramowitz and Stegun 7.1.26
+polynomial.
 
 Unknown ops raise `NotImplementedError` at compile time. So do these arguments and
 outputs:
 
-- `div` with a `rounding_mode`.
+- `div` with a `rounding_mode`, or by a literal 0.
 - `addmm` with `beta` or `alpha` other than 1.
 - `layer_norm` and `rms_norm` over more than the last dim.
-- `batch_norm` with `training=True`.
+- `conv1d` and `conv2d` with a string `padding`, such as `"same"`.
+- `repeat_interleave` with a tensor of repeats.
+- `batch_norm` in training mode.
+- Casts to fp16 or float64, and `dtype=torch.float16` in `sum`, `mean`, or `softmax`.
 - The mean and rstd outputs of `native_layer_norm`, `native_group_norm`, and
   `_native_batch_norm_legit_no_training`, if the graph uses them.
 - The indices from `max_pool2d_with_indices`, if the graph uses them.
+
+### Known limitations
+
+These compile without an error but differ from PyTorch:
+
+- Float user inputs are rounded to bf16, whatever their dtype (fp32, fp16, or float64).
+- `dtype=torch.float64` in `sum`, `mean`, or `softmax` computes in fp32.
+- `sqrt(x)` and `pow(x, 0.5)` of a negative `x` give a large negative number, not NaN.
 
 ## 2. Graph IR (`velta.IRGraph`, `velta.compile_graph`)
 
