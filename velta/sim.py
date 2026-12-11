@@ -1,7 +1,7 @@
 """TileSim: a functional and cycle-level simulator for Velta's 8-opcode ISA.
 
-Compute timing uses formulas fitted to the commercial RTL for RTL_EXACT_CFG and an
-idealized model for the other configs. Numerics come from NumPy, so they are close to
+Compute timing uses formulas fitted to the commercial RTL for `timing="rtl"` and an
+idealized model for `timing="ideal"`. Numerics come from NumPy, so they are close to
 the RTL but not bit-exact.
 """
 
@@ -89,6 +89,9 @@ _RTL_GEMM_N_TILE_MX4_GEMV = 8  # output columns per tile when M == 1 and B is MX
 _RTL_GEMM_K_BLOCK = 32  # K values per block
 _RTL_GEMM_K_ONE_READ = 16  # a K block wider than this takes two reads per row
 _RTL_GEMM_FP32_B_CYC_PER_K = 6  # cycles per K value when B is FP32 (SRC1_FP32)
+_RTL_GEMM_FP32_B_WB_CYC = 3  # write-back cycles per output when B is FP32, fitted
+_RTL_GEMM_FP32_B_ACC_WB_CYC = 4  # same, with accumulate, fitted
+_RTL_GEMM_BT_EXTRA_CYC = 2  # extra B read cycles per K block for BF16 with trans_b, fitted
 # Vector cycles per chunk of vec_lanes values (vec_lanes // 2 when an operand is FP32).
 _RTL_ALU_CYC = {
     AluOp.ADD: 7, AluOp.SUB: 7, AluOp.MUL: 7, AluOp.MAX: 4, AluOp.MIN: 4,
@@ -478,7 +481,7 @@ class TileSim:
     ) -> int:
         """GEMM cycles for timing="rtl". The small constants here are fitted to the RTL too."""
         if fmt == GemmFmt.BF16 and src1_f32:
-            writeback = 4 if acc else 3
+            writeback = _RTL_GEMM_FP32_B_ACC_WB_CYC if acc else _RTL_GEMM_FP32_B_WB_CYC
             return m * n * (k * _RTL_GEMM_FP32_B_CYC_PER_K + writeback)
         mx4_gemv = m == 1 and fmt == GemmFmt.MX4
         n_tile = _RTL_GEMM_N_TILE_MX4_GEMV if mx4_gemv else _RTL_GEMM_N_TILE
@@ -488,7 +491,9 @@ class TileSim:
         # Cycles to read one K block of A, then of B.
         a_cyc = rows * reads_per_row
         if fmt == GemmFmt.BF16 and trans_b:
-            b_cyc = cols * max(1, (min(k, _RTL_GEMM_K_BLOCK) + 1) // 2) + 2
+            # Transposed B is read two K values per cycle, fitted to the RTL.
+            k_pairs = max(1, (min(k, _RTL_GEMM_K_BLOCK) + 1) // 2)
+            b_cyc = cols * k_pairs + _RTL_GEMM_BT_EXTRA_CYC
         elif fmt == GemmFmt.BF16:
             b_cyc = cols * reads_per_row + 1
         elif mx4_gemv:
@@ -497,7 +502,7 @@ class TileSim:
             b_cyc = cols + 1
         # Fixed cost per output tile: pipeline drain, accumulate, and write back.
         acc_cyc = rows * cols + 2 if acc else 1
-        store_cyc = 2 if (mx4_gemv and out_f32 and n > 4) else rows
+        store_cyc = 2 if (mx4_gemv and out_f32 and n > _RTL_GEMM_N_TILE) else rows
         tile_cyc = self.cfg.mac_pipe_lat + acc_cyc + store_cyc
         k_blocks = math.ceil(k / _RTL_GEMM_K_BLOCK)
         tiles = math.ceil(m / _RTL_GEMM_M_TILE) * math.ceil(n / n_tile)
@@ -634,5 +639,5 @@ def verify_cosim_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         if bytes(sim.dram[a : a + sz]) != dram_golden[a : a + sz]:
             raise ValueError(f"Output slice mismatch: {o['name']}")
     if stats.total_cycles != manifest["sim_stats"]["total_cycles"]:
-        raise ValueError("Cycle count non-deterministic!")
+        raise ValueError("Cycle count differs from manifest")
     return manifest
