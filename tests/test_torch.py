@@ -280,6 +280,29 @@ class FloatToInt(nn.Module):
         return x.to(torch.int64)
 
 
+class Lambda(nn.Module):
+    """Wrap a function of the inputs as a module, for one-op tests."""
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, *xs: torch.Tensor):
+        return self.fn(*xs)
+
+
+class BatchNormMean(nn.Module):
+    """Returns the mean output of the inference batch norm op, which Velta cannot compute."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("c", torch.ones(IMAGE[1]))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bn = torch.ops.aten._native_batch_norm_legit_no_training
+        return bn(x, self.c, self.c, self.c, self.c, 0.1, 1e-5)[1]
+
+
 QUERY = (1, 2, 2, 16)
 IMAGE = (1, 4, 5, 5)
 
@@ -319,11 +342,95 @@ IMAGE = (1, 4, 5, 5)
             id="conv-transpose-2d",
         ),
         pytest.param(FloatToInt, lambda: torch.randn(4, 8), id="float-to-int64"),
+        pytest.param(
+            lambda: Lambda(lambda x: torch.div(x, 0.7, rounding_mode="floor")),
+            lambda: torch.randn(4, 8), id="div-floor",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: torch.div(x, 0.7, rounding_mode="trunc")),
+            lambda: torch.randn(4, 8), id="div-trunc",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: torch.native_layer_norm(x, [8], None, None, 1e-5)[1]),
+            lambda: torch.randn(4, 8), id="layer-norm-mean-used",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: torch.native_group_norm(x, None, None, 1, 4, 25, 2, 1e-5)[2]),
+            lambda: torch.randn(IMAGE), id="group-norm-rstd-used",
+        ),
+        pytest.param(
+            BatchNormMean, lambda: torch.randn(IMAGE), id="batch-norm-mean-used",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: F.max_pool2d(x, 2, return_indices=True)[1]),
+            lambda: torch.randn(IMAGE), id="maxpool-indices-used",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda b, x, w: torch.addmm(b, x, w, beta=0.5)),
+            lambda: (torch.randn(8), torch.randn(4, 16), torch.randn(16, 8)), id="addmm-beta",
+        ),
+        pytest.param(
+            lambda: nn.LayerNorm([5, 5]), lambda: torch.randn(IMAGE), id="layer-norm-2d",
+        ),
+        pytest.param(
+            lambda: nn.RMSNorm([5, 5]), lambda: torch.randn(IMAGE), id="rms-norm-2d",
+        ),
     ],
 )
 def test_unsupported_op_raises_not_implemented(make_module, make_inputs) -> None:
     with pytest.raises(NotImplementedError):
         velta.compile(make_module().eval(), make_inputs())
+
+
+class GeluFP32(nn.Module):
+    """GELU on an fp32 tensor (the zero bias promotes it), so the output keeps fp32."""
+
+    def __init__(self, approximate: str) -> None:
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(64))
+        self.approximate = approximate
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.gelu(x + self.bias, approximate=self.approximate)
+
+
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+def test_gelu_matches_pytorch_for_each_approximation(approximate: str) -> None:
+    # The two forms differ by up to 5e-4 on this range, so the bound tells them apart.
+    x = torch.linspace(-8, 8, 256).view(4, 64).bfloat16().float()
+    model = GeluFP32(approximate).eval()
+    vm = velta.compile(model, x)
+    with torch.no_grad():
+        assert torch.allclose(vm(x), model(x), atol=1e-5)
+
+
+def test_rms_norm_default_eps_matches_pytorch() -> None:
+    # With eps=None, PyTorch uses float32 epsilon. A small input makes eps matter.
+    torch.manual_seed(99)
+    model = nn.RMSNorm(16, eps=None).eval()
+    x = torch.randn(4, 16) * 1e-4
+    vm = velta.compile(model, x)
+    with torch.no_grad():
+        assert torch.allclose(vm(x).float(), model(x), atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x: x.repeat_interleave(2), id="repeat-interleave-no-dim"),
+        pytest.param(lambda x: F.hardtanh(x * 3), id="hardtanh-defaults"),
+        pytest.param(lambda x: F.max_pool2d(x, 2, return_indices=True)[0], id="maxpool-values"),
+        pytest.param(lambda x: torch.sum(x, -1, dtype=torch.float32), id="sum-dtype"),
+    ],
+)
+def test_one_op_matches_pytorch(fn) -> None:
+    torch.manual_seed(99)
+    model, x = Lambda(fn).eval(), torch.randn(1, 2, 4, 4)
+    vm = velta.compile(model, x)
+    with torch.no_grad():
+        got, ref = vm(x), model(x)
+    assert got.shape == ref.shape
+    assert cosine(got.numpy(), ref.numpy()) > 0.999
 
 
 def test_grouped_conv1d() -> None:

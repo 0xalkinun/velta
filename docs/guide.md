@@ -68,19 +68,19 @@ common activations (`silu`, `gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`)
 elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`,
 `cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support
 dropout. Its boolean mask must be constant, while a float mask can be an input. The
-`if op == ...` chain in `velta/torch_frontend.py` has the full list. Unknown ops raise
-`NotImplementedError`.
+`if op == ...` chain in `velta/torch_frontend.py` has the full list. `gelu` supports
+both forms. The exact form computes erf with a polynomial, with error below 1.5e-7.
 
-Ops lowered wrongly with no error:
+Unknown ops raise `NotImplementedError` at compile time. So do these arguments and
+outputs:
 
-- `div` ignores `rounding_mode`.
-- `gelu` always uses the tanh approximation. `nn.GELU()` defaults to exact erf, so use
-  `nn.GELU(approximate="tanh")` to match.
-- `rms_norm` with `eps=None` uses 1e-6 instead of PyTorch's default (the dtype's
-  epsilon).
-- `native_layer_norm`, `native_group_norm`, and `_native_batch_norm_legit_no_training`
-  return the normalized tensor instead of mean and rstd.
-- `max_pool2d_with_indices` returns the pooled values instead of the indices.
+- `div` with a `rounding_mode`.
+- `addmm` with `beta` or `alpha` other than 1.
+- `layer_norm` and `rms_norm` over more than the last dim.
+- `batch_norm` with `training=True`.
+- The mean and rstd outputs of `native_layer_norm`, `native_group_norm`, and
+  `_native_batch_norm_legit_no_training`, if the graph uses them.
+- The indices from `max_pool2d_with_indices`, if the graph uses them.
 
 ## 2. Graph IR (`velta.IRGraph`, `velta.compile_graph`)
 

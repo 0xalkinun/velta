@@ -150,8 +150,8 @@ assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), di
 ```
 
 The frontend handles common layers (linear, conv2d, norms, softmax, attention, and
-elementwise math). Unknown ops raise `NotImplementedError`. A few ops lower wrongly with
-no error. See Known limitations.
+elementwise math). Unknown ops, and arguments the frontend cannot handle, raise
+`NotImplementedError` at compile time. See Known limitations.
 
 For hand-written kernels with `@velta.kernel`, see
 [guide section 3](docs/guide.md#3-hand-written-kernels-veltakernel). The
@@ -214,12 +214,11 @@ How to read this table:
   other, or check the order of DRAM reads and writes.
 - **The simulator does not catch missing `WAIT`s.** It applies each instruction's data
   effect on issue and tracks timing separately.
-- **PyTorch frontend gaps.** These ops lower wrongly with no error. `div` ignores
-  `rounding_mode`. `gelu` always uses the tanh approximation (`nn.GELU()` defaults to
-  exact erf). `rms_norm` with `eps=None` uses 1e-6 instead of PyTorch's default. The
-  extra mean and rstd outputs of `native_layer_norm`, `native_group_norm`, and
-  `_native_batch_norm_legit_no_training` are wrong. The indices from
-  `max_pool2d_with_indices` are wrong.
+- **PyTorch frontend gaps.** Some ops and arguments raise `NotImplementedError`:
+  `div` with a `rounding_mode`, `addmm` with `beta` or `alpha` other than 1, and
+  `layer_norm` or `rms_norm` over more than the last dim. The mean and rstd outputs of the
+  native norm ops and the indices from `max_pool2d_with_indices` also raise, but only if
+  the graph uses them. Exact `gelu` computes erf with a polynomial (error below 1.5e-7).
 - **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
   all-reduce cost in `noc_cycles`, not in `cycles`.
 - **Energy figures are placeholders.** `energy_mj` uses per-byte and per-op constants

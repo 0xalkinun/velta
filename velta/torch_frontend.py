@@ -19,6 +19,10 @@ from velta.sim import RTL_EXACT_CFG, TileConfig
 
 _INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool)
 _BIN_OPS = {"aten.add": "add", "aten.sub": "sub", "aten.mul": "mul", "aten.maximum": "max", "aten.minimum": "min"}
+# erf(z) = 1 - t * poly(t) * exp(-z * z), t = 1 / (1 + p * z), z >= 0.
+# Abramowitz and Stegun 7.1.26, absolute error below 1.5e-7. Highest power first.
+_ERF_P = 0.3275911
+_ERF_COEFFS = (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592)
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -41,6 +45,13 @@ def _op_name(target: Any) -> str:
     return f"aten.{s.split('.')[1]}" if s.startswith("aten.") else getattr(target, "__name__", s)
 
 
+class _Unsupported:
+    """An op output the frontend cannot compute. Using it raises NotImplementedError."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+
+
 class _TorchLowerer:
     """Mechanical 1-to-1 ATen -> Velta 10-op algebraic IR converter."""
 
@@ -60,9 +71,15 @@ class _TorchLowerer:
             return self.g.scalar(float(x), dtype=dtype)
         raise TypeError(f"Expected IR tensor or scalar, got {type(x).__name__}")
 
+    def _get(self, name: str) -> Any:
+        val = self.env[name]
+        if isinstance(val, _Unsupported):
+            raise NotImplementedError(val.what)
+        return val
+
     def _resolve(self, v: Any) -> Any:
         if isinstance(v, torch.fx.Node):
-            return self.env[v.name]
+            return self._get(v.name)
         return type(v)(self._resolve(x) for x in v) if isinstance(v, (list, tuple)) else v
 
     def _expand_to(self, x: str, target: tuple[int, ...]) -> str:
@@ -98,6 +115,21 @@ class _TorchLowerer:
         if mode == "avg":
             acc = g.alu("mul", acc, g.scalar(1.0 / (kh * kw), "fp32"), out_dtype="fp32")
         return acc if sx.dtype == "fp32" else g.alu("cast", acc, out_dtype=sx.dtype)
+
+    def _gelu_erf(self, x: str) -> str:
+        """Exact GELU: 0.5 * x + 0.5 * |x| * erf(|x| / sqrt(2)). The second term is even in x."""
+        g, f32 = self.g, "fp32"
+        z = g.alu("mul", g.alu("abs", x, out_dtype=f32), g.scalar(math.sqrt(0.5), f32))
+        pz = g.alu("mul", z, g.scalar(_ERF_P, f32))
+        t = g.sfu("recip", g.alu("add", pz, g.scalar(1.0, f32)))
+        poly = g.scalar(_ERF_COEFFS[0], f32)
+        for c in _ERF_COEFFS[1:]:
+            poly = g.alu("add", g.alu("mul", poly, t), g.scalar(c, f32))
+        tail = g.alu("mul", g.alu("mul", poly, t), g.exp(g.alu("neg", g.alu("mul", z, z))))
+        erf = g.alu("sub", g.scalar(1.0, f32), tail)
+        half_x = g.alu("mul", x, g.scalar(0.5, f32), out_dtype=f32)
+        odd = g.alu("mul", g.alu("mul", z, erf), g.scalar(math.sqrt(0.5), f32))
+        return g.alu("add", half_x, odd, out_dtype=g.spec(x).dtype)
 
     def convert(self) -> tuple[IRGraph, list[tuple[str, torch.dtype]], dict[str, str], list[str]]:
         sig = self.ep.graph_signature
@@ -138,10 +170,10 @@ class _TorchLowerer:
         user_outs: list[str] = []
         for o in sig.output_specs:
             if o.kind == OutputKind.BUFFER_MUTATION:
-                self.g.update_state(by_fqn[o.target], self.env[o.arg.name])
+                self.g.update_state(by_fqn[o.target], self._get(o.arg.name))
             elif o.kind == OutputKind.USER_OUTPUT:
-                self.g.mark_output(self.env[o.arg.name])
-                user_outs.append(self.env[o.arg.name])
+                self.g.mark_output(self._get(o.arg.name))
+                user_outs.append(self._get(o.arg.name))
         return self.g, self.user_inputs, self.state_fqns, user_outs
 
     def _lower_node(self, nd: torch.fx.Node) -> None:
@@ -178,6 +210,8 @@ class _TorchLowerer:
                 self.env[nd.name] = g.alu("add", out, bias) if bias is not None else out
             return
         if op in ("aten.mm", "aten.matmul", "aten.bmm", "aten.addmm"):
+            if kw.get("beta", 1) != 1 or kw.get("alpha", 1) != 1:
+                raise NotImplementedError("addmm with beta or alpha other than 1 is not supported")
             bias, a, b, bn = (args[0], args[1], args[2], nd.args[2]) if op == "aten.addmm" else (None, args[0], args[1], nd.args[1])
             if isinstance(bn, torch.fx.Node) and bn.name in self.t_weight_map:
                 self.env[nd.name] = g.linear(a, self.t_weight_map[bn.name], bias, fmt=self.linear_fmt)
@@ -221,7 +255,10 @@ class _TorchLowerer:
                 if bool(args[5] if len(args) > 5 else kw.get("ceil_mode", False)):
                     raise NotImplementedError("max_pool2d ceil_mode=True is not supported")
             res = self._pool2d(args[0], ksz, st, pd, "avg" if "avg" in op else "max")
-            self.env[nd.name] = (res, res) if "with_indices" in op else res
+            if "with_indices" in op:
+                indices = _Unsupported("max_pool2d_with_indices: indices output is not supported")
+                res = (res, indices)
+            self.env[nd.name] = res
             return
         if op == "aten.adaptive_avg_pool2d":
             if _pair(args[1]) != (1, 1):
@@ -230,12 +267,30 @@ class _TorchLowerer:
             y = g.reduce("sum", g.reduce("sum", args[0], axis=3, keepdim=True, out_dtype="fp32"), axis=2, keepdim=True, out_dtype="fp32")
             self.env[nd.name] = g.alu("mul", y, g.scalar(1.0 / (sx.shape[2] * sx.shape[3]), "fp32"), out_dtype=sx.dtype)
             return
+        if op in ("aten.rms_norm", "aten.layer_norm", "aten.native_layer_norm"):
+            if len(args[1]) != 1:
+                shape = list(args[1])
+                raise NotImplementedError(
+                    f"{op[5:]} with normalized_shape={shape} is not supported (last dim only)"
+                )
         if op == "aten.rms_norm":
-            self.env[nd.name] = g.rmsnorm(args[0], args[2] if len(args) > 2 else None, eps=float(args[3]) if len(args) > 3 and args[3] is not None else 1e-6)
+            eps = args[3] if len(args) > 3 else None
+            if eps is None:
+                # PyTorch uses the epsilon of the compute dtype, float32 or wider.
+                in_dt = nd.args[0].meta["val"].dtype
+                eps = torch.finfo(torch.promote_types(in_dt, torch.float32)).eps
+            weight = args[2] if len(args) > 2 else None
+            self.env[nd.name] = g.rmsnorm(args[0], weight, eps=float(eps))
             return
         if op in ("aten.layer_norm", "aten.native_layer_norm"):
-            y = g.layernorm(args[0], args[2] if len(args) > 2 else None, args[3] if len(args) > 3 else None, eps=float(args[4]) if len(args) > 4 and args[4] is not None else 1e-5)
-            self.env[nd.name] = (y, y, y) if op == "aten.native_layer_norm" else y
+            weight = args[2] if len(args) > 2 else None
+            bias = args[3] if len(args) > 3 else None
+            eps = float(args[4]) if len(args) > 4 and args[4] is not None else 1e-5
+            y = g.layernorm(args[0], weight, bias, eps=eps)
+            if op == "aten.native_layer_norm":
+                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
+                y = (y, stats, stats)
+            self.env[nd.name] = y
             return
         if op in ("aten.group_norm", "aten.native_group_norm"):
             x, w, b, groups, eps = (args[0], args[1], args[2], int(args[6]), float(args[7])) if op == "aten.native_group_norm" else (args[0], args[2] if len(args) > 2 else None, args[3] if len(args) > 3 else None, int(args[1]), float(args[4]) if len(args) > 4 and args[4] is not None else 1e-5)
@@ -246,9 +301,14 @@ class _TorchLowerer:
             if b is not None:
                 y = g.alu("add", y, g.view(b, bsh), out_dtype="fp32")
             y = y if sx.dtype == "fp32" else g.alu("cast", y, out_dtype=sx.dtype)
-            self.env[nd.name] = (y, y, y) if op == "aten.native_group_norm" else y
+            if op == "aten.native_group_norm":
+                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
+                y = (y, stats, stats)
+            self.env[nd.name] = y
             return
         if op in ("aten.batch_norm", "aten._native_batch_norm_legit_no_training"):
+            if op == "aten.batch_norm" and bool(args[5]):
+                raise NotImplementedError("batch_norm with training=True is not supported")
             x, w, b, rm, rv = args[0], args[1], args[2], args[3], args[4]
             eps, sx = float(args[6] if "legit" in op else args[7]), g.spec(x)
             bsh = (1, sx.shape[1]) + (1,) * (sx.ndim - 2)
@@ -258,10 +318,16 @@ class _TorchLowerer:
             if b is not None:
                 y = g.alu("add", y, g.view(b, bsh), out_dtype="fp32")
             y = y if sx.dtype == "fp32" else g.alu("cast", y, out_dtype=sx.dtype)
-            self.env[nd.name] = (y, y, y) if "legit" in op else y
+            if "legit" in op:
+                stats = _Unsupported(f"{op[5:]}: mean and rstd outputs are not supported")
+                y = (y, stats, stats)
+            self.env[nd.name] = y
             return
         if op in ("aten._softmax", "aten.softmax"):
-            self.env[nd.name] = g.softmax(args[0], axis=int(args[1]))
+            out_dt = g.spec(args[0]).dtype
+            if op == "aten.softmax" and len(args) > 2 and args[2] is not None:
+                out_dt = _vdt(args[2], "fp32")
+            self.env[nd.name] = g.softmax(args[0], axis=int(args[1]), out_dtype=out_dt)
             return
         if op == "aten.scaled_dot_product_attention":
             dropout_p = float(args[4] if len(args) > 4 else kw.get("dropout_p", 0.0))
@@ -280,7 +346,16 @@ class _TorchLowerer:
             is_causal = bool(args[5] if len(args) > 5 else kw.get("is_causal", False))
             self.env[nd.name] = g.sdpa(args[0], args[1], args[2], scale=scale, attn_mask=mask, is_causal=is_causal)
             return
-        if op in ("aten.silu", "aten.gelu", "aten.sigmoid", "aten.tanh", "aten.exp"):
+        if op == "aten.gelu":
+            approximate = kw.get("approximate", "none")
+            if approximate == "none":
+                self.env[nd.name] = self._gelu_erf(args[0])
+            elif approximate == "tanh":
+                self.env[nd.name] = g.gelu(args[0])
+            else:
+                raise NotImplementedError(f"gelu approximate={approximate!r} is not supported")
+            return
+        if op in ("aten.silu", "aten.sigmoid", "aten.tanh", "aten.exp"):
             self.env[nd.name] = getattr(g, op.split(".")[1])(args[0])
             return
         if op in ("aten.exp2", "aten.rsqrt", "aten.reciprocal"):
@@ -291,8 +366,14 @@ class _TorchLowerer:
             return
         if op in ("aten.relu", "aten.clamp", "aten.hardtanh", "aten.relu6"):
             x, dt = args[0], g.spec(args[0]).dtype
-            lo = 0.0 if op in ("aten.relu", "aten.relu6") else (args[1] if len(args) > 1 else kw.get("min"))
-            hi = 6.0 if op == "aten.relu6" else (None if op == "aten.relu" else (args[2] if len(args) > 2 else kw.get("max")))
+            lo, hi = {
+                "aten.relu": (0.0, None),
+                "aten.relu6": (0.0, 6.0),
+                "aten.hardtanh": (kw.get("min_val", -1.0), kw.get("max_val", 1.0)),
+                "aten.clamp": (kw.get("min"), kw.get("max")),
+            }[op]
+            lo = args[1] if len(args) > 1 else lo
+            hi = args[2] if len(args) > 2 else hi
             cur = g.alu("max", x, self._as_ir(lo, dt)) if lo is not None else x
             self.env[nd.name] = g.alu("min", cur, self._as_ir(hi, dt)) if hi is not None else cur
             return
@@ -305,6 +386,9 @@ class _TorchLowerer:
             self.env[nd.name] = g.alu(_BIN_OPS[op], ia, ib)
             return
         if op == "aten.div":
+            if kw.get("rounding_mode") is not None:
+                mode = kw["rounding_mode"]
+                raise NotImplementedError(f"div rounding_mode={mode!r} is not supported")
             a, b = args[0], args[1]
             dt = g.spec(a).dtype if isinstance(a, str) else g.spec(b).dtype
             rhs = g.scalar(1.0 / float(b), "fp32") if isinstance(b, (int, float)) else g.sfu("recip", self._as_ir(b, "fp32"), out_dtype="fp32")
@@ -328,11 +412,20 @@ class _TorchLowerer:
             raw_d = args[1] if len(args) > 1 else None
             dims = list(range(sx.ndim)) if raw_d in (None, [], ()) else ([int(raw_d)] if isinstance(raw_d, int) else [int(d) for d in raw_d])
             kd = bool(args[2] if len(args) > 2 else kw.get("keepdim", False))
+            out_dt = sx.dtype
+            if kw.get("dtype") is not None:
+                if kw["dtype"] in _INT_DTYPES:
+                    raise NotImplementedError(f"{op[5:]} dtype={kw['dtype']} is not supported")
+                out_dt = _vdt(kw["dtype"], "fp32")
             cur, cnt = x, 1
             for ax in sorted({d if d >= 0 else sx.ndim + d for d in dims}, reverse=True):
                 cnt *= g.spec(cur).shape[ax]
                 cur = g.reduce("max" if op == "aten.amax" else "sum", cur, axis=ax, keepdim=kd, out_dtype="fp32")
-            self.env[nd.name] = g.alu("mul", cur, g.scalar(1.0 / cnt, "fp32"), out_dtype=sx.dtype) if op == "aten.mean" else (cur if sx.dtype == "fp32" else g.alu("cast", cur, out_dtype=sx.dtype))
+            if op == "aten.mean":
+                cur = g.alu("mul", cur, g.scalar(1.0 / cnt, "fp32"), out_dtype=out_dt)
+            elif out_dt != "fp32":
+                cur = g.alu("cast", cur, out_dtype=out_dt)
+            self.env[nd.name] = cur
             return
         if op == "aten.index_select":
             x, dim, idx, sx = args[0], int(args[1]), args[2], g.spec(args[0])
@@ -425,9 +518,12 @@ class _TorchLowerer:
             self.env[nd.name] = self._expand_to(args[0], tuple(ds if dt == -1 else dt for ds, dt in zip(pad, tgt)))
             return
         if op == "aten.repeat_interleave":
-            sx, rep = g.spec(args[0]), int(args[1])
+            x, rep = args[0], int(args[1])
+            if len(args) < 3 or args[2] is None:
+                x = g.view(x, (-1,))  # dim=None repeats the flattened tensor
+            sx = g.spec(x)
             ax = (int(args[2]) if len(args) > 2 and args[2] is not None else 0) % sx.ndim
-            v = g.view(args[0], (*sx.shape[: ax + 1], 1, *sx.shape[ax + 1 :]))
+            v = g.view(x, (*sx.shape[: ax + 1], 1, *sx.shape[ax + 1 :]))
             self.env[nd.name] = g.view(g.cat([v] * rep, axis=ax + 1), (*sx.shape[:ax], sx.shape[ax] * rep, *sx.shape[ax + 1 :]))
             return
         if op == "aten.constant_pad_nd":
@@ -444,10 +540,11 @@ class _TorchLowerer:
         if op in ("aten.to", "aten._to_copy", "aten.type_as"):
             src_dt = g.spec(args[0]).dtype
             tgt_vdt: str | None = None
-            if op == "aten.type_as" and len(args) > 1 and isinstance(args[1], str):
+            if len(args) > 1 and isinstance(args[1], str):
                 tgt_vdt = g.spec(args[1]).dtype
             else:
-                tgt_dt = kw.get("dtype") or (args[1] if len(args) > 1 and isinstance(args[1], torch.dtype) else None)
+                dtypes = [a for a in args[1:] if isinstance(a, torch.dtype)]
+                tgt_dt = kw.get("dtype") or (dtypes[0] if dtypes else None)
                 if tgt_dt is not None:
                     tgt_vdt = _vdt(tgt_dt, "fp32")
             if tgt_vdt is not None and tgt_vdt != src_dt:
