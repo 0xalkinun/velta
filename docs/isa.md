@@ -78,14 +78,14 @@ how `TileSim` counts cycles.
 All three move DMA data at the configured bandwidth, after a fixed startup cost per
 transfer.
 
-The cost model depends on the number of vector lanes:
+The cost model is set by the config's `timing` field:
 
-- **8 lanes or fewer (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
+- **`timing="rtl"` (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
   GEMM and vector units. Cost depends on the op, format, and tile shape. For example, a
   1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56 cycles per 8 BF16
   values (see below). DMA uses the same bandwidth formula as the other configs. No fit
   error is published. You cannot check the fit with this repo alone.
-- **More than 8 lanes (the other two).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
+- **`timing="ideal"` (the other two).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
   `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the op.
 
 Compare the three configs:

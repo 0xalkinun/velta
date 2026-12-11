@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 import numpy as np
 
 from velta.isa import (
@@ -21,7 +21,13 @@ from velta.quant import (
 
 @dataclass(frozen=True)
 class TileConfig:
-    """Hardware timing & energy parameters for a single Velta tile [sim]."""
+    """Clock, memory, and timing parameters for one simulated Velta tile.
+
+    `timing` picks how TileSim counts compute cycles. "rtl" uses per-instruction
+    formulas fitted to the commercial RTL. "ideal" charges a GEMM
+    mac_pipe_lat + ceil(M*N*K / macs_per_cycle) cycles and every vector instruction
+    vec_pipe_lat + ceil(rows*cols / vec_lanes) cycles. DMA timing is the same for both.
+    """
 
     name: str = "Velta-Edge-LPDDR5X"
     clock_ghz: float = 1.0
@@ -38,6 +44,11 @@ class TileConfig:
     sram_pj_per_byte: float = 1.5
     mac_pj_per_op: float = 0.25
     vec_pj_per_op: float = 0.8
+    timing: Literal["rtl", "ideal"] = "ideal"
+
+    def __post_init__(self) -> None:
+        if self.timing not in ("rtl", "ideal"):
+            raise ValueError(f"TileConfig timing must be 'rtl' or 'ideal', got {self.timing!r}")
 
     @property
     def dram_bytes_per_cyc(self) -> float:
@@ -56,7 +67,26 @@ EDGE_LPDDR5X_CFG = TileConfig()
 RTL_EXACT_CFG = TileConfig(
     name="Velta-RTL-AXI4", clock_ghz=0.25, dram_bw_gbs=3.2,
     dram_gather_row_cyc=16, vec_lanes=8, sram_kb=1024, dram_pj_per_byte=120.0,
+    timing="rtl",
 )
+
+# Constants for timing="rtl". All of them are fitted to cycle counts of the commercial
+# RTL; they are not derived from a design document.
+_RTL_GEMM_M_TILE = 4  # GEMM output rows per tile
+_RTL_GEMM_N_TILE = 4  # GEMM output columns per tile
+_RTL_GEMM_N_TILE_MX4_GEMV = 8  # output columns per tile when M == 1 and B is MX4
+_RTL_GEMM_K_BLOCK = 32  # K values per block
+_RTL_GEMM_K_ONE_READ = 16  # a K block wider than this takes two reads per row
+_RTL_GEMM_FP32_B_CYC_PER_K = 6  # cycles per K value when B is FP32 (SRC1_FP32)
+# Vector cycles per chunk of vec_lanes values (vec_lanes // 2 when an operand is FP32).
+_RTL_ALU_CYC = {
+    AluOp.ADD: 7, AluOp.SUB: 7, AluOp.MUL: 7, AluOp.MAX: 4, AluOp.MIN: 4,
+    AluOp.NEG: 4, AluOp.ABS: 4, AluOp.COPY: 4, AluOp.CAST: 4,
+}
+_RTL_SFU_CYC = {SfuOp.EXP2: 56, SfuOp.RECIP: 28, SfuOp.RSQRT: 36}
+_RTL_REDUCE_CYC = {ReduceOp.SUM: 6, ReduceOp.MAX: 3}
+# REDUCE also pays this many cycles once per output row.
+_RTL_REDUCE_ROW_CYC = {ReduceOp.SUM: 14, ReduceOp.MAX: 4}
 
 
 @dataclass(frozen=True)
@@ -423,26 +453,49 @@ class TileSim:
             out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
         macs = m * n * k
-        if self.cfg.vec_lanes <= 8 and m > 0 and n > 0:
-            if fmt_e == GemmFmt.BF16 and src1_f32:
-                dur = m * n * (k * 6 + (4 if acc else 3))
-            else:
-                dual = (m == 1) and (fmt_e == GemmFmt.MX4)
-                n_step, k_blks = (8 if dual else 4), math.ceil(k / 32)
-                m_t, n_t = math.ceil(m / 4), math.ceil(n / n_step)
-                a_c = min(m, 4) * (2 if k > 16 else 1)
-                w_c = ((math.ceil(min(n, n_step) / 2) if dual else min(n, n_step)) + 1) if fmt_e != GemmFmt.BF16 else (
-                    min(n, n_step) * (max(1, (min(k, 32) + 1) // 2) if trans_b else (2 if k > 16 else 1)) + (2 if trans_b else 1)
-                )
-                grp_ov = self.cfg.mac_pipe_lat + (min(m, 4) * min(n, n_step) + 2 if acc else 1) + (2 if (dual and out_f32 and n > 4) else min(m, 4))
-                dur = m_t * n_t * (k_blks * (a_c + w_c) + grp_ov)
+        if self.cfg.timing == "rtl" and m > 0 and n > 0:
+            dur = self._rtl_gemm_cycles(m, n, k, fmt_e, acc, out_f32, trans_b, src1_f32)
         else:
             dur = self.cfg.mac_pipe_lat + math.ceil(macs / self.cfg.macs_per_cycle)
         self._schedule_comp("MAC", macs, dur, [(inst.src0, m * k * 2), (inst.src1, w_nbytes), (inst.dst, max(out_b, m * n * 4 if acc else 0))])
 
+    def _rtl_gemm_cycles(
+        self, m: int, n: int, k: int, fmt: GemmFmt,
+        acc: bool, out_f32: bool, trans_b: bool, src1_f32: bool,
+    ) -> int:
+        """GEMM cycles for timing="rtl". The small constants here are fitted to the RTL too."""
+        if fmt == GemmFmt.BF16 and src1_f32:
+            writeback = 4 if acc else 3
+            return m * n * (k * _RTL_GEMM_FP32_B_CYC_PER_K + writeback)
+        mx4_gemv = m == 1 and fmt == GemmFmt.MX4
+        n_tile = _RTL_GEMM_N_TILE_MX4_GEMV if mx4_gemv else _RTL_GEMM_N_TILE
+        rows = min(m, _RTL_GEMM_M_TILE)
+        cols = min(n, n_tile)
+        reads_per_row = 2 if k > _RTL_GEMM_K_ONE_READ else 1
+        # Cycles to read one K block of A, then of B.
+        a_cyc = rows * reads_per_row
+        if fmt == GemmFmt.BF16 and trans_b:
+            b_cyc = cols * max(1, (min(k, _RTL_GEMM_K_BLOCK) + 1) // 2) + 2
+        elif fmt == GemmFmt.BF16:
+            b_cyc = cols * reads_per_row + 1
+        elif mx4_gemv:
+            b_cyc = math.ceil(cols / 2) + 1
+        else:
+            b_cyc = cols + 1
+        # Fixed cost per output tile: pipeline drain, accumulate, and write back.
+        acc_cyc = rows * cols + 2 if acc else 1
+        store_cyc = 2 if (mx4_gemv and out_f32 and n > 4) else rows
+        tile_cyc = self.cfg.mac_pipe_lat + acc_cyc + store_cyc
+        k_blocks = math.ceil(k / _RTL_GEMM_K_BLOCK)
+        tiles = math.ceil(m / _RTL_GEMM_M_TILE) * math.ceil(n / n_tile)
+        return tiles * (k_blocks * (a_cyc + b_cyc) + tile_cyc)
+
     def _vec_chunks(self, rows: int, cols: int, fp32_batch: bool) -> int:
         batch = (self.cfg.vec_lanes // 2) if fp32_batch else self.cfg.vec_lanes
         return rows * math.ceil(cols / max(batch, 1))
+
+    def _ideal_vec_cycles(self, ops: int) -> int:
+        return self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
 
     def _exec_alu(self, inst: Inst) -> None:
         sub, rows, cols = AluOp(inst.subop), inst.dim0, inst.dim1
@@ -461,10 +514,11 @@ class TileSim:
         out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "ALU dst SRAM")
         ranges.append((inst.dst, out_b))
         ops = rows * cols
-        if self.cfg.vec_lanes <= 8:
-            dur = self._vec_chunks(rows, cols, s0_f32 or (is_bin and s1_f32) or out_f32) * (7 if sub in (AluOp.ADD, AluOp.SUB, AluOp.MUL) else 4)
+        if self.cfg.timing == "rtl":
+            any_fp32 = s0_f32 or (is_bin and s1_f32) or out_f32
+            dur = self._vec_chunks(rows, cols, any_fp32) * _RTL_ALU_CYC[sub]
         else:
-            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+            dur = self._ideal_vec_cycles(ops)
         self._schedule_comp("VEC", ops, dur, ranges)
 
     def _exec_sfu(self, inst: Inst) -> None:
@@ -474,11 +528,10 @@ class TileSim:
         y = np.exp2(x) if sub == SfuOp.EXP2 else ((np.float32(1.0) / x) if sub == SfuOp.RECIP else (np.float32(1.0) / np.sqrt(x)))
         out_b = _write_arr(self.sram, inst.dst, np.asarray(y, dtype=np.float32), out_f32, "SFU dst SRAM")
         ops = rows * cols
-        if self.cfg.vec_lanes <= 8:
-            cyc_per = 56 if sub == SfuOp.EXP2 else (28 if sub == SfuOp.RECIP else 36)
-            dur = self._vec_chunks(rows, cols, s0_f32 or out_f32) * cyc_per
+        if self.cfg.timing == "rtl":
+            dur = self._vec_chunks(rows, cols, s0_f32 or out_f32) * _RTL_SFU_CYC[sub]
         else:
-            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+            dur = self._ideal_vec_cycles(ops)
         self._schedule_comp("VEC", ops, dur, [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
 
     def _exec_reduce(self, inst: Inst) -> None:
@@ -490,10 +543,11 @@ class TileSim:
         y = np.sum(x, axis=1, dtype=np.float32) if sub == ReduceOp.SUM else np.max(x, axis=1).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
         ops = rows * cols
-        if self.cfg.vec_lanes <= 8:
-            dur = self._vec_chunks(rows, cols, s0_f32) * (6 if sub == ReduceOp.SUM else 3) + rows * (14 if sub == ReduceOp.SUM else 4)
+        if self.cfg.timing == "rtl":
+            chunk_cyc = self._vec_chunks(rows, cols, s0_f32) * _RTL_REDUCE_CYC[sub]
+            dur = chunk_cyc + rows * _RTL_REDUCE_ROW_CYC[sub]
         else:
-            dur = self.cfg.vec_pipe_lat + math.ceil(ops / self.cfg.vec_lanes)
+            dur = self._ideal_vec_cycles(ops)
         self._schedule_comp("VEC", ops, dur, [(inst.src0, rows * cols * (4 if s0_f32 else 2)), (inst.dst, out_b)])
 
     def _exec_wait(self, inst: Inst) -> None:

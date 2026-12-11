@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -36,8 +37,10 @@ from velta.isa import (
 )
 from velta.quant import bf16_round, dequantize, pack_blocks, quantize
 from velta.sim import (
+    EDGE_LPDDR5X_CFG,
     KINTEX7_480T_CFG,
     RTL_EXACT_CFG,
+    TileConfig,
     TileSim,
     TraceEvent,
     export_cosim_bundle,
@@ -456,6 +459,40 @@ def test_out_of_bounds_access_raises(make_inst) -> None:
     sim = TileSim(dram_mb=4, cfg=RTL_EXACT_CFG)
     with pytest.raises(IndexError):
         sim.run([make_inst(len(sim.sram), len(sim.dram)), halt()])
+
+
+# ---------------------------------------------------------------------------
+# Timing models
+# ---------------------------------------------------------------------------
+
+GEMV_MX8 = [gemm(0, 400_000, 200_000, 1, 576, 576, fmt=GemmFmt.MX8), halt()]
+EXP2_X1024 = [sfu(SfuOp.EXP2, 0, 4096, rows=1, cols=1024), halt()]
+
+
+def _cycles(cfg: TileConfig, prog: list[Inst]) -> int:
+    return TileSim(dram_mb=1, cfg=cfg).run(prog).total_cycles
+
+
+def test_each_config_names_its_timing_model() -> None:
+    assert RTL_EXACT_CFG.timing == "rtl"
+    assert KINTEX7_480T_CFG.timing == "ideal"
+    assert EDGE_LPDDR5X_CFG.timing == "ideal"
+
+
+def test_timing_field_not_vec_lanes_picks_the_cost_model() -> None:
+    # The RTL numbers match docs/isa.md section 4.
+    assert _cycles(RTL_EXACT_CFG, GEMV_MX8) == 19584
+    assert _cycles(RTL_EXACT_CFG, EXP2_X1024) == 7168
+    ideal_8_lanes = replace(RTL_EXACT_CFG, timing="ideal")
+    assert _cycles(ideal_8_lanes, GEMV_MX8) == 8 + 576 * 576 // 128
+    assert _cycles(ideal_8_lanes, EXP2_X1024) == 4 + 1024 // 8
+    rtl_32_lanes = replace(KINTEX7_480T_CFG, timing="rtl")
+    assert _cycles(rtl_32_lanes, EXP2_X1024) == 1024 // 32 * 56
+
+
+def test_unknown_timing_model_rejected() -> None:
+    with pytest.raises(ValueError, match="timing"):
+        TileConfig(timing="RTL")
 
 
 # ---------------------------------------------------------------------------
