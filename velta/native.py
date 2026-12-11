@@ -75,9 +75,6 @@ _API_SIGNATURES: dict[str, tuple[list[Any], Any]] = {
     "velta_write_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
     "velta_read_dram": ([_CTX, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
     "velta_execute": ([_CTX, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, _RESULT_PTR], ctypes.c_int),
-    "velta_mmio_load_imem": ([_CTX, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
-    "velta_set_timeout_ms": ([_CTX, ctypes.c_uint32], ctypes.c_int),
-    "velta_dram_ptr": ([_CTX, ctypes.POINTER(ctypes.c_size_t)], _U8_PTR),
     "velta_last_error": ([_CTX], ctypes.c_char_p),
     "velta_close": ([_CTX], None),
 }
@@ -250,7 +247,11 @@ class NativeBackend(VeltaBackend):
         if rc != _VELTA_OK:
             self._sim_cb = None
             self._sim = None
-            _raise_for_status(lib, None, rc, f"velta_open(kind={kind!r})")
+            op = f"velta_open(kind={kind!r})"
+            if kind == "verilator":
+                path = verilator_bin or os.environ.get("VELTA_VERILATOR_BIN")
+                op += f" with Verilator binary {str(path)!r} (pass --verilator-bin or set VELTA_VERILATOR_BIN)"
+            _raise_for_status(lib, None, rc, op)
         self._lib, self._ctx = lib, ctx
         self._dram_write_seq = 0
 
@@ -322,21 +323,6 @@ class NativeBackend(VeltaBackend):
         if rc != _VELTA_OK:
             _raise_for_status(lib, ctx, rc, "velta_read_dram")
         return bytes(buf)
-
-    def set_timeout_ms(self, timeout_ms: int) -> None:
-        if timeout_ms < 0 or timeout_ms > 0xFFFFFFFF:
-            raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
-        lib, ctx = self._require_open()
-        rc = lib.velta_set_timeout_ms(ctx, int(timeout_ms))
-        if rc != _VELTA_OK:
-            _raise_for_status(lib, ctx, rc, "velta_set_timeout_ms")
-
-    def load_program(self, program: bytes) -> None:
-        lib, ctx = self._require_open()
-        raw = bytes(program)
-        rc = lib.velta_mmio_load_imem(ctx, raw, len(raw))
-        if rc != _VELTA_OK:
-            _raise_for_status(lib, ctx, rc, "velta_mmio_load_imem")
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
         _check_u64(dram_used, "dram_used")

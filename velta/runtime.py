@@ -8,21 +8,17 @@ Supports three drop-in backends behind one minimal interface:
 
 from __future__ import annotations
 
-import math
-import os
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from velta.helpers import align
-from velta.quant import QuantTensor, bf16_bytes_to_f32, f32_to_bf16_bytes, pack_blocks
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
-# Program and address limits of the hardware interface (velta.h has the same).
+if TYPE_CHECKING:
+    from velta.native import NativeBackend
+
+# The longest program the hardware runs, in instructions (velta.h has the same).
 PROG_LEN_MAX = 0xFFFFFF
-DRAM_ADDR_LIMIT = 1 << 40
 
 
 def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> None:
@@ -32,35 +28,11 @@ def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> N
         raise MemoryError(f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)")
 
 
-def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
+def _check_program(program: bytes) -> None:
     if len(program) == 0 or len(program) % 16 != 0:
         raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
-    n_insts = len(program) // 16
-    if n_insts > max_insts:
-        raise ValueError(f"Program has {n_insts} instructions, exceeding limit of {max_insts}")
-    return n_insts
-
-
-def _align_prog_base(dram_used: int, prog_len: int, dram_limit: int | None = None) -> int:
-    """Where the program goes in DRAM: just above the data, 64-byte aligned."""
-    prog_base = align(dram_used)
-    end = prog_base + prog_len
-    if dram_limit is not None and end > dram_limit:
-        raise MemoryError(
-            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({dram_limit} bytes)"
-        )
-    if end > DRAM_ADDR_LIMIT:
-        raise ValueError(f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})")
-    return prog_base
-
-
-def _check_timeout_ms(timeout_ms: float) -> float:
-    val = float(timeout_ms)
-    if not math.isfinite(val) or val <= 0:
-        raise ValueError(f"timeout_ms must be positive and finite (got {timeout_ms})")
-    if val > 0xFFFFFFFF:
-        raise ValueError(f"timeout_ms must be <= 2^32-1 (got {timeout_ms})")
-    return val
+    if len(program) // 16 > PROG_LEN_MAX:
+        raise ValueError(f"Program has {len(program) // 16} instructions, exceeding limit of {PROG_LEN_MAX}")
 
 
 def check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
@@ -110,20 +82,6 @@ class VeltaBackend:
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
         raise NotImplementedError
 
-    def write_bf16(self, addr: int, arr: np.ndarray) -> int:
-        raw = f32_to_bf16_bytes(arr)
-        self.write_dram(addr, raw)
-        return len(raw)
-
-    def read_bf16(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        raw = self.read_dram(addr, int(np.prod(shape)) * 2)
-        return bf16_bytes_to_f32(raw, shape)
-
-    def write_quant(self, addr: int, q: QuantTensor) -> int:
-        raw = pack_blocks(q)
-        self.write_dram(addr, raw)
-        return len(raw)
-
 
 class SimBackend(VeltaBackend):
     """Python TileSim backend with cycle-level timing [sim]."""
@@ -156,7 +114,7 @@ class SimBackend(VeltaBackend):
         return bytes(self.sim.dram[addr : addr + size])
 
     def execute(self, program: bytes, dram_used: int) -> ExecResult:
-        _check_program(program, max_insts=PROG_LEN_MAX)
+        _check_program(program)
         _check_dram_range(0, dram_used, len(self.sim.dram))
         st = self.sim.run(program)
         return ExecResult(
@@ -165,122 +123,34 @@ class SimBackend(VeltaBackend):
         )
 
 
-class _NativeWrapper(VeltaBackend):
-    """Thin VeltaBackend wrapper delegating DRAM I/O and lifecycle to C++17 libvelta."""
+def VerilatorAXIBackend(
+    axi_bin: str | Path | None = None, dram_mb: int = 128, cfg: TileConfig = RTL_EXACT_CFG, *,
+    dram_mode: str = "fixed", clk_mhz: float = 0.0, timeout_ms: int = 0,
+) -> NativeBackend:
+    """Drives Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*].
 
-    _native: Any
-    dram_size: int
+    axi_bin defaults to $VELTA_VERILATOR_BIN. clk_mhz=0 means cfg.clock_ghz * 1000.
+    """
+    from velta.native import NativeBackend
 
-    @property
-    def _dram_write_seq(self) -> int:
-        return self._native._dram_write_seq
-
-    def write_dram(self, addr: int, data: bytes) -> None:
-        self._native.write_dram(addr, data)
-
-    def read_dram(self, addr: int, size: int) -> bytes:
-        return self._native.read_dram(addr, size)
-
-    def close(self) -> None:
-        self._native.close()
-
-    def __enter__(self) -> Any:
-        self._native.__enter__()
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self._native.__exit__(*exc)
+    return NativeBackend(
+        "verilator", verilator_bin=axi_bin, dram_mb=dram_mb, cfg=cfg, dram_mode=dram_mode,
+        clk_mhz=clk_mhz or cfg.clock_ghz * 1000, timeout_ms=timeout_ms,
+    )
 
 
-class VerilatorAXIBackend(_NativeWrapper):
-    """Drives Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*]."""
-
-    def __init__(
-        self, axi_bin: str | Path | None = None, dram_mb: int = 128, cfg: TileConfig = RTL_EXACT_CFG, *,
-        dram_mode: str = "fixed", clk_mhz: float = 0.0, timeout_ms: int = 0,
-    ) -> None:
-        if dram_mb <= 0:
-            raise ValueError(f"dram_mb must be positive (got {dram_mb})")
-        clk_val = float(clk_mhz)
-        if not math.isfinite(clk_val) or clk_val < 0.0:
-            raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
-        if clk_val == 0.0:
-            clk_val = cfg.clock_ghz * 1000.0
-        bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
-        if not bin_path or not Path(bin_path).is_file():
-            raise FileNotFoundError(
-                f"Verilator AXI4 binary not found: {bin_path!r} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
-            )
-        if not os.access(bin_path, os.X_OK):
-            raise PermissionError(f"Verilator AXI4 binary is not executable: {bin_path!r}")
-        from velta.native import NativeBackend
-
-        self.axi_bin = Path(bin_path)
-        self._native = NativeBackend(
-            kind="verilator", verilator_bin=self.axi_bin, dram_mb=dram_mb, cfg=cfg, dram_mode=dram_mode,
-            clk_mhz=clk_val, timeout_ms=timeout_ms,
-        )
-        self.cfg = self._native.cfg
-        self.tag = self._native.tag
-        self.dram_size = self._native.dram_size
-
-    def execute(self, program: bytes, dram_used: int) -> ExecResult:
-        _check_program(program, max_insts=PROG_LEN_MAX)
-        _check_dram_range(0, dram_used, self.dram_size)
-        _align_prog_base(dram_used, len(program))
-        return self._native.execute(program, dram_used)
-
-
-class FPGAMmioBackend(_NativeWrapper):
+def FPGAMmioBackend(
+    ctrl_path: str | Path, dram_path: str | Path, *, ctrl_size: int = 4096, dram_size: int = 64 * 1024 * 1024,
+    dram_offset: int = 0, timeout_ms: int = 30_000, cfg: TileConfig = RTL_EXACT_CFG,
+) -> NativeBackend:
     """Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
 
     Maps the registers and DRAM of a Zynq/Kria UIO device (`/dev/uio0`) with a reserved DDR4 buffer, a PCIe XDMA BAR
     (`/dev/xdma0_user`), or plain files. Needs the commercial bitstream on a board.
     """
+    from velta.native import NativeBackend
 
-    def __init__(
-        self, ctrl_path: str | Path, dram_path: str | Path, *, ctrl_size: int = 4096, dram_size: int = 64 * 1024 * 1024,
-        dram_offset: int = 0, timeout_ms: float = 30_000.0, cfg: TileConfig = RTL_EXACT_CFG,
-    ) -> None:
-        if ctrl_size <= 0:
-            raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")
-        if dram_size <= 0:
-            raise ValueError(f"dram_size must be positive (got {dram_size})")
-        if dram_offset < 0:
-            raise ValueError(f"dram_offset must be non-negative (got {dram_offset})")
-        eff_timeout = _check_timeout_ms(timeout_ms)
-        from velta.native import NativeBackend
-
-        self._ctrl_path = ctrl_path
-        self._dram_path = dram_path
-        self._ctrl_size = ctrl_size
-        self._dram_offset = dram_offset
-        self._timeout_ms = eff_timeout
-        self._native = NativeBackend(
-            kind="mmio", ctrl_path=ctrl_path, dram_path=dram_path, ctrl_size=ctrl_size, dram_size=dram_size,
-            dram_offset=dram_offset, timeout_ms=max(1, int(math.ceil(eff_timeout))), cfg=cfg,
-        )
-        self.cfg = self._native.cfg
-        self.tag = self._native.tag
-        self.dram_size = self._native.dram_size
-
-    def load_program(self, program: bytes) -> None:
-        self._native.load_program(program)
-
-    def execute(self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None) -> ExecResult:
-        """Run a program. timeout_ms overrides the backend's timeout for this run only."""
-        _check_program(program, max_insts=PROG_LEN_MAX)
-        _check_dram_range(0, dram_used, self.dram_size)
-        _align_prog_base(dram_used, len(program), dram_limit=self.dram_size)
-        if timeout_ms is None:
-            return self._native.execute(program, dram_used)
-        eff_timeout = _check_timeout_ms(timeout_ms)
-        new_ms = max(1, int(math.ceil(eff_timeout)))
-        orig_ms = max(1, int(math.ceil(self._timeout_ms)))
-        if new_ms == orig_ms:
-            return self._native.execute(program, dram_used)
-        self._native.set_timeout_ms(new_ms)
-        try:
-            return self._native.execute(program, dram_used)
-        finally:
-            self._native.set_timeout_ms(orig_ms)
+    return NativeBackend(
+        "mmio", ctrl_path=ctrl_path, dram_path=dram_path, ctrl_size=ctrl_size, dram_size=dram_size,
+        dram_offset=dram_offset, timeout_ms=timeout_ms, cfg=cfg,
+    )

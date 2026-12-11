@@ -7,8 +7,8 @@ import pytest
 
 from velta.isa import GemmFmt, dma_load, dma_store, encode_program, gemm, halt, wait_comp, wait_dma
 from velta.native import NativeBackend, ensure_libvelta
-from velta.quant import bf16_round, dequantize, pack_blocks, quantize
-from velta.runtime import SimBackend
+from velta.quant import bf16_bytes_to_f32, bf16_round, dequantize, f32_to_bf16_bytes, pack_blocks, quantize
+from velta.runtime import SimBackend, VerilatorAXIBackend
 from velta.sim import KINTEX7_480T_CFG
 
 pytestmark = pytest.mark.native
@@ -39,10 +39,10 @@ def test_native_sim_backend_matches_python_backend() -> None:
         results = []
         outputs = []
         for backend in (py_be, native_be):
-            backend.write_bf16(0x0000, a)
-            backend.write_quant(0x1000, w)
+            backend.write_dram(0x0000, f32_to_bf16_bytes(a))
+            backend.write_dram(0x1000, pack_blocks(w))
             results.append(backend.execute(prog, dram_used=0x5000))
-            outputs.append(backend.read_bf16(0x4000, (4, 32)))
+            outputs.append(bf16_bytes_to_f32(backend.read_dram(0x4000, 4 * 32 * 2), (4, 32)))
     py_res, native_res = results
     py_y, native_y = outputs
     assert np.array_equal(py_y, native_y)
@@ -52,3 +52,9 @@ def test_native_sim_backend_matches_python_backend() -> None:
     assert native_res.tag == "[sim]"
     ref = bf16_round((bf16_round(a) @ dequantize(w).T).astype(np.float32))
     assert np.allclose(native_y, ref, atol=1e-5)
+
+
+def test_missing_verilator_binary_names_path_and_env_var(tmp_path) -> None:
+    missing = tmp_path / "Vvelta_axi_top"
+    with pytest.raises(OSError, match=f"{missing}.*VELTA_VERILATOR_BIN"):
+        VerilatorAXIBackend(missing)
