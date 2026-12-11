@@ -149,7 +149,7 @@ class IRGraph:
         self.inputs.append(name)
         return name
 
-    def weight(self, name: str, data: np.ndarray, fmt: str = "mx4", dtype: str = "bf16") -> str:
+    def weight(self, name: str, data: np.ndarray, fmt: str = "mx8", dtype: str = "bf16") -> str:
         """A weight. Linears quantize it to `fmt` unless they ask for another format."""
         return self._store_data(name, data, "weight", dtype, self.weights, fmt=fmt)
 
@@ -548,7 +548,7 @@ class IRGraph:
     def conv2d(
         self, x: str, w_data: np.ndarray, bias: str | None = None, *,
         stride: tuple[int, int] = (1, 1), padding: tuple[int, int] = (0, 0),
-        dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str | None = None,
+        dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str = "mx8",
         out_dtype: str = "bf16",
     ) -> str:
         """2-D convolution on NCHW x, as sliced patches.
@@ -602,8 +602,8 @@ class IRGraph:
                 col = self.permute(cols, (0, 2, 3, 1))
                 w_group = w[gi * cg_out : (gi + 1) * cg_out].transpose(0, 2, 3, 1)
                 w_group = w_group.reshape(cg_out, cin_g * kh * kw)
-                wn = self.weight(self._fresh("convw"), w_group, fmt=fmt or "bf16")
-                y = self.linear(col, wn, fmt=fmt or "bf16", out_dtype=out_dtype)
+                wn = self.weight(self._fresh("convw"), w_group, fmt=fmt)
+                y = self.linear(col, wn, fmt=fmt, out_dtype=out_dtype)
                 outs.append(self.permute(y, (0, 3, 1, 2)))
             out = outs[0] if groups == 1 else self.cat(outs, axis=1)
         if bias is None:

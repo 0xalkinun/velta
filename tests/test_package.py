@@ -57,6 +57,21 @@ def test_entry_point_defaults_to_rtl_exact_cfg(entry) -> None:
     assert signature(entry).parameters["cfg"].default is velta.RTL_EXACT_CFG
 
 
+WEIGHT_FMT_DEFAULTS = [
+    (velta.IRGraph.weight, "fmt"), (velta.IRGraph.conv2d, "fmt"),
+    (velta.KernelBuilder.gemm, "fmt"), (velta.isa.gemm, "fmt"), (velta.load_model, "fmt"),
+]
+
+
+def _qualname(v: object) -> str:
+    return getattr(v, "__qualname__", str(v))
+
+
+@pytest.mark.parametrize("entry, param", WEIGHT_FMT_DEFAULTS, ids=_qualname)
+def test_weight_format_defaults_to_mx8(entry, param: str) -> None:
+    assert signature(entry).parameters[param].default in ("mx8", velta.GemmFmt.MX8)
+
+
 @pytest.mark.torch
 @pytest.mark.parametrize("name", ["compile", "torch_backend"])
 def test_torch_entry_point_defaults_to_rtl_exact_cfg(name: str) -> None:
