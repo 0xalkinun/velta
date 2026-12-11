@@ -50,9 +50,9 @@ def _cached_snapshot(repo_dir: Path) -> Path | None:
     snaps = repo_dir / "snapshots"
     ref = repo_dir / "refs" / "main"
     if ref.is_file():
-        named = snaps / ref.read_text(encoding="utf-8").strip()
-        if named.is_dir():
-            return named
+        name = ref.read_text(encoding="utf-8").strip()
+        if name and (snaps / name).is_dir():
+            return snaps / name
     if not snaps.is_dir():
         return None
     dirs = [d for d in snaps.iterdir() if d.is_dir()]

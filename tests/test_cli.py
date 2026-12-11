@@ -135,6 +135,9 @@ def test_resolve_model_path_falls_back_to_newest_snapshot(
     (repo / "refs").mkdir()
     (repo / "refs" / "main").write_text("gone")
     assert resolve_model_path("org/name") == newest
+    # So does an empty one, which must not resolve to the snapshots dir itself.
+    (repo / "refs" / "main").write_text("\n")
+    assert resolve_model_path("org/name") == newest
 
 
 @pytest.mark.hf(SMOLLM)
