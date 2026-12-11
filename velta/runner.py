@@ -497,7 +497,7 @@ def load_model(
             for n in _attn_lens(max_ctx)[:-1]:
                 short[n] = compile_graph(_build_attn_layer(spec, st, i, fmt, max_ctx, n), cfg=eff_cfg, share=cg)
         layers.append((ltype, cg, short))
-        cursor = align(max(p.dram_used for p in (cg, *short.values())))
+        cursor = align(cg.dram_used)
         max_prog = max(max_prog, *(len(p.program) for p in (cg, *short.values())))
     head = None
     if compute_logits:

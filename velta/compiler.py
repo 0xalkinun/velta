@@ -1627,9 +1627,9 @@ class CompiledGraph:
 
         Raises ValueError if the backend's config differs from the compiled one.
         """
+        check_backend_cfg(self.cfg, backend)
         if self.owner is not None:
             return self.owner.load_into(backend, force=force)
-        check_backend_cfg(self.cfg, backend)
         if not force and self._is_resident(backend):
             return False
         if _KNOWN_SEQ.get(backend) != backend._dram_write_seq:
@@ -1733,16 +1733,25 @@ def compile_graph(
     """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check.
 
     With share, the program runs on share's weights, consts, and states in DRAM, so it must have the same ones, in the
-    same order. It is placed at share's dram_base, and its DRAM range covers share's.
+    same order, and its states must have the same names. It is placed at share's dram_base and must fit in share's
+    DRAM range.
     """
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
     if share is not None:
+        if dram_base:
+            raise ValueError("compile_graph takes dram_base or share, not both")
         sq, dram_base = share.plan.qgraph, share.dram_base
-        for mine, theirs in ((qg.static_blobs, sq.static_blobs), (qg.init_state_blobs, sq.init_state_blobs)):
-            if list(mine.values()) != list(theirs.values()):
-                raise ValueError(f"{graph.name!r} differs from {share.name!r} in its weights, consts, or states")
-            mine.update(zip(list(mine), theirs.values()))  # keep one copy of the bytes
+        # Programs write states, so a state must keep its name and spec. Consts are read-only and may have other
+        # auto names: equal bytes in the same order land at the same addresses.
+        states = [(qg.tensors[n], blob) for n, blob in qg.init_state_blobs.items()]
+        their_states = [(sq.tensors[n], blob) for n, blob in sq.init_state_blobs.items()]
+        if states != their_states or list(qg.static_blobs.values()) != list(sq.static_blobs.values()):
+            raise ValueError(f"{graph.name!r} differs from {share.name!r} in its weights, consts, or states")
+        qg.static_blobs.update(zip(list(qg.static_blobs), sq.static_blobs.values()))  # keep one copy of the bytes
+        qg.init_state_blobs.update(sq.init_state_blobs)
     plan = pass_allocate_sram(qg, cfg, dram_base=dram_base)
+    if share is not None and plan.dram_used > share.dram_used:
+        raise ValueError(f"{graph.name!r} needs more DRAM than {share.name!r}, so it cannot share it")
     lowerer = _Lowerer(plan)
     insts = lowerer.lower()
     proof = verify_zero_bank_conflicts(insts, cfg)
@@ -1751,6 +1760,6 @@ def compile_graph(
     return CompiledGraph(
         name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts, bank_proof=proof, plan=plan,
         dram_base=plan.dram_base, static_end=plan.static_end, state_end=plan.state_end,
-        dram_used=max(plan.dram_used, share.dram_used if share else 0), pos_patches=tuple(lowerer.pos_patches),
+        dram_used=share.dram_used if share else plan.dram_used, pos_patches=tuple(lowerer.pos_patches),
         owner=None if share is None else (share.owner or share),
     )

@@ -41,16 +41,19 @@ def test_softplus_is_stable_from_minus_50_to_50() -> None:
 N_HEADS, N_KV, MAX_CTX, HEAD_DIM = 4, 2, 8, 16
 
 
-def _kv_step_graph(live: int = MAX_CTX) -> tuple[IRGraph, str]:
-    """One attention step: write a row of a MAX_CTX-slot KV cache, then attend to its first `live` slots."""
+def _kv_step_graph(live: int = MAX_CTX, v_first: bool = False) -> tuple[IRGraph, str]:
+    """One attention step: write a row of a MAX_CTX-slot KV cache, then attend to its first `live` slots.
+
+    v_first declares the V cache before the K cache.
+    """
     g = IRGraph("kv_step")
     q = g.input("q", (N_HEADS, 1, HEAD_DIM), "bf16")
     k = g.input("k", (N_KV, 1, HEAD_DIM), "bf16")
     v = g.input("v", (N_KV, 1, HEAD_DIM), "bf16")
     mask = g.input("mask", (1, 1, live), "fp32")
     zeros = np.zeros((N_KV, MAX_CTX, HEAD_DIM), dtype=np.float32)
-    k_cache = g.state("kc", zeros, dtype="bf16")
-    v_cache = g.state("vc", zeros, dtype="bf16")
+    caches = {nm: g.state(nm, zeros, dtype="bf16") for nm in (("vc", "kc") if v_first else ("kc", "vc"))}
+    k_cache, v_cache = caches["kc"], caches["vc"]
     g.write_state_row(k_cache, k, axis=1)
     g.write_state_row(v_cache, v, axis=1)
     if live < MAX_CTX:
@@ -130,7 +133,7 @@ def test_short_program_runs_on_the_full_programs_kv_cache() -> None:
     short_graph, attn = _kv_step_graph(live=4)
     short = compile_graph(short_graph, cfg=RTL_EXACT_CFG, share=full)
     assert short.owner is full
-    assert short.dram_base == full.dram_base and short.dram_used >= full.dram_used
+    assert short.dram_base == full.dram_base and short.dram_used == full.dram_used
     backend = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
     rng = np.random.default_rng(3)
     k_hist, v_hist, cycles = [], [], []
@@ -153,6 +156,39 @@ def test_share_rejects_a_graph_with_other_data() -> None:
     owner = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG)
     with pytest.raises(ValueError, match="differs from 'peer_scale'"):
         compile_graph(_scale_graph(3.0)[0], cfg=RTL_EXACT_CFG, share=owner)
+
+
+def test_share_rejects_states_in_another_order() -> None:
+    """Both caches start as zeros, so only the names show that K and V would swap addresses."""
+    full = compile_graph(_kv_step_graph()[0], cfg=RTL_EXACT_CFG)
+    with pytest.raises(ValueError, match="differs from 'kv_step'"):
+        compile_graph(_kv_step_graph(live=4, v_first=True)[0], cfg=RTL_EXACT_CFG, share=full)
+
+
+def test_share_rejects_a_graph_that_needs_more_dram() -> None:
+    owner = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG)
+    g, _ = _scale_graph(2.5)
+    z = g.input("z", (64, HEAD_DIM), "fp32")
+    g.mark_output(g.alu("add", z, z, out_dtype="fp32"))
+    with pytest.raises(ValueError, match="needs more DRAM"):
+        compile_graph(g, cfg=RTL_EXACT_CFG, share=owner)
+
+
+def test_share_rejects_dram_base() -> None:
+    owner = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG)
+    with pytest.raises(ValueError, match="dram_base or share"):
+        compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG, share=owner, dram_base=4096)
+
+
+def test_sharing_program_checks_the_backend_config() -> None:
+    """The peer is compiled for another config than its owner, so only its own check catches the backend."""
+    owner = compile_graph(_scale_graph(2.5)[0], cfg=EDGE_LPDDR5X_CFG)
+    peer = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG, share=owner)
+    backend = SimBackend(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    with pytest.raises(ValueError, match="differs from compiled config"):
+        peer.load_into(backend)
+    with pytest.raises(ValueError, match="differs from compiled config"):
+        peer.execute(backend, {"x": np.ones((1, HEAD_DIM), dtype=np.float32)})
 
 
 @pytest.mark.parametrize(
