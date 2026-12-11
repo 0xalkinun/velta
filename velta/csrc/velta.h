@@ -24,43 +24,43 @@ extern "C" {
 /* AXI4-Lite registers: byte offsets of 32-bit little-endian registers, named as in the RTL register map.
  * libvelta does not use the IMEM_* registers (MMIO program mode). It does not yet read FAULT or FAULT_PC, or
  * set WDOG_LIMIT. */
-#define VELTA_REG_CTRL 0x00u
-#define VELTA_REG_STATUS 0x04u
-#define VELTA_REG_CYCLE_COUNT 0x08u
-#define VELTA_REG_INST_COUNT 0x0Cu
-#define VELTA_REG_DMA_BUSY_CYC 0x10u
-#define VELTA_REG_MAC_BUSY_CYC 0x14u
-#define VELTA_REG_VEC_BUSY_CYC 0x18u
-#define VELTA_REG_OVERLAP_CYC 0x1Cu
+#define VELTA_REG_CTRL           0x00u
+#define VELTA_REG_STATUS         0x04u
+#define VELTA_REG_CYCLE_COUNT    0x08u
+#define VELTA_REG_INST_COUNT     0x0Cu
+#define VELTA_REG_DMA_BUSY_CYC   0x10u
+#define VELTA_REG_MAC_BUSY_CYC   0x14u
+#define VELTA_REG_VEC_BUSY_CYC   0x18u
+#define VELTA_REG_OVERLAP_CYC    0x1Cu
 #define VELTA_REG_BANK_CONFLICTS 0x20u
-#define VELTA_REG_AXI_RD_BEATS 0x24u
-#define VELTA_REG_AXI_RD_BURSTS 0x28u
-#define VELTA_REG_IMEM_WR_PC 0x30u
-#define VELTA_REG_IMEM_W0 0x34u
-#define VELTA_REG_IMEM_W1 0x38u
-#define VELTA_REG_IMEM_W2 0x3Cu
-#define VELTA_REG_IMEM_W3 0x40u
-#define VELTA_REG_PROG_BASE_LO 0x44u
-#define VELTA_REG_PROG_BASE_HI 0x48u
-#define VELTA_REG_PROG_LEN 0x4Cu
-#define VELTA_REG_ICACHE_MISSES 0x50u
-#define VELTA_REG_AXI_WR_BEATS 0x54u
-#define VELTA_REG_AXI_WR_BURSTS 0x58u
-#define VELTA_REG_FAULT 0x5Cu
-#define VELTA_REG_FAULT_PC 0x60u
-#define VELTA_REG_WDOG_LIMIT 0x64u
+#define VELTA_REG_AXI_RD_BEATS   0x24u
+#define VELTA_REG_AXI_RD_BURSTS  0x28u
+#define VELTA_REG_IMEM_WR_PC     0x30u
+#define VELTA_REG_IMEM_W0        0x34u
+#define VELTA_REG_IMEM_W1        0x38u
+#define VELTA_REG_IMEM_W2        0x3Cu
+#define VELTA_REG_IMEM_W3        0x40u
+#define VELTA_REG_PROG_BASE_LO   0x44u
+#define VELTA_REG_PROG_BASE_HI   0x48u
+#define VELTA_REG_PROG_LEN       0x4Cu
+#define VELTA_REG_ICACHE_MISSES  0x50u
+#define VELTA_REG_AXI_WR_BEATS   0x54u
+#define VELTA_REG_AXI_WR_BURSTS  0x58u
+#define VELTA_REG_FAULT          0x5Cu
+#define VELTA_REG_FAULT_PC       0x60u
+#define VELTA_REG_WDOG_LIMIT     0x64u
 
 /* VELTA_REG_CTRL bits. Soft reset takes priority over start. */
-#define VELTA_CTRL_START 0x1u
+#define VELTA_CTRL_START      0x1u
 #define VELTA_CTRL_SOFT_RESET 0x2u
 
 /* VELTA_REG_STATUS bits. */
-#define VELTA_STATUS_HALTED 0x1u
+#define VELTA_STATUS_HALTED        0x1u
 #define VELTA_STATUS_SOFT_RST_PEND 0x2u
-#define VELTA_STATUS_FAULT 0x4u
+#define VELTA_STATUS_FAULT         0x4u
 
 /* The longest program in instructions (PROG_LEN has 24 bits), and the size of the 40-bit DRAM address space. */
-#define VELTA_PROG_LEN_MAX 0xFFFFFFu
+#define VELTA_PROG_LEN_MAX    0xFFFFFFu
 #define VELTA_DRAM_ADDR_LIMIT (1ULL << 40)
 
 /* Return codes. After an error on a non-NULL context, velta_last_error() describes it. velta_open() has no
