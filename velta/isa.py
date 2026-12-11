@@ -88,9 +88,41 @@ class WaitFlag(IntFlag):
 
 
 _SUBOP_ENUM = {Op.DMA: DmaOp, Op.GEMM: GemmFmt, Op.ALU: AluOp, Op.SFU: SfuOp, Op.REDUCE: ReduceOp}
+# ALU ops that read only src0.
+ALU_UNARY = frozenset({AluOp.NEG, AluOp.ABS, AluOp.COPY, AluOp.CAST})
+
+
+def vec_flags(src0_fp32: bool = False, src1_fp32: bool = False, out_fp32: bool = False) -> int:
+    """The VecFlag bits for an ALU, SFU, or REDUCE instruction."""
+    flags = 0
+    if src0_fp32:
+        flags |= VecFlag.SRC0_FP32
+    if src1_fp32:
+        flags |= VecFlag.SRC1_FP32
+    if out_fp32:
+        flags |= VecFlag.OUT_FP32
+    return int(flags)
+
+
+def gemm_flags(
+    accumulate: bool = False, out_fp32: bool = False,
+    transpose_b: bool = False, src1_fp32: bool = False,
+) -> int:
+    """The GemmFlag bits for a GEMM instruction."""
+    flags = 0
+    if accumulate:
+        flags |= GemmFlag.ACCUMULATE
+    if out_fp32:
+        flags |= GemmFlag.OUT_FP32
+    if transpose_b:
+        flags |= GemmFlag.TRANSPOSE_B
+    if src1_fp32:
+        flags |= GemmFlag.SRC1_FP32
+    return int(flags)
 
 
 def _u(name: str, val: object, hi: int, lbl: object, lo: int = 0) -> int:
+    """Check that an instruction field is an int in [lo, hi] and return it."""
     if isinstance(val, bool):
         raise TypeError(f"ISA {name} must be an integer for {lbl}, got bool")
     iv = operator.index(val)
@@ -100,6 +132,7 @@ def _u(name: str, val: object, hi: int, lbl: object, lo: int = 0) -> int:
 
 
 def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: int) -> None:
+    """Raise ValueError for a header or field combination the hardware rejects."""
     if op in _SUBOP_ENUM:
         _SUBOP_ENUM[op](subop)
     elif subop != 0:
@@ -107,7 +140,9 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
     if op not in (Op.DMA, Op.WAIT) and slot != 0:
         raise ValueError(f"ISA slot must be 0 for {op.name}, got {slot}")
     if op == Op.DMA and (flags != 0 or slot > 3):
-        raise ValueError(f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)")
+        raise ValueError(
+            f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)"
+        )
     elif op == Op.GEMM:
         if subop != GemmFmt.BF16 and (flags & (GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32)):
             raise ValueError("ISA TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
@@ -122,14 +157,28 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
     elif op == Op.WAIT and not (1 <= flags <= 3):
         raise ValueError(f"ISA flags out of range for WAIT: {flags} (expected 1..3)")
     elif op == Op.LOOP and (flags != 0 or dim0 < 1):
-        raise ValueError(f"ISA invalid LOOP: flags={flags} (expected 0), count={dim0} (expected >= 1)")
+        raise ValueError(
+            f"ISA invalid LOOP: flags={flags} (expected 0), count={dim0} (expected >= 1)"
+        )
     elif op == Op.HALT and flags != 0:
         raise ValueError(f"ISA flags must be 0 for HALT, got {flags}")
 
 
+def _le(value: int, nbytes: int) -> bytes:
+    return value.to_bytes(nbytes, "little")
+
+
+def _from_le(raw: bytes) -> int:
+    return int.from_bytes(raw, "little")
+
+
 @dataclass(frozen=True, slots=True)
 class Inst:
-    """Single 128-bit Velta instruction."""
+    """Single 128-bit Velta instruction.
+
+    DMA instructions use format B (sram_addr, dram_addr, size, stride). All others use
+    format A (dst, src0, src1, dim0, dim1, dim2). See docs/isa.md.
+    """
 
     op: Op
     flags: int = 0
@@ -150,30 +199,33 @@ class Inst:
         """Encode instruction into exact 16-byte little-endian hardware word."""
         lbl = getattr(self.op, "name", self.op)
         op_e = Op(_u("op", self.op, 0x7, lbl))
-        flags = _u("flags", self.flags, 0xF, op_e.name)
-        subop = _u("subop", self.subop, 0xF, op_e.name)
-        slot = _u("slot", self.slot, 0xF, op_e.name)
+        name = op_e.name
+        flags = _u("flags", self.flags, 0xF, name)
+        subop = _u("subop", self.subop, 0xF, name)
+        slot = _u("slot", self.slot, 0xF, name)
         hdr = bytes((op_e | (flags << 4), subop | (slot << 4)))
         if op_e == Op.DMA:
             for k in ("dst", "src0", "src1", "dim0", "dim1", "dim2"):
-                if _u(k, getattr(self, k), 0xFFFFFF, op_e.name) != 0:
+                if _u(k, getattr(self, k), 0xFFFFFF, name) != 0:
                     raise ValueError(f"ISA {k} must be 0 for DMA")
             _check_semantic(op_e, flags, subop, slot, 0, 0)
-            sa = _u("sram_addr", self.sram_addr, 0xFFFFFF, op_e.name)
-            da = _u("dram_addr", self.dram_addr, 0xFFFFFFFFFF, op_e.name)
-            sz, st = _u("size", self.size, 0xFFFFFF, op_e.name), _u("stride", self.stride, 0xFFFFFF, op_e.name)
-            return hdr + sa.to_bytes(3, "little") + da.to_bytes(5, "little") + sz.to_bytes(3, "little") + st.to_bytes(3, "little")
+            sram_addr = _u("sram_addr", self.sram_addr, 0xFFFFFF, name)
+            dram_addr = _u("dram_addr", self.dram_addr, 0xFFFFFFFFFF, name)
+            size = _u("size", self.size, 0xFFFFFF, name)
+            stride = _u("stride", self.stride, 0xFFFFFF, name)
+            return hdr + _le(sram_addr, 3) + _le(dram_addr, 5) + _le(size, 3) + _le(stride, 3)
         for k in ("sram_addr", "dram_addr", "size", "stride"):
-            if _u(k, getattr(self, k), 0xFFFFFFFFFF, op_e.name) != 0:
-                raise ValueError(f"ISA {k} must be 0 for {op_e.name}")
-        dst = _u("dst", self.dst, 0xFFFFFF, op_e.name)
-        src0 = _u("src0", self.src0, 0xFFFFFF, op_e.name)
-        src1 = _u("src1", self.src1, 0xFFFFFF, op_e.name)
-        dim0 = _u("dim0", self.dim0, 0xFFFF, op_e.name)
-        dim1 = _u("dim1", self.dim1, 0xFFF, op_e.name)
-        dim2 = _u("dim2", self.dim2, 0xFFF, op_e.name)
+            if _u(k, getattr(self, k), 0xFFFFFFFFFF, name) != 0:
+                raise ValueError(f"ISA {k} must be 0 for {name}")
+        dst = _u("dst", self.dst, 0xFFFFFF, name)
+        src0 = _u("src0", self.src0, 0xFFFFFF, name)
+        src1 = _u("src1", self.src1, 0xFFFFFF, name)
+        dim0 = _u("dim0", self.dim0, 0xFFFF, name)
+        dim1 = _u("dim1", self.dim1, 0xFFF, name)
+        dim2 = _u("dim2", self.dim2, 0xFFF, name)
         _check_semantic(op_e, flags, subop, slot, dim0, dim2)
-        return hdr + dst.to_bytes(3, "little") + src0.to_bytes(3, "little") + src1.to_bytes(3, "little") + dim0.to_bytes(2, "little") + (dim1 | (dim2 << 12)).to_bytes(3, "little")
+        dims = _le(dim0, 2) + _le(dim1 | (dim2 << 12), 3)
+        return hdr + _le(dst, 3) + _le(src0, 3) + _le(src1, 3) + dims
 
     @classmethod
     def decode(cls, raw: bytes | bytearray | memoryview) -> Inst:
@@ -182,22 +234,25 @@ class Inst:
         if len(b) != INST_BYTES:
             raise ValueError(f"Expected {INST_BYTES}-byte instruction, got {len(b)}")
         op = Op(b[0] & 0xF)
-        flags, subop, slot = (b[0] >> 4) & 0xF, b[1] & 0xF, (b[1] >> 4) & 0xF
+        flags = (b[0] >> 4) & 0xF
+        subop = b[1] & 0xF
+        slot = (b[1] >> 4) & 0xF
         if op == Op.DMA:
             _check_semantic(op, flags, subop, slot, 0, 0)
             return cls(
                 op=op, flags=flags, subop=subop, slot=slot,
-                sram_addr=int.from_bytes(b[2:5], "little"), dram_addr=int.from_bytes(b[5:10], "little"),
-                size=int.from_bytes(b[10:13], "little"), stride=int.from_bytes(b[13:16], "little"),
+                sram_addr=_from_le(b[2:5]), dram_addr=_from_le(b[5:10]),
+                size=_from_le(b[10:13]), stride=_from_le(b[13:16]),
             )
-        dim0 = int.from_bytes(b[11:13], "little")
-        d12 = int.from_bytes(b[13:16], "little")
-        dim1, dim2 = d12 & 0xFFF, (d12 >> 12) & 0xFFF
+        dim0 = _from_le(b[11:13])
+        dim12 = _from_le(b[13:16])
+        dim1 = dim12 & 0xFFF
+        dim2 = (dim12 >> 12) & 0xFFF
         _check_semantic(op, flags, subop, slot, dim0, dim2)
         return cls(
             op=op, flags=flags, subop=subop, slot=slot,
-            dst=int.from_bytes(b[2:5], "little"), src0=int.from_bytes(b[5:8], "little"),
-            src1=int.from_bytes(b[8:11], "little"), dim0=dim0, dim1=dim1, dim2=dim2,
+            dst=_from_le(b[2:5]), src0=_from_le(b[5:8]), src1=_from_le(b[8:11]),
+            dim0=dim0, dim1=dim1, dim2=dim2,
         )
 
 
@@ -213,42 +268,72 @@ def decode_program(raw: bytes | bytearray | memoryview) -> list[Inst]:
 
 
 def _pack_2d(hi: int, lo: int, name: str) -> int:
+    """The 24-bit size field of a 2-D or gather DMA: 12-bit row count, 12-bit row bytes."""
     return (_u("rows", hi, 0xFFF, name) << 12) | _u("row_bytes", lo, 0xFFF, name)
 
 
+def _dma(subop: DmaOp, sram_addr: int, dram_addr: int, size: int, stride: int, slot: int) -> Inst:
+    return Inst(
+        Op.DMA, subop=subop, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr,
+        size=size, stride=stride,
+    )
+
+
 def dma_load(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
-    return Inst(Op.DMA, subop=DmaOp.LOAD_1D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=size)
+    return _dma(DmaOp.LOAD_1D, sram_addr, dram_addr, size, 0, slot)
 
 
 def dma_store(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
-    return Inst(Op.DMA, subop=DmaOp.STORE_1D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=size)
+    return _dma(DmaOp.STORE_1D, sram_addr, dram_addr, size, 0, slot)
 
 
-def dma_load_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
-    return Inst(Op.DMA, subop=DmaOp.LOAD_2D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(rows, row_bytes, "LOAD_2D"), stride=stride)
+def dma_load_2d(
+    sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0
+) -> Inst:
+    size = _pack_2d(rows, row_bytes, "LOAD_2D")
+    return _dma(DmaOp.LOAD_2D, sram_addr, dram_addr, size, stride, slot)
 
 
-def dma_store_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
-    return Inst(Op.DMA, subop=DmaOp.STORE_2D, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(rows, row_bytes, "STORE_2D"), stride=stride)
+def dma_store_2d(
+    sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0
+) -> Inst:
+    size = _pack_2d(rows, row_bytes, "STORE_2D")
+    return _dma(DmaOp.STORE_2D, sram_addr, dram_addr, size, stride, slot)
 
 
-def dma_gather(sram_addr: int, dram_addr: int, n_idx: int, row_bytes: int, idx_sram_addr: int, slot: int = 0) -> Inst:
-    return Inst(Op.DMA, subop=DmaOp.GATHER, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=_pack_2d(n_idx, row_bytes, "GATHER"), stride=idx_sram_addr)
+def dma_gather(
+    sram_addr: int, dram_addr: int, n_idx: int, row_bytes: int, idx_sram_addr: int, slot: int = 0
+) -> Inst:
+    size = _pack_2d(n_idx, row_bytes, "GATHER")
+    return _dma(DmaOp.GATHER, sram_addr, dram_addr, size, idx_sram_addr, slot)
 
 
-def gemm(dst: int, src0: int, src1: int, m: int, n: int, k: int, fmt: GemmFmt = GemmFmt.MX4, flags: int = 0) -> Inst:
-    return Inst(Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k)
+def gemm(
+    dst: int, src0: int, src1: int, m: int, n: int, k: int,
+    fmt: GemmFmt = GemmFmt.MX4, flags: int = 0,
+) -> Inst:
+    return Inst(
+        Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k
+    )
 
 
-def alu(subop: AluOp, dst: int, src0: int, src1: int = 0, rows: int = 1, cols: int = 1, bcast: Bcast = Bcast.ELEM, flags: int = 0) -> Inst:
-    return Inst(Op.ALU, flags=flags, subop=subop, dst=dst, src0=src0, src1=src1, dim0=rows, dim1=cols, dim2=bcast)
+def alu(
+    subop: AluOp, dst: int, src0: int, src1: int = 0, rows: int = 1, cols: int = 1,
+    bcast: Bcast = Bcast.ELEM, flags: int = 0,
+) -> Inst:
+    return Inst(
+        Op.ALU, flags=flags, subop=subop, dst=dst, src0=src0, src1=src1,
+        dim0=rows, dim1=cols, dim2=bcast,
+    )
 
 
 def sfu(subop: SfuOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
     return Inst(Op.SFU, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
 
 
-def reduce(subop: ReduceOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
+def reduce(
+    subop: ReduceOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0
+) -> Inst:
     return Inst(Op.REDUCE, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
 
 
