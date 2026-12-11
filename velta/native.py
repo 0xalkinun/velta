@@ -16,7 +16,7 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from velta.runtime import ExecResult, VeltaBackend
+from velta.runtime import ExecResult, VeltaBackend, check_verilator_bin
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 _VELTA_OK = 0
@@ -247,11 +247,10 @@ class NativeBackend(VeltaBackend):
         if rc != _VELTA_OK:
             self._sim_cb = None
             self._sim = None
-            op = f"velta_open(kind={kind!r})"
             if kind == "verilator":
                 path = verilator_bin or os.environ.get("VELTA_VERILATOR_BIN")
-                op += f" with Verilator binary {str(path)!r} (pass --verilator-bin or set VELTA_VERILATOR_BIN)"
-            _raise_for_status(lib, None, rc, op)
+                check_verilator_bin(path, "pass axi_bin=... or set VELTA_VERILATOR_BIN")
+            _raise_for_status(lib, None, rc, f"velta_open(kind={kind!r})")
         self._lib, self._ctx = lib, ctx
         self._dram_write_seq = 0
 

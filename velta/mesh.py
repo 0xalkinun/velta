@@ -8,7 +8,6 @@ sums over the ring NoC (an all-reduce), and the next stage stores the sum to DRA
 from __future__ import annotations
 
 import math
-import os
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -27,7 +26,7 @@ from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
 from velta.numerics import fold_add
 from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, unpack_array
-from velta.runtime import ExecResult, check_backend_cfg
+from velta.runtime import ExecResult, check_backend_cfg, check_verilator_bin
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 # The weight axis that each shard mode splits: output features (col) or input features (row).
@@ -241,12 +240,8 @@ class VerilatorMeshBackend:
                 f"VerilatorMeshBackend requires RTL SRAM ({rtl.sram_kb}KB, {rtl.sram_banks} "
                 f"banks), got ({cfg.sram_kb}KB, {cfg.sram_banks} banks)"
             )
-        path = Path(mesh_bin)
-        if not path.is_file():
-            raise FileNotFoundError(f"Verilator mesh binary not found: {path}")
-        if not os.access(path, os.X_OK):
-            raise PermissionError(f"Verilator mesh binary is not executable: {path}")
-        self.mesh_bin = path
+        check_verilator_bin(mesh_bin, "pass mesh_bin=...")
+        self.mesh_bin = Path(mesh_bin)
         self.n_tiles = n_tiles
         self.cfg = cfg
         self.timeout_s = float(timeout_s)

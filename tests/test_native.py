@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
 
@@ -54,7 +56,13 @@ def test_native_sim_backend_matches_python_backend() -> None:
     assert np.allclose(native_y, ref, atol=1e-5)
 
 
-def test_missing_verilator_binary_names_path_and_env_var(tmp_path) -> None:
+def test_missing_verilator_binary_names_path_and_env_var(tmp_path, monkeypatch) -> None:
     missing = tmp_path / "Vvelta_axi_top"
-    with pytest.raises(OSError, match=f"{missing}.*VELTA_VERILATOR_BIN"):
+    with pytest.raises(FileNotFoundError, match=f"{re.escape(str(missing))}.*VELTA_VERILATOR_BIN"):
         VerilatorAXIBackend(missing)
+    missing.write_bytes(b"")
+    with pytest.raises(PermissionError, match=re.escape(str(missing))):
+        VerilatorAXIBackend(missing)
+    monkeypatch.delenv("VELTA_VERILATOR_BIN", raising=False)
+    with pytest.raises(FileNotFoundError, match="No Verilator binary given.*VELTA_VERILATOR_BIN"):
+        VerilatorAXIBackend()

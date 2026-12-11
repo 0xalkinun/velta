@@ -8,6 +8,7 @@ Supports three drop-in backends behind one minimal interface:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,16 @@ def _check_program(program: bytes) -> None:
         raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
     if len(program) // 16 > PROG_LEN_MAX:
         raise ValueError(f"Program has {len(program) // 16} instructions, exceeding limit of {PROG_LEN_MAX}")
+
+
+def check_verilator_bin(path: str | Path | None, hint: str) -> None:
+    """Raise FileNotFoundError or PermissionError unless `path` is an executable file."""
+    if not path:
+        raise FileNotFoundError(f"No Verilator binary given ({hint})")
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"Verilator binary not found: {str(path)!r} ({hint})")
+    if not os.access(path, os.X_OK):
+        raise PermissionError(f"Verilator binary is not executable: {str(path)!r} ({hint})")
 
 
 def check_backend_cfg(compiled: TileConfig, backend: Any) -> None:
