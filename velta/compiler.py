@@ -14,7 +14,6 @@ import math
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -439,8 +438,6 @@ class AllocationPlan:
     qgraph: QuantizedGraph
     cfg: TileConfig
     dram_base: int
-    static_end: int
-    state_end: int
     dram_used: int
     dram_addrs: dict[str, int]
     output_addrs: dict[str, int]
@@ -455,8 +452,6 @@ class AllocationPlan:
     scratch_bank: int
     num_spills: int
     num_reloads: int
-    spill_bytes: int
-    peak_sram_bytes: int
 
 
 class _FreePool:
@@ -464,8 +459,6 @@ class _FreePool:
 
     def __init__(self, segments: list[tuple[int, int]]) -> None:
         self.free = sorted(segments)
-        self.used = 0
-        self.peak = 0
 
     def alloc(self, size: int) -> int | None:
         need = align(max(size, 64))
@@ -476,15 +469,12 @@ class _FreePool:
                 self.free.pop(i)
             else:
                 self.free[i] = (lo + need, hi)
-            self.used += need
-            self.peak = max(self.peak, self.used)
             return lo
         return None
 
     def release(self, addr: int, size: int) -> None:
         need = align(max(size, 64))
         lo, hi = addr, addr + need
-        self.used -= need
         idx = next((i for i, (a, _) in enumerate(self.free) if a >= lo), len(self.free))
         self.free.insert(idx, (lo, hi))
         # Merge with the free ranges on either side.
@@ -569,7 +559,6 @@ class _Allocator:
         self.uses, self.row_triggers = _use_steps(qgraph, self.alias_of)
         self.num_spills = 0
         self.num_reloads = 0
-        self.spill_bytes = 0
 
     def alloc_dram(self, nbytes: int) -> int:
         addr = self.dram_end
@@ -612,7 +601,6 @@ class _Allocator:
             if v_dirty and self.next_use(victim, step) <= len(self.qg.nodes):
                 ops.append(MemOp("store", victim, v_addr, self.dram_addr(victim), v_size))
                 self.num_spills += 1
-                self.spill_bytes += v_size
             self.pool.release(v_addr, v_size)
         return addr
 
@@ -737,10 +725,8 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
     al = _Allocator(qgraph, act_ranges, dram_base)
     for nm, blob in qgraph.static_blobs.items():
         al.dram_addrs[nm] = al.alloc_dram(len(blob))
-    static_end = al.dram_end
     for nm, blob in qgraph.init_state_blobs.items():
         al.dram_addrs[nm] = al.alloc_dram(len(blob))
-    state_end = al.dram_end
     for nm in qgraph.inputs:
         al.dram_addrs[nm] = al.alloc_dram(qgraph.tensors[nm].nbytes)
 
@@ -756,11 +742,10 @@ def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: in
             al.row_writes(i, node_post[i])
     post_ops, output_addrs = al.final_ops()
     return AllocationPlan(
-        qgraph=qgraph, cfg=cfg, dram_base=dram_base, static_end=static_end, state_end=state_end, dram_used=al.dram_end,
+        qgraph=qgraph, cfg=cfg, dram_base=dram_base, dram_used=al.dram_end,
         dram_addrs=al.dram_addrs, output_addrs=output_addrs, alias_of=al.alias_of, init_ops=init_ops, node_pre=node_pre,
         node_post=node_post, node_locs=node_locs, post_ops=post_ops, weight_banks=weight_banks, gather_bank=gather_bank,
-        scratch_bank=scratch_bank, num_spills=al.num_spills, num_reloads=al.num_reloads, spill_bytes=al.spill_bytes,
-        peak_sram_bytes=al.pool.peak,
+        scratch_bank=scratch_bank, num_spills=al.num_spills, num_reloads=al.num_reloads,
     )
 
 
@@ -1597,23 +1582,14 @@ class CompiledGraph:
     bank_proof: BankProof
     plan: AllocationPlan
     dram_base: int
-    static_end: int
-    state_end: int
     dram_used: int
     pos_patches: tuple[tuple[int, int, int, int], ...] = ()
     pos: int = 0
     owner: CompiledGraph | None = None  # the graph whose DRAM data this one runs on (compile_graph share=)
 
-    def stats(self) -> dict[str, Any]:
-        plan, proof = self.plan, self.bank_proof
-        return {
-            "name": self.name, "insts": len(self.insts), "program_bytes": len(self.program),
-            "dram_base": self.dram_base, "dram_used": self.dram_used, "static_bytes": self.static_end - self.dram_base,
-            "state_bytes": self.state_end - self.static_end, "peak_sram_bytes": plan.peak_sram_bytes,
-            "spills": plan.num_spills, "reloads": plan.num_reloads, "spill_bytes": plan.spill_bytes,
-            "bank_proof_verified": proof.verified, "bank_conflicts_static": proof.conflicts,
-            "overlap_pairs_static": proof.overlap_pairs,
-        }
+    def stats(self) -> dict[str, int]:
+        """How many tensors the SRAM allocator spilled to DRAM and loaded back."""
+        return {"spills": self.plan.num_spills, "reloads": self.plan.num_reloads}
 
     def _is_resident(self, backend: VeltaBackend) -> bool:
         if _KNOWN_SEQ.get(backend) != backend._dram_write_seq:
@@ -1654,19 +1630,6 @@ class CompiledGraph:
         qg = self.plan.qgraph
         return {nm: self._read(backend, nm, self.plan.dram_addrs[nm]) for nm in qg.states}
 
-    def write_states(self, backend: VeltaBackend, states: dict[str, np.ndarray]) -> None:
-        qg = self.plan.qgraph
-        was_resident = self._is_resident(backend)
-        for nm in states:
-            if nm not in qg.states:
-                raise KeyError(f"Unknown state {nm!r} for graph {self.name!r}")
-        for nm, arr in states.items():
-            spec = qg.tensors[nm]
-            raw = pack_array(np.asarray(arr).reshape(spec.shape), spec.dtype)
-            backend.write_dram(self.plan.dram_addrs[nm], raw)
-        if was_resident:
-            _KNOWN_SEQ[backend] = backend._dram_write_seq
-
     def reset_states(self, backend: VeltaBackend) -> None:
         was_resident = self._is_resident(backend)
         for nm, blob in self.plan.qgraph.init_state_blobs.items():
@@ -1698,8 +1661,7 @@ class CompiledGraph:
         self.pos = pos
 
     def execute(
-        self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *,
-        dram_top: int | None = None, read_outputs: bool = True,
+        self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *, dram_top: int | None = None
     ) -> tuple[dict[str, np.ndarray], ExecResult]:
         """Run on `backend` and return (outputs by name, ExecResult).
 
@@ -1720,9 +1682,7 @@ class CompiledGraph:
                 if hi > exec_dram:
                     del reg[cg]
         _KNOWN_SEQ[backend] = backend._dram_write_seq
-        outs = {}
-        if read_outputs:
-            outs = {nm: self._read(backend, nm, self.plan.output_addrs[nm]) for nm in qg.outputs}
+        outs = {nm: self._read(backend, nm, self.plan.output_addrs[nm]) for nm in qg.outputs}
         return outs, res
 
 
@@ -1759,7 +1719,7 @@ def compile_graph(
         raise RuntimeError(f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}")
     return CompiledGraph(
         name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts, bank_proof=proof, plan=plan,
-        dram_base=plan.dram_base, static_end=plan.static_end, state_end=plan.state_end,
-        dram_used=share.dram_used if share else plan.dram_used, pos_patches=tuple(lowerer.pos_patches),
+        dram_base=plan.dram_base, dram_used=share.dram_used if share else plan.dram_used,
+        pos_patches=tuple(lowerer.pos_patches),
         owner=None if share is None else (share.owner or share),
     )

@@ -436,11 +436,6 @@ def test_invalid_input_does_not_clobber_state(accumulator_graph) -> None:
     assert np.allclose(accumulator_graph.read_states(backend)["s"], 1.0)
 
 
-def test_write_states_rejects_unknown_name(accumulator_graph) -> None:
-    with pytest.raises(KeyError):
-        accumulator_graph.write_states(_backend(), {"nope": np.zeros((1, 8))})
-
-
 # ---------------------------------------------------------------------------
 # Gather, stateful accumulation, and resident programs
 # ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ from velta.isa import (
     AluOp, Bcast, GemmFmt, ReduceOp, SfuOp, VecFlag, alu, dma_load, dma_store, encode_program, gemm, halt, reduce, sfu,
     wait_all, wait_comp, wait_dma,
 )
-from velta.quant import bf16_round, dequantize, quantize
+from velta.quant import bf16_round, dequantize, pack_blocks, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
 
 SRC1_OUT_FP32 = VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
@@ -130,9 +130,9 @@ def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
     d_out = d_wd + align64(w_down.nbytes)
     sim.dram_write_bf16(d_x, x)
     sim.dram_write_fp32(d_const, np.array([-LOG2E, 1.0], dtype=np.float32))
-    sim.dram_write_quant(d_wg, w_gate)
-    sim.dram_write_quant(d_wu, w_up)
-    sim.dram_write_quant(d_wd, w_down)
+    sim.dram_write(d_wg, pack_blocks(w_gate))
+    sim.dram_write(d_wu, pack_blocks(w_up))
+    sim.dram_write(d_wd, pack_blocks(w_down))
 
     # SRAM banks: 0 = x and constants, 1 = ping weights, 2 = pong weights, 3 = activations.
     bank = sim.cfg.sram_bank_bytes

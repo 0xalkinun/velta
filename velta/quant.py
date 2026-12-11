@@ -26,19 +26,10 @@ class QuantTensor:
     shape: tuple[int, ...]
     data: np.ndarray
     scales: np.ndarray | None
-    group_size: int = GROUP_SIZE
 
     @property
     def nbytes(self) -> int:
         return int(self.data.nbytes + (0 if self.scales is None else self.scales.nbytes))
-
-    @property
-    def numel(self) -> int:
-        return int(math.prod(self.shape))
-
-    @property
-    def bits_per_elem(self) -> float:
-        return (8.0 * self.nbytes) / self.numel if self.numel else 0.0
 
 
 def _check_fmt(fmt: str) -> str:
@@ -153,7 +144,7 @@ def quantize(w: np.ndarray, fmt: str) -> QuantTensor:
     if not np.all(np.isfinite(arr)):
         raise ValueError("quantize() input contains non-finite values (NaN or Inf)")
     if fmt == "bf16":
-        return QuantTensor("bf16", arr.shape, f32_to_bf16_u16(arr), None, group_size=1)
+        return QuantTensor("bf16", arr.shape, f32_to_bf16_u16(arr), None)
     if arr.shape[-1] % GROUP_SIZE != 0:
         raise ValueError(f"Last dimension {arr.shape[-1]} must be divisible by {GROUP_SIZE}")
     blocks = arr.reshape(*arr.shape[:-1], arr.shape[-1] // GROUP_SIZE, GROUP_SIZE)
@@ -173,10 +164,10 @@ def quantize(w: np.ndarray, fmt: str) -> QuantTensor:
         codes = np.where((amax > 0.0)[..., None], best, np.uint8(0))
         c = codes.astype(np.uint8) & np.uint8(0x0F)
         packed = (c[..., 0::2] | (c[..., 1::2] << np.uint8(4))).astype(np.uint8)
-        return QuantTensor("mx4", arr.shape, packed, exp, GROUP_SIZE)
+        return QuantTensor("mx4", arr.shape, packed, exp)
     exp, scale = _e8m0_from_amax(amax, 127.0)
     q = np.clip(np.rint(blocks / scale[..., None]), -127, 127).astype(np.int8)
-    return QuantTensor("mx8", arr.shape, q.view(np.uint8), exp, GROUP_SIZE)
+    return QuantTensor("mx8", arr.shape, q.view(np.uint8), exp)
 
 
 def dequantize(qt: QuantTensor) -> np.ndarray:
@@ -215,10 +206,10 @@ def unpack_blocks(raw: bytes | bytearray | memoryview, fmt: str, shape: tuple[in
     if fmt == "bf16":
         count = int(math.prod(shape))
         bits = np.frombuffer(raw, dtype="<u2", count=count).reshape(shape).copy()
-        return QuantTensor("bf16", shape, bits, None, 1)
+        return QuantTensor("bf16", shape, bits, None)
     bbytes = BLOCK_BYTES[fmt]
     buf = np.frombuffer(raw, dtype=np.uint8, count=nbytes).reshape(nbytes // bbytes, bbytes)
     sshape = (*shape[:-1], shape[-1] // GROUP_SIZE)
     data = buf[:, 1:].copy().reshape(*sshape, bbytes - 1)
     scales = buf[:, 0].copy().reshape(sshape)
-    return QuantTensor(fmt, shape, data, scales, GROUP_SIZE)
+    return QuantTensor(fmt, shape, data, scales)

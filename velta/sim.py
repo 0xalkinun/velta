@@ -21,7 +21,7 @@ from velta.isa import (
     decode_program, encode_program,
 )
 from velta.quant import (
-    QuantTensor, bf16_u16_to_f32, dequantize, f32_to_bf16_bytes, pack_blocks, tensor_nbytes, unpack_blocks,
+    bf16_u16_to_f32, dequantize, f32_to_bf16_bytes, tensor_nbytes, unpack_blocks,
 )
 
 
@@ -281,11 +281,6 @@ class TileSim:
         _check_bounds(len(self.dram), addr, size, "dram_read")
         return bytes(self.dram[addr : addr + size])
 
-    def dram_write_quant(self, addr: int, qt: QuantTensor) -> int:
-        raw = pack_blocks(qt)
-        self.dram_write(addr, raw)
-        return len(raw)
-
     def dram_write_bf16(self, addr: int, arr: np.ndarray) -> int:
         return _write_arr(self.dram, addr, arr, False, "dram_write_bf16")
 
@@ -294,9 +289,6 @@ class TileSim:
 
     def dram_write_fp32(self, addr: int, arr: np.ndarray) -> int:
         return _write_arr(self.dram, addr, arr, True, "dram_write_fp32")
-
-    def dram_read_fp32(self, addr: int, shape: tuple[int, ...]) -> np.ndarray:
-        return _read_arr(self.dram, addr, shape, True, "dram_read_fp32")
 
     def sram_write_bf16(self, addr: int, arr: np.ndarray) -> int:
         return _write_arr(self.sram, addr, arr, False, "sram_write_bf16")

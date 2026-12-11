@@ -130,14 +130,6 @@ class CompiledMesh:
     def num_allreduces(self) -> int:
         return sum(int(st.noc_enable) for st in self.stages)
 
-    def stats(self) -> dict[str, Any]:
-        n_insts = sum(sum(len(i) for i in st.insts) for st in self.stages)
-        return {
-            "name": self.name, "n_tiles": self.n_tiles, "stages": len(self.stages),
-            "num_allreduces": self.num_allreduces, "dram_size": self.dram_size,
-            "insts": n_insts, "bank_proof_verified": self.bank_proof_verified,
-        }
-
     def _unpack_outputs(self, read: Callable[[int, int, int], bytes]) -> dict[str, np.ndarray]:
         """Outputs from read(tile, addr, nbytes). Split outputs are joined along their axis."""
         outs: dict[str, np.ndarray] = {}

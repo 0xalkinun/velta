@@ -437,7 +437,7 @@ class VeltaModel:
         return out_arr, _agg_exec(results)
 
     def generate(
-        self, prompt_ids: Sequence[int], max_new_tokens: int = 8, *, stop_on_eos: bool = True
+        self, prompt_ids: Sequence[int], max_new_tokens: int = 8
     ) -> tuple[list[int], list[ExecResult]]:
         """Greedy decoding from position 0. Returns (new tokens, ExecResult per step)."""
         if not prompt_ids:
@@ -454,7 +454,7 @@ class VeltaModel:
         for _ in range(max_new_tokens):
             nxt = int(np.argmax(logits))
             generated.append(nxt)
-            if stop_on_eos and nxt in self.eos_token_ids:
+            if nxt in self.eos_token_ids:
                 break
             if len(generated) >= max_new_tokens or self.pos >= self.max_ctx:
                 break

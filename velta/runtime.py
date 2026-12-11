@@ -135,7 +135,6 @@ class SimBackend(VeltaBackend):
         self.tag = "[sim]"
         self.sim = TileSim(dram_mb=dram_mb, cfg=cfg)
         self.dram_size = len(self.sim.dram)
-        self.last_sim_stats = None
         self._dram_write_seq = 0
 
     def close(self) -> None:
@@ -160,7 +159,6 @@ class SimBackend(VeltaBackend):
         _check_program(program, max_insts=PROG_LEN_MAX)
         _check_dram_range(0, dram_used, len(self.sim.dram))
         st = self.sim.run(program)
-        self.last_sim_stats = st
         return ExecResult(
             tag=self.tag, cycles=st.total_cycles, insts=st.insts_executed, overlap_cycles=st.overlap_cycles,
             bank_conflicts=st.bank_conflicts, eff_dram_bw_gbs=st.eff_dram_bw_gbs,

@@ -65,7 +65,7 @@ def test_pack_unpack_round_trip(fmt: str, min_cos: float) -> None:
     w = np.random.default_rng(7).standard_normal((16, 128)).astype(np.float32) * 0.1
     qt = quantize(w, fmt)
     assert qt.nbytes == tensor_nbytes(w.shape, fmt)
-    assert abs(qt.bits_per_elem - BITS_PER_ELEM[fmt]) < 1e-6
+    assert 8 * qt.nbytes == BITS_PER_ELEM[fmt] * w.size
     packed = pack_blocks(qt)
     assert len(packed) == qt.nbytes
     # Padding after the packed tensor must be ignored.
