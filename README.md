@@ -198,10 +198,10 @@ MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but it still costs accuracy. With 
 the layers and the head, perplexity rises 21% (SmolLM-135M: 85%). With the default MX8
 head, it rises 18% (SmolLM-135M: 30%). The top token differs from float32 at 20% to 24%
 of positions. Here the head is not the main cost: bf16 layers with an MX4 head give
-perplexity 10.21 (`--fmt bf16 --head-fmt mx4`). So the MX8 head lowers perplexity only
-from 11.97 to 11.61, for 1.35 more bits per weight.
+perplexity 10.21 (`--fmt bf16 --head-fmt mx4`). The MX8 head lowers perplexity from 11.97
+to 11.61 and raises top-1 match from 76.2% to 80.1%, for 1.35 more bits per weight.
 
-This needs a `transformers` release with Qwen3.5. 5.1.0 has none; the table used 5.27.1.
+This needs a `transformers` release with Qwen3.5 (tested with 5.27.1).
 The command below prints the MX4 row, then runs the first 16 tokens on `TileSim`. With MX4
 layers, an MX8 head, and `RTL_EXACT_CFG`, the mean cosine similarity of the logits is
 1.0000 to four places, and the top token matches at 16 of 16 positions. MX8 gives the
@@ -218,7 +218,8 @@ mx4 layers, mx8 head, 5.61 bits/weight: perplexity 11.61 | top-1 match 80.1% | K
 TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 positions
 ```
 
-This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers`. Given
+This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers` and an installed velta
+(`pip install -e .`). Given
 `HuggingFaceTB/SmolLM-135M`, it rebuilds `tests/accuracy_text.json` byte for byte.
 
 ```bash

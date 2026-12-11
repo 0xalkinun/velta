@@ -407,6 +407,14 @@ def test_smollm_mx8_matches_transformers(smollm_mx8) -> None:
 TEXT_IDS = json.loads((Path(__file__).parent / "accuracy_text.json").read_text(encoding="utf-8"))["ids"]
 
 
+def test_accuracy_files_hold_the_same_text():
+    texts = [
+        json.loads((Path(__file__).parent / f).read_text(encoding="utf-8"))["text"]
+        for f in ("accuracy_text.json", "accuracy_text_qwen.json")
+    ]
+    assert texts[0] == texts[1]
+
+
 @pytest.fixture(scope="module")
 def fp32_text_logits() -> np.ndarray:
     pytest.importorskip("transformers")

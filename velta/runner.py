@@ -294,7 +294,8 @@ def hf_logits(
     """Teacher-forced logits from fp32 Hugging Face transformers, and the mean bits per linear weight.
 
     With fmt, each linear weight takes its value after Velta quantizes it, as in load_model: fmt in the layers and
-    default_head_fmt(fmt, head_fmt) in the untied output head. Needs torch and transformers. Tested on SmolLM-135M
+    default_head_fmt(fmt, head_fmt) in the untied output head. The GatedDeltaNet in_proj_a and in_proj_b stay bf16,
+    as in _build_gdn_layer. Needs torch and transformers. Tested on SmolLM-135M
     and Qwen3.5-0.8B.
     """
     import torch

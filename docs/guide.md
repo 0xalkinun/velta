@@ -370,8 +370,10 @@ token. A test does this for 64 tokens with MX8. It needs a mean cosine similarit
 least 0.999 and the same top token at 90% of positions or more. Other tests in
 `tests/test_runner.py` hold the accuracy bounds: MX8 perplexity at most 1.02 times float32
 and a top-1 match of at least 93%. Each top-1 bound sits about 3 points below the
-measured value, which is 1.5 to 3 standard errors on 519 tokens. The bounds catch
-regressions. They are not a general accuracy claim.
+measured value, which is 1.5 to 3 standard errors on 519 tokens. A slow test checks
+Qwen3.5-0.8B with MX4 layers and an MX8 head on the same text: a top-1 match of at least
+77%, against 80.1% measured. The bounds catch regressions. They are not a general
+accuracy claim.
 
 ```bash
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
