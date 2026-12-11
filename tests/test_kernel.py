@@ -86,7 +86,8 @@ def test_double_buffered_swiglu_kernel() -> None:
     consts = np.array([1.0 / math.log(2.0), 1.0, -126.0, 126.0], dtype=np.float32)
     q_wg, q_wu, q_wd = quantize(wg, "mx4"), quantize(wu, "mx4"), quantize(wd, "mx4")
     backend = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-    outs, res = ck.run(backend, x=x, wg=q_wg, wu=q_wu, wd=q_wd, consts=consts)
+    inputs = {"x": x, "wg": q_wg, "wu": q_wu, "wd": q_wd, "consts": consts}
+    outs, res = ck.execute(backend, inputs)
     assert res.bank_conflicts == 0
     assert res.overlap_cycles > 0
     quantized_ref = swiglu(x, dequantize(q_wg), dequantize(q_wu), dequantize(q_wd))
@@ -98,16 +99,24 @@ def test_loop_kernel_repeats_body() -> None:
     lk = loop_add_kernel()
     assert lk.bank_proof.verified
     v = np.arange(1, 17, dtype=np.float32).reshape(1, 16)
-    outs, res = lk.run(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), x=v)
+    outs, res = lk.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"x": v})
     assert res.bank_conflicts == 0
     assert np.allclose(outs["y"], v * 8.0)
 
 
-def test_run_rejects_backend_with_other_cfg() -> None:
+def test_execute_rejects_backend_with_other_cfg() -> None:
     lk = loop_add_kernel()
     backend = SimBackend(dram_mb=8, cfg=KINTEX7_480T_CFG)
     with pytest.raises(ValueError, match="'Velta-Kintex7-480T'.*'Velta-RTL-AXI4'"):
-        lk.run(backend, x=np.ones((1, 16), np.float32))
+        lk.execute(backend, {"x": np.ones((1, 16), np.float32)})
+
+
+def test_run_is_execute_with_keyword_inputs() -> None:
+    lk = loop_add_kernel()
+    v = np.arange(1, 17, dtype=np.float32).reshape(1, 16)
+    out_run, res_run = lk.run(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), x=v)
+    out_exec, res_exec = lk.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"x": v})
+    assert np.array_equal(out_run["y"], out_exec["y"]) and res_run == res_exec
 
 
 def test_bank_check_flags_dma_and_gemm_on_same_bank() -> None:

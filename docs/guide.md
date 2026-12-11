@@ -129,7 +129,7 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 ### Use the same config everywhere
 
 A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
-`CompiledKernel.run`, and `CompiledMesh.execute` raise a `ValueError` if the backend
+`CompiledKernel.execute`, and `CompiledMesh.execute` raise a `ValueError` if the backend
 uses a config with other values. `load_model(cfg=, backend=)` and
 `velta.compile(backend=)` raise the same error. This example runs the
 `velta verify --target mlp` graph on a matching backend, then on an `EDGE_LPDDR5X_CFG`
@@ -168,6 +168,8 @@ Backend config 'Velta-Edge-LPDDR5X' differs from compiled config 'Velta-RTL-AXI4
 (`k.arg`) and SRAM buffers (`k.sram`), then issue loads, stores, and compute. At build
 time it checks bounds, banks, and dtypes, and runs the bank-conflict check. The decorator
 defaults to `RTL_EXACT_CFG`. `ck.cfg` holds that config, so pass it to the backend.
+`ck.execute(backend, inputs)` runs the kernel, like `CompiledGraph.execute`. Each input
+is a NumPy array, a `velta.quantize` result for an argument with `fmt`, or raw bytes.
 
 A single MX4 linear layer:
 
@@ -194,7 +196,7 @@ def linear_mx4(k, m: int, n: int, d: int):
 ck = linear_mx4(4, 64, 64)
 w_q = velta.quantize(np.ones((64, 64), np.float32) * 0.1, "mx4")
 x = np.ones((4, 64), np.float32)
-out, res = ck.run(velta.SimBackend(dram_mb=16, cfg=ck.cfg), x=x, w=w_q)
+out, res = ck.execute(velta.SimBackend(dram_mb=16, cfg=ck.cfg), {"x": x, "w": w_q})
 assert ck.bank_proof.verified and res.bank_conflicts == 0 and out["y"].shape == (4, 64)
 ```
 
@@ -236,12 +238,12 @@ def overlapped_loop_mx4(k, m: int, n: int, d: int):
 
 ck = overlapped_loop_mx4(4, 64, 128)
 rng = np.random.default_rng(0)
-out, res = ck.run(
-    velta.SimBackend(dram_mb=16, cfg=ck.cfg),
-    x=rng.standard_normal((4, 128)).astype(np.float32) * 0.5,
-    w0=velta.quantize(rng.standard_normal((64, 128)).astype(np.float32) * 0.2, "mx4"),
-    w1=velta.quantize(rng.standard_normal((64, 128)).astype(np.float32) * 0.2, "mx4"),
-)
+inputs = {
+    "x": rng.standard_normal((4, 128)).astype(np.float32) * 0.5,
+    "w0": velta.quantize(rng.standard_normal((64, 128)).astype(np.float32) * 0.2, "mx4"),
+    "w1": velta.quantize(rng.standard_normal((64, 128)).astype(np.float32) * 0.2, "mx4"),
+}
+out, res = ck.execute(velta.SimBackend(dram_mb=16, cfg=ck.cfg), inputs)
 assert ck.bank_proof.verified and res.bank_conflicts == 0 and res.overlap_cycles > 0
 assert out["y"].shape == (4, 64)
 ```
@@ -410,7 +412,7 @@ def vec_neg_bf16(k, n: int):
 ck = vec_neg_bf16(64)
 x_arr = np.linspace(-2.0, 2.0, 64, dtype=np.float32).reshape(1, 64)
 with velta.NativeBackend(kind="sim", dram_mb=16, cfg=ck.cfg) as be:
-    out, res = ck.run(be, x=x_arr)
+    out, res = ck.execute(be, {"x": x_arr})
 assert res.tag == "[sim]" and res.bank_conflicts == 0
 assert np.allclose(out["y"], -x_arr, atol=2e-2)
 ```

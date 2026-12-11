@@ -309,14 +309,20 @@ class CompiledKernel:
     args: dict[str, DramArg]
     dram_used: int
 
-    def run(self, backend: VeltaBackend, **kwargs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def execute(
+        self, backend: VeltaBackend, inputs: dict[str, Any]
+    ) -> tuple[dict[str, np.ndarray], ExecResult]:
+        """Write the inputs, run, and return (outputs by name, ExecResult).
+
+        Each input is an array, a QuantTensor for an arg with fmt, or raw bytes.
+        """
         check_backend_cfg(self.cfg, backend)
         for nm, arg in self.args.items():
             if arg.is_output:
                 continue
-            if nm not in kwargs:
+            if nm not in inputs:
                 raise KeyError(f"Missing kernel argument {nm!r} for {self.name!r}")
-            raw = _arg_bytes(kwargs[nm], arg)
+            raw = _arg_bytes(inputs[nm], arg)
             if len(raw) != arg.nbytes:
                 raise ValueError(
                     f"Kernel arg {nm!r} byte length {len(raw)} != expected {arg.nbytes}"
@@ -329,6 +335,10 @@ class CompiledKernel:
                 raw = backend.read_dram(arg.dram_addr, arg.nbytes)
                 outs[nm] = unpack_array(raw, arg.shape, arg.dtype)
         return outs, res
+
+    def run(self, backend: VeltaBackend, **inputs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
+        """The same as execute(backend, inputs). Kept for existing callers."""
+        return self.execute(backend, inputs)
 
 
 def kernel(
