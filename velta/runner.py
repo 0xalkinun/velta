@@ -294,14 +294,18 @@ def hf_logits(
     """Teacher-forced logits from fp32 Hugging Face transformers, and the mean bits per linear weight.
 
     With fmt, each linear weight takes its value after Velta quantizes it, as in load_model: fmt in the layers and
-    default_head_fmt(fmt, head_fmt) in the untied output head. Needs torch and transformers. Tested on SmolLM-135M.
+    default_head_fmt(fmt, head_fmt) in the untied output head. Needs torch and transformers. Tested on SmolLM-135M
+    and Qwen3.5-0.8B.
     """
     import torch
     from transformers import AutoModelForCausalLM
 
     hf = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=torch.float32, local_files_only=True).eval()
     head = hf.get_output_embeddings()
-    fmts = {m: fmt for m in hf.modules() if isinstance(m, torch.nn.Linear) and m is not head}
+    linears = [(name, m) for name, m in hf.named_modules() if isinstance(m, torch.nn.Linear) and m is not head]
+    # _build_gdn_layer keeps the GatedDeltaNet decay and beta projections in bf16.
+    bf16_names = ("linear_attn.in_proj_a", "linear_attn.in_proj_b")
+    fmts = {m: "bf16" if fmt and name.endswith(bf16_names) else fmt for name, m in linears}
     fmts[head] = None if fmt is None else default_head_fmt(fmt, head_fmt)
     bits = numel = 0
     with torch.no_grad():

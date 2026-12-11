@@ -437,6 +437,25 @@ def test_smollm_accuracy_on_text(fp32_text_logits, fmt, head_fmt, bits, max_ppl_
 
 @pytest.mark.slow
 @pytest.mark.torch
+@pytest.mark.hf(QWEN35)
+def test_qwen35_mx4_accuracy_on_text() -> None:
+    """The same text in Qwen3.5 token ids (tests/accuracy_text_qwen.json), with MX4 layers and an MX8 head."""
+    pytest.importorskip("transformers.models.qwen3_5", reason="this transformers version has no Qwen3.5 support")
+    ids = json.loads((Path(__file__).parent / "accuracy_text_qwen.json").read_text(encoding="utf-8"))["ids"]
+    model_dir = resolve_model_path(QWEN35)
+    ref, _ = hf_logits(model_dir, ids)
+    logits, bits_per_weight = hf_logits(model_dir, ids, "mx4")
+    stats = accuracy_stats(ref, logits, ids)
+    # 5.61, not 5.60: the GatedDeltaNet in_proj_a and in_proj_b stay bf16, as in load_model.
+    assert bits_per_weight == pytest.approx(5.61, abs=0.005)
+    # Bounds sit about 3 points of top-1 below the README values (ppl 11.61 vs 9.88, top-1 80.1%, KL 0.124).
+    assert stats["ppl"] <= 1.22 * accuracy_stats(ref, ref, ids)["ppl"]
+    assert stats["top1"] >= 0.77
+    assert stats["kl"] <= 0.15
+
+
+@pytest.mark.slow
+@pytest.mark.torch
 @pytest.mark.hf(SMOLLM)
 def test_smollm_simulator_matches_transformers_with_the_same_weights() -> None:
     """TileSim against fp32 transformers with Velta's MX8 weights, on the first 64 tokens of the text."""
