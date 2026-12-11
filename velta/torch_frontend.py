@@ -596,9 +596,11 @@ def compile(
 ) -> VeltaModule:
     """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
     ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
-    with warnings.catch_warnings():
+    # Velta compiles inference only, so export without autograd.
+    with warnings.catch_warnings(), torch.no_grad():
         warnings.filterwarnings("ignore", category=FutureWarning, message=".*LeafSpec.*")
-        ep = torch.export.export(model, tuple(x.detach() for x in ex), strict=False).run_decompositions(decomp_table={})
+        ep = torch.export.export(model, tuple(x.detach() for x in ex), strict=False)
+        ep = ep.run_decompositions(decomp_table={})
     ir_g, user_in, state_fqns, user_out = _TorchLowerer(ep, linear_fmt).convert()
     cg = compile_graph(ir_g, cfg=cfg, fmt_overrides=fmt_overrides, dram_base=dram_base)
     be = backend if backend is not None else SimBackend(dram_mb=dram_mb, cfg=cfg)

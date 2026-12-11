@@ -10,9 +10,7 @@ All cycle counts come from `TileSim`. Unless stated otherwise, they use `RTL_EXA
 
 ## 1. PyTorch frontend (`velta.compile`, `torch.compile`)
 
-Needs torch 2.9 or newer (`pip install -e '.[torch]'`). Older versions fail the torch
-tests. Torch 2.4 and 2.5 export attention as an unsupported op. Torch 2.6 to 2.8 fail to
-export the stateful GatedDeltaNet test module (`velta verify --target deltanet`).
+Needs torch 2.9 or newer (`pip install -e '.[torch]'`). Older versions are not supported.
 
 `velta.compile(model, example_inputs, linear_fmt=...)` runs four steps:
 
