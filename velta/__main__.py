@@ -21,8 +21,8 @@ from velta.weights import SafetensorsStore, resolve_model_path
 # Timing configs selectable with `velta run --cfg`. Only RTL_EXACT_CFG is calibrated to RTL.
 RUN_CFGS: dict[str, tuple[str, TileConfig]] = {
     "rtl": ("RTL_EXACT_CFG", RTL_EXACT_CFG),
-    "kintex7": ("KINTEX7_480T_CFG", KINTEX7_480T_CFG),
-    "edge": ("EDGE_LPDDR5X_CFG (hypothetical)", EDGE_LPDDR5X_CFG),
+    "kintex7": ("KINTEX7_480T_CFG (idealized)", KINTEX7_480T_CFG),
+    "edge": ("EDGE_LPDDR5X_CFG (hypothetical, idealized)", EDGE_LPDDR5X_CFG),
 }
 
 
@@ -83,7 +83,8 @@ def _verify_smollm() -> int:
 
 def _verify_torch(target: str) -> int:
     if not _has_torch():
-        print(f"Target {target!r} requires optional PyTorch (`pip install velta[torch]`)", file=sys.stderr)
+        hint = "pip install -e '.[torch]'"
+        print(f"Target {target!r} requires optional PyTorch (`{hint}`)", file=sys.stderr)
         return 2
     import torch, torch.nn as nn, torch.nn.functional as F
     from velta.torch_frontend import compile as vcompile

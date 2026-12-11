@@ -203,8 +203,10 @@ def test_cli_velta_run_cfg_option() -> None:
     assert RUN_CFGS["kintex7"][1] is KINTEX7_480T_CFG
     assert RUN_CFGS["edge"][1] is EDGE_LPDDR5X_CFG
     assert _cfg_label(RTL_EXACT_CFG) == "RTL_EXACT_CFG 250 MHz 3.2 GB/s"
-    assert _cfg_label(KINTEX7_480T_CFG) == "KINTEX7_480T_CFG 200 MHz 12.8 GB/s"
-    assert _cfg_label(EDGE_LPDDR5X_CFG) == "EDGE_LPDDR5X_CFG (hypothetical) 1000 MHz 68 GB/s"
+    assert _cfg_label(KINTEX7_480T_CFG) == "KINTEX7_480T_CFG (idealized) 200 MHz 12.8 GB/s"
+    assert _cfg_label(EDGE_LPDDR5X_CFG) == (
+        "EDGE_LPDDR5X_CFG (hypothetical, idealized) 1000 MHz 68 GB/s"
+    )
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             cli_main(["run", "x", "--cfg", "asic"])
