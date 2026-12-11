@@ -479,4 +479,5 @@ pytest tests/test_mesh.py -k swiglu
 CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14, with NumPy only
 and with CPU PyTorch, and once more from the sdist. CI has no model weights, so it skips the `hf`
 tests. CI also runs `ruff check .` (rules in `pyproject.toml`) and prints the line count
-of each module in `velta/` with `python scripts/sz.py`.
+of each module in `velta/` with `python scripts/sz.py`. It fails if `velta/` has more lines
+than the `MAX_LINE_COUNT` ceiling in `ci.yml`.

@@ -265,7 +265,7 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/helpers.py` | Small helpers shared by the modules above |
 | `velta/csrc/` | `libvelta` C/C++ runtime |
 | `velta/__main__.py` | `velta` command line |
-| `scripts/sz.py` | Prints the line count of each module (CI runs it) |
+| `scripts/sz.py` | Prints the line count of each module; CI fails over a set ceiling |
 
 ## Docs
 
