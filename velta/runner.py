@@ -66,6 +66,8 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
             f"Unsupported model_type {mtype!r} in {model_dir / 'config.json'}. "
             "Velta runs llama (such as SmolLM-135M) and qwen3_5 (Qwen3.5-0.8B)."
         )
+    if cfg.get("attention_bias") or cfg.get("mlp_bias"):
+        raise ValueError(f"{model_dir / 'config.json'}: linear biases are not supported")
     prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     hidden = int(cfg["hidden_size"])
     n_total = int(cfg["num_hidden_layers"])

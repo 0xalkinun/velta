@@ -82,7 +82,7 @@ The cost model is set by the config's `timing` field:
 - **`timing="rtl"` (`RTL_EXACT_CFG`).** Per-instruction formulas fitted to the RTL's
   GEMM and vector units. Cost depends on the op, format, and tile shape. For example, a
   1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56 cycles per 8 BF16
-  values (see below). DMA uses the same bandwidth formula as the other configs. No fit
+  values (see below). DMA uses the same bandwidth formula as `KINTEX7_480T_CFG`. No fit
   error is published. You cannot check the fit with this repo alone.
 - **`timing="ideal"` (`KINTEX7_480T_CFG`).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
   `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the op.
@@ -122,7 +122,7 @@ kintex7 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
   machine. Commercial co-simulation compares every output with the RTL at 0 ULP. You
   cannot run that check with this repo alone. `pytest tests/test_numerics.py` checks
   rules where the RTL differs from IEEE-754.
-- **`numerics="fast"` (the idealized configs).** NumPy float32. `GEMM` is a matrix
+- **`numerics="fast"` (`KINTEX7_480T_CFG`).** NumPy float32. `GEMM` is a matrix
   multiply on dequantized weights and `REDUCE SUM` uses `np.sum`. BLAS sets the summation
   order, so the last bits can differ across machines and from the RTL.
 

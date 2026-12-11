@@ -511,3 +511,12 @@ def test_cosim_bundle_detects_wrong_isa_version(small_bundle: Path) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError):
         verify_cosim_bundle(small_bundle)
+
+
+def test_cosim_bundle_rejects_unknown_config_field(small_bundle: Path) -> None:
+    manifest_path = small_bundle / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tile_cfg"]["dram_pj_per_byte"] = 20.0
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="re-export"):
+        verify_cosim_bundle(small_bundle)

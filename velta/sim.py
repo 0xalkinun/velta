@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -676,6 +676,9 @@ def verify_cosim_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     dram_init = (bdir / "dram_init.bin").read_bytes()
     dram_golden = (bdir / "dram_golden.bin").read_bytes()
     dram_mb = max(4, (len(dram_init) + (1 << 20) - 1) >> 20)
+    unknown = set(manifest["tile_cfg"]) - {f.name for f in fields(TileConfig)}
+    if unknown:
+        raise ValueError(f"bundle written by another velta version (TileConfig has no {sorted(unknown)}); re-export it")
     sim = TileSim(dram_mb=dram_mb, cfg=TileConfig(**manifest["tile_cfg"]))
     sim.dram_write(0, dram_init)
     stats = sim.run(prog_bytes)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -309,7 +311,7 @@ def test_mesh_gather_checks_indices(gather_mesh, idx, exc) -> None:
 # ---------------------------------------------------------------------------
 
 FOUR_BANK_CFG = TileConfig(sram_kb=RTL_EXACT_CFG.sram_kb, sram_banks=4)
-BIG_SRAM_CFG = TileConfig(sram_kb=4096)
+BIG_SRAM_CFG = replace(RTL_EXACT_CFG, sram_kb=4096)
 
 
 @pytest.fixture(scope="module")

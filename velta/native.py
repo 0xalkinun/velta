@@ -195,7 +195,7 @@ class NativeBackend(VeltaBackend):
         self._sim: TileSim | None = None
         self._sim_cb: Any = None
         self._cb_exc: BaseException | None = None
-        self.last_sim_stats = None
+        self._last_sim_stats = None
 
         if kind not in _KIND_MAP:
             raise ValueError(f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')")
@@ -267,7 +267,7 @@ class NativeBackend(VeltaBackend):
             finally:
                 self._sim.dram = bytearray()
                 dram_view.release()
-            self.last_sim_stats = st
+            self._last_sim_stats = st
             res = res_ptr.contents
             res.tag = b"[sim]"
             res.cycles = st.total_cycles
@@ -356,7 +356,7 @@ class NativeBackend(VeltaBackend):
             _raise_for_status(lib, ctx, rc, "velta_execute")
 
         rd_bursts, wr_bursts = int(c_res.axi_rd_bursts), int(c_res.axi_wr_bursts)
-        st = self.last_sim_stats if self.kind == "sim" else None
+        st = self._last_sim_stats if self.kind == "sim" else None
         return ExecResult(
             tag=c_res.tag.decode("utf-8", errors="replace") or self.tag, cycles=int(c_res.cycles),
             insts=int(c_res.insts), overlap_cycles=int(c_res.overlap_cycles),
