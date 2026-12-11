@@ -115,10 +115,9 @@ in NumPy. Tokens pass through the model one at a time, including the prompt. `to
 the clock rate divided by the average simulated cycles per token. `avg DRAM` is the DRAM
 bytes read and written per second of simulated time.
 
-An attention layer has one program per cache length: 16, 32, 64, and so on up to
-`--max-ctx` slots. All of them use the layer's weights and KV cache in the same DRAM.
-Each token runs the shortest one that holds its position, so attention reads only the
-slots up to the position, rounded up to a power of two, or to `--max-ctx`.
+Attention layers run the shortest compiled program that holds the current position,
+rather than all `--max-ctx` slots
+([guide section 4](docs/guide.md#4-llm-runner-veltaload_model-velta-run)).
 
 Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers (linear attention with a
 fixed-size state) and 6 attention layers, so each token runs 25 programs. The download is
@@ -133,14 +132,13 @@ These two are the only models tested.
 
 ### Accuracy
 
-This table is for SmolLM-135M on a 519-token English text, `tests/accuracy_text.json`.
-The text is one genre, and the top-1 match has a standard error of about 1 point for MX8
-and 2 points for MX4. So the table is a regression check, not a general accuracy claim.
 Tool: float32 Hugging Face `transformers` on a CPU, with each linear weight set to the
-value Velta stores after quantizing it. Top-1 match is the share of positions where the
-top token equals the float32 top token. KL is the mean KL divergence from the float32
-next-token distribution, in nats. Bits per weight count the layers and the output head.
-The embedding lookup runs on the host in float32.
+value Velta stores after quantizing it. This table is for SmolLM-135M on a 519-token
+English text (`tests/accuracy_text.json`). The text is one genre, and top-1 match has a
+standard error of about 1 point for MX8 and 2 points for MX4. So this is a regression
+check, not a general accuracy claim. See
+[guide section 4](docs/guide.md#check-accuracy-against-transformers) for the method,
+`TileSim` cross-checks, and how the token-id files are built.
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL |
 | :--- | ---: | ---: | ---: | ---: |
@@ -149,23 +147,10 @@ The embedding lookup runs on the host in float32.
 | MX4 layers, MX8 head (the default for MX4) | 5.09 | 12.94 | 77.1% | 0.2275 |
 | MX4 layers, MX4 head | 4.25 | 18.44 | 52.0% | 0.6394 |
 
-MX4 costs real accuracy. In SmolLM-135M, the output head (49,152 x 576, shared with the
-embedding) is the most sensitive weight. With bf16 layers and an MX4 head, perplexity is
-14.02. That is worse than MX4 in all 30 layers with an MX8 head. (The checkpoint is bf16,
-so bf16 layers lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So with
-`--fmt mx4`, `velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
-(`head_fmt="mx4"`) to quantize the head to MX4 too.
-
-`velta accuracy` needs `pip install -e '.[torch,hf]'`. On Linux, the default torch wheel
-includes CUDA and is several GB. Optional, on Linux, for CPU-only torch:
-
-```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e '.[torch,hf]'
-```
-
-This command prints two lines, float32 and MX4. Use `--fmt mx8`, or add `--head-fmt mx4`,
-for the other rows:
+MX4 costs real accuracy. With `--fmt mx4`, `velta run` and `load_model` keep the output
+head at MX8; pass `--head-fmt mx4` (`head_fmt="mx4"`) to quantize it too. `velta accuracy`
+needs `pip install -e '.[torch,hf]'`. This command prints float32 and MX4 (use `--fmt mx8`
+or add `--head-fmt mx4` for the other rows):
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
@@ -176,30 +161,9 @@ fp32, 519 tokens: perplexity 9.99
 mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | KL 0.2275
 ```
 
-The table comes from `transformers` because it runs the whole text in seconds. `TileSim`
-agrees with it. On the first 64 tokens of the text, with MX8 and `RTL_EXACT_CFG`, the mean
-cosine similarity of the logits is 0.9999, and the top token matches at 64 of 64
-positions. `--check-sim 64` runs those tokens on `TileSim` and adds the `TileSim` line
-below. It takes about 40 seconds on a desktop CPU.
-
-```bash
-velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
-```
-
-```text
-fp32, 519 tokens: perplexity 9.99
-mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | KL 0.0059
-TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 positions
-```
-
-`pytest tests/test_runner.py -k simulator_matches_transformers` checks the same tokens.
-
-This table is for Qwen3.5-0.8B on the same text, as 512 Qwen token ids in
-`tests/accuracy_text_qwen.json`. The tool and the caveats are the same: one genre of
-text, and a top-1 standard error of about 0.6 points for MX8 and 2 points for MX4. The
-output head (248,320 x 1,024, shared with the embedding) holds 34% of the linear weights.
-The GatedDeltaNet layers keep their small `in_proj_a` and `in_proj_b` weights in bf16,
-as `load_model` does. So MX8 comes to 8.26 bits per weight, not 8.25.
+Qwen3.5-0.8B on the same text, as 512 Qwen token ids in `tests/accuracy_text_qwen.json`
+(same tool and caveats; top-1 standard error about 0.6 points for MX8 and 2 points for
+MX4):
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL |
 | :--- | ---: | ---: | ---: | ---: |
@@ -208,19 +172,11 @@ as `load_model` does. So MX8 comes to 8.26 bits per weight, not 8.25.
 | MX4 layers, MX8 head (the default for MX4) | 5.61 | 11.61 | 80.1% | 0.1239 |
 | MX4 layers, MX4 head | 4.26 | 11.97 | 76.2% | 0.1618 |
 
-MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but it still costs accuracy. With MX4 in
-the layers and the head, perplexity rises 21% (SmolLM-135M: 85%). With the default MX8
-head, it rises 18% (SmolLM-135M: 30%). The top token differs from float32 at 20% to 24%
-of positions. Here the head is not the main cost: bf16 layers with an MX4 head give
-perplexity 10.21 (`--fmt bf16 --head-fmt mx4`). The MX8 head lowers perplexity from 11.97
-to 11.61 and raises top-1 match from 76.2% to 80.1%, for 1.35 more bits per weight.
-
-This needs a `transformers` release with Qwen3.5 (tested with 5.27.1).
-The command below prints the MX4 row, then runs the first 16 tokens on `TileSim`. With MX4
-layers, an MX8 head, and `RTL_EXACT_CFG`, the mean cosine similarity of the logits is
-1.0000 to four places, and the top token matches at 16 of 16 positions. MX8 gives the
-same. It takes about 2.5 minutes on a desktop CPU. Without `--check-sim 16`, it takes
-about 20 seconds. Use `--fmt mx8`, or add `--head-fmt mx4`, for the other rows.
+MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but perplexity still rises 21% with MX4
+everywhere (SmolLM-135M: 85%) and 18% with the default MX8 head (SmolLM-135M: 30%). The
+top token differs from float32 at 20% to 24% of positions. Needs a `transformers` release
+with Qwen3.5 (tested with 5.27.1). Use `--fmt mx8` or `--head-fmt mx4` for the other
+rows, or drop `--check-sim 16` to skip the `TileSim` (`RTL_EXACT_CFG`) cross-check:
 
 ```bash
 velta accuracy Qwen/Qwen3.5-0.8B tests/accuracy_text_qwen.json --fmt mx4 --check-sim 16
@@ -232,18 +188,10 @@ mx4 layers, mx8 head, 5.61 bits/weight: perplexity 11.61 | top-1 match 80.1% | K
 TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 positions
 ```
 
-This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers` and an installed
-velta (`pip install -e .`). Given `HuggingFaceTB/SmolLM-135M`, it rebuilds
-`tests/accuracy_text.json` byte for byte.
-
-```bash
-python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
-```
-
 ## Compile a PyTorch module
 
-Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch, see
-[Accuracy](#accuracy).
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch on Linux, see
+[guide section 4](docs/guide.md#check-accuracy-against-transformers).
 
 ```python
 import torch
@@ -274,20 +222,17 @@ runtime.
 
 Tool: `TileSim`, simulated cycles. No numbers here come from silicon or an FPGA.
 Workload: 5 prompt tokens, then 8 generated tokens, batch 1, `--max-ctx 128` (the
-default). All 13 positions fit in the 16-slot attention programs, so `--max-ctx` hardly
-changes the result. For SmolLM-135M MX8 on `RTL_EXACT_CFG`, it gives 16.92 tok/s at
-`--max-ctx 16` and 16.91 at 1024. Longer sequences cost more cycles per token
-([guide](docs/guide.md#4-llm-runner-veltaload_model-velta-run)). Host work is not
-counted: embedding, RoPE and mask setup, moving activations between per-layer programs,
-and argmax.
+default). `--max-ctx` hardly changes short runs, while longer sequences cost more cycles
+per token ([guide section 4](docs/guide.md#4-llm-runner-veltaload_model-velta-run)).
+Host work is not counted: embedding, RoPE and mask setup, moving activations between
+per-layer programs, and argmax.
 
 | Config | Clock | DRAM bandwidth | Timing model | SmolLM-135M MX8 | SmolLM-135M MX4, MX8 head | Qwen3.5-0.8B MX8 | Flag |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
 | `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | compute fitted to the RTL | 16.91 tok/s | 24.28 tok/s | 1.39 tok/s | `--cfg rtl` |
 | `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | idealized | 81.24 tok/s | 112.39 tok/s | 9.67 tok/s | `--cfg kintex7` |
 
-Commands to reproduce the table. Swap `--fmt` and `--cfg` for other cells, and add
-`--max-ctx 16` or `--max-ctx 1024` for the context numbers:
+Commands to reproduce the table (swap `--fmt` and `--cfg` for other cells):
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 \
