@@ -1,7 +1,7 @@
 """Unified host runtime for Velta with pluggable execution backends.
 
 Supports three drop-in backends behind one minimal interface:
-  - SimBackend          : cycle-accurate Python TileSim [sim]
+  - SimBackend          : cycle-level Python TileSim [sim]
   - VerilatorAXIBackend : Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*]
   - FPGAMmioBackend     : Linux mmap AXI4-Lite + DDR4/HBM driver via C++17 libvelta [fpga]
 """
@@ -115,7 +115,7 @@ class VeltaBackend:
 
 
 class SimBackend(VeltaBackend):
-    """Cycle-accurate Python TileSim backend [sim]."""
+    """Python TileSim backend with cycle-level timing [sim]."""
 
     def __init__(self, dram_mb: int = 256, cfg: TileConfig = RTL_EXACT_CFG):
         if dram_mb <= 0:
@@ -243,10 +243,11 @@ class VerilatorAXIBackend(_NativeWrapper):
 
 
 class FPGAMmioBackend(_NativeWrapper):
-    """Production Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
+    """Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
 
-    Works out-of-the-box with Zynq/Kria UIO (`/dev/uio0`) + reserved DDR4 buffer or
-    PCIe XDMA BAR (`/dev/xdma0_user`), plus mmap-backed files for host unit tests.
+    Maps the registers and DRAM of a Zynq/Kria UIO device (`/dev/uio0`) with a reserved
+    DDR4 buffer, a PCIe XDMA BAR (`/dev/xdma0_user`), or plain files. Needs the
+    commercial bitstream on a board.
     """
 
     def __init__(

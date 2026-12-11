@@ -183,7 +183,7 @@ for _nm, _sop in (("exp2", SfuOp.EXP2), ("recip", SfuOp.RECIP), ("rsqrt", SfuOp.
 
 @dataclass
 class CompiledKernel:
-    """Compiled @velta.kernel with static 0-bank-conflict proof and runner."""
+    """Compiled @velta.kernel with its static bank-conflict check result and a runner."""
 
     name: str
     cfg: TileConfig

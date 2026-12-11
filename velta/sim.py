@@ -1,4 +1,9 @@
-"""Bit-exact functional + cycle-accurate simulator for Velta's 8-opcode ISA."""
+"""TileSim: a functional and cycle-level simulator for Velta's 8-opcode ISA.
+
+Compute timing uses formulas fitted to the commercial RTL for RTL_EXACT_CFG and an
+idealized model for the other configs. Numerics come from NumPy, so they are close to
+the RTL but not bit-exact.
+"""
 
 from __future__ import annotations
 
@@ -173,7 +178,11 @@ def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bo
 
 
 class TileSim:
-    """Single-tile Velta bit-exact functional + cycle-accurate simulator."""
+    """One simulated Velta tile.
+
+    Each instruction's data effect happens when it issues. Cycles are counted per engine
+    (DMA, MAC, vector) with the timing model in `cfg.timing`.
+    """
 
     def __init__(self, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG):
         if dram_mb < 0:

@@ -25,7 +25,7 @@ __version__ = "0.2.0"
 
 
 def compile(*args: Any, **kwargs: Any) -> Any:
-    """Export and compile a PyTorch nn.Module into a deterministic VeltaModule."""
+    """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
     from velta.torch_frontend import compile as _compile
     return _compile(*args, **kwargs)
 

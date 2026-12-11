@@ -1,4 +1,4 @@
-"""Velta deterministic 3-pass compiler + static 0-bank-conflict proof."""
+"""Velta 3-pass compiler and a static check for DMA versus compute SRAM bank conflicts."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def _pack_inputs(
     return packed
 
 
-# --- Static 0-Bank-Conflict Verifier ---
+# --- Static bank-conflict check ---
 
 @dataclass(frozen=True)
 class BankProof:
@@ -127,7 +127,12 @@ def _inst_sram_ranges(inst: Inst) -> tuple[str, list[tuple[int, int]]]:
 
 
 def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG) -> BankProof:
-    """Statically prove 0 SRAM bank conflicts, valid control flow, and in-bounds accesses."""
+    """Check a program statically for SRAM bank conflicts, OOB accesses, and a missing HALT.
+
+    A conflict is a DMA and a compute instruction that may use the same SRAM bank between
+    WAITs. Two DMAs are not checked against each other, and LOOP bodies are walked at
+    most twice.
+    """
     insts = decode_program(program) if isinstance(program, (bytes, bytearray, memoryview)) else list(program)
     if not insts:
         return BankProof(False, 0, 0, 0, 0, "Empty program (missing HALT)")
@@ -1186,7 +1191,7 @@ class CompiledGraph:
 def compile_graph(
     graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None, *, dram_base: int = 0
 ) -> CompiledGraph:
-    """Compile an IRGraph through Pass 1 (quantize), Pass 2 (Belady SRAM), Pass 3 (lower + bank proof)."""
+    """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check."""
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
     plan = pass_allocate_sram(qg, cfg, dram_base=dram_base)
     low = _Lowerer(plan)

@@ -181,7 +181,7 @@ def _run_model(ns: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="velta", description="Velta deterministic AI accelerator CLI")
+    ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
     sub = ap.add_subparsers(dest="cmd")
     vp = sub.add_parser("verify", help="Compile and verify a target workload on TileSim")

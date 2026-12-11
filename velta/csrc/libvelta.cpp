@@ -1,4 +1,4 @@
-/* Velta production C++17 host runtime (libvelta).
+/* Velta C++17 host runtime (libvelta).
  *
  * Implements the C ABI declared in velta.h with zero third-party dependencies.
  */

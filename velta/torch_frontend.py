@@ -461,7 +461,7 @@ class _TorchLowerer:
 
 
 class VeltaModule:
-    """Compiled PyTorch module executing deterministically on a VeltaBackend."""
+    """Compiled PyTorch module that runs on a VeltaBackend."""
 
     def __init__(self, module: nn.Module, ir_graph: IRGraph, compiled: CompiledGraph, backend: VeltaBackend, user_inputs: list[tuple[str, torch.dtype]], user_outputs: list[str], out_spec: Any, state_fqns: dict[str, str]) -> None:
         self.module, self.ir_graph, self.compiled, self.backend = module, ir_graph, compiled, backend
@@ -497,7 +497,7 @@ def compile(
     model: nn.Module, example_inputs: torch.Tensor | Sequence[torch.Tensor], *, cfg: TileConfig = RTL_EXACT_CFG,
     linear_fmt: str = "mx8", fmt_overrides: dict[str, str] | None = None, backend: VeltaBackend | None = None, dram_mb: int = 64, dram_base: int = 0,
 ) -> VeltaModule:
-    """Export and compile a PyTorch nn.Module into a deterministic VeltaModule."""
+    """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
     ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning, message=".*LeafSpec.*")

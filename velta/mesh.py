@@ -78,7 +78,11 @@ class CompiledMesh:
 
 
 class SimMeshBackend:
-    """Cycle-accurate N-tile Python mesh + 0-ULP Ring NoC AllReduce backend [sim-mesh-*]."""
+    """N-tile Python mesh backend [sim-mesh-*]: one TileSim per tile.
+
+    The all-reduce sums tiles in FP32 with NumPy and rounds to BF16. Its modeled cost goes
+    into `noc_cycles`, not `cycles`.
+    """
     def __init__(self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG) -> None:
         if not _is_int(n_tiles) or n_tiles not in (1, 2, 4) or not _is_int(dram_mb) or dram_mb <= 0: raise ValueError(f"Invalid SimMeshBackend({n_tiles!r}, {dram_mb!r})")
         self.n_tiles, self.cfg, self.tag = n_tiles, cfg, ("[sim]" if n_tiles == 1 else f"[sim-mesh-{n_tiles}x]")
