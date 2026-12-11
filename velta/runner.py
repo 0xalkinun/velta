@@ -334,7 +334,7 @@ def accuracy_stats(ref: np.ndarray, logits: np.ndarray, ids: Sequence[int]) -> d
     return {"ppl": float(np.exp(nll)), "top1": float((ref.argmax(-1) == logits.argmax(-1)).mean()), "kl": float(kl)}
 
 
-def _agg_exec(results: list[ExecResult], cfg: TileConfig) -> ExecResult:
+def _agg_exec(results: list[ExecResult]) -> ExecResult:
     """One ExecResult for a token: counts add up, rates are cycle-weighted means."""
     cycles = sum(r.cycles for r in results)
     eff_bw = (sum(r.eff_dram_bw_gbs * r.cycles for r in results) / cycles) if cycles else 0.0
@@ -344,12 +344,8 @@ def _agg_exec(results: list[ExecResult], cfg: TileConfig) -> ExecResult:
     wr_beats = sum(r.axi_wr_avg_beats * r.axi_wr_bursts for r in results)
     return ExecResult(
         tag=results[0].tag if results else "", cycles=cycles, insts=sum(r.insts for r in results),
-        dma_cycles=sum(r.dma_cycles for r in results), overlap_cycles=sum(r.overlap_cycles for r in results),
-        bank_conflicts=sum(r.bank_conflicts for r in results), eff_dram_bw_gbs=eff_bw,
-        dram_bw_util_pct=(100.0 * eff_bw / cfg.dram_bw_gbs) if cfg.dram_bw_gbs else 0.0,
-        energy_mj=sum(r.energy_mj for r in results), axi_bursts=rd_bursts,
-        axi_avg_beats=(rd_beats / rd_bursts) if rd_bursts else 0.0, mac_cycles=sum(r.mac_cycles for r in results),
-        vec_cycles=sum(r.vec_cycles for r in results), icache_misses=sum(r.icache_misses for r in results),
+        overlap_cycles=sum(r.overlap_cycles for r in results), bank_conflicts=sum(r.bank_conflicts for r in results),
+        eff_dram_bw_gbs=eff_bw, axi_bursts=rd_bursts, axi_avg_beats=(rd_beats / rd_bursts) if rd_bursts else 0.0,
         axi_wr_bursts=wr_bursts, axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
     )
 
@@ -438,7 +434,7 @@ class VeltaModel:
         else:
             out_arr = x.reshape(-1)
         self.pos += 1
-        return out_arr, _agg_exec(results, self.cfg)
+        return out_arr, _agg_exec(results)
 
     def generate(
         self, prompt_ids: Sequence[int], max_new_tokens: int = 8, *, stop_on_eos: bool = True

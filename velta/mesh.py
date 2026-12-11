@@ -194,27 +194,19 @@ class SimMeshBackend:
             for nm, raw in packed.items():
                 for addr in cm.input_addrs[nm][t]:
                     tile.dram_write(addr, raw)
-        cycles = noc = insts = dma = mac = vec = overlap = conflicts = 0
-        energy = 0.0
+        cycles = noc = insts = overlap = conflicts = 0
         for st in cm.stages:
             stats = [tile.run(st.programs[t]) for t, tile in enumerate(self.tiles)]
             # Tiles run side by side: time is the slowest tile's, counts add up.
             cycles += max(s.total_cycles for s in stats)
-            dma += max(s.dma_busy_cycles for s in stats)
-            mac += max(s.mac_busy_cycles for s in stats)
-            vec += max(s.vec_busy_cycles for s in stats)
             insts += sum(s.insts_executed for s in stats)
             overlap += sum(s.overlap_cycles for s in stats)
             conflicts += sum(s.bank_conflicts for s in stats)
-            energy += sum(s.energy_mj for s in stats)
             if st.noc_enable:
                 self._all_reduce(st)
                 noc += 1 if st.vec_len == 0 else st.vec_len * (4 * self.n_tiles - 1) + 1
         outs = cm._unpack_outputs(lambda t, a, n: self.tiles[t].dram_read(a, n))
-        res = ExecResult(
-            self.tag, cycles, insts, dma_cycles=dma, overlap_cycles=overlap, bank_conflicts=conflicts, energy_mj=energy,
-            mac_cycles=mac, vec_cycles=vec, noc_cycles=noc,
-        )
+        res = ExecResult(self.tag, cycles, insts, overlap_cycles=overlap, bank_conflicts=conflicts, noc_cycles=noc)
         return outs, res
 
     def _all_reduce(self, st: MeshStage) -> None:

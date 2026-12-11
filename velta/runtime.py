@@ -84,17 +84,11 @@ class ExecResult:
     tag: str
     cycles: int
     insts: int
-    dma_cycles: int = 0
     overlap_cycles: int = 0
     bank_conflicts: int = 0
     eff_dram_bw_gbs: float = 0.0
-    dram_bw_util_pct: float = 0.0
-    energy_mj: float = 0.0
     axi_bursts: int = 0
     axi_avg_beats: float = 0.0
-    mac_cycles: int = 0
-    vec_cycles: int = 0
-    icache_misses: int = 0
     axi_wr_bursts: int = 0
     axi_wr_avg_beats: float = 0.0
     noc_cycles: int = 0
@@ -168,10 +162,8 @@ class SimBackend(VeltaBackend):
         st = self.sim.run(program)
         self.last_sim_stats = st
         return ExecResult(
-            tag=self.tag, cycles=st.total_cycles, insts=st.insts_executed, dma_cycles=st.dma_busy_cycles,
-            overlap_cycles=st.overlap_cycles, bank_conflicts=st.bank_conflicts, eff_dram_bw_gbs=st.eff_dram_bw_gbs,
-            dram_bw_util_pct=st.dram_bw_util_pct, energy_mj=st.energy_mj, mac_cycles=st.mac_busy_cycles,
-            vec_cycles=st.vec_busy_cycles,
+            tag=self.tag, cycles=st.total_cycles, insts=st.insts_executed, overlap_cycles=st.overlap_cycles,
+            bank_conflicts=st.bank_conflicts, eff_dram_bw_gbs=st.eff_dram_bw_gbs,
         )
 
 

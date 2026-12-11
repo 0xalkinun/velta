@@ -78,13 +78,6 @@ def test_zero_byte_dma_costs_nothing(sim: TileSim) -> None:
     assert stats.total_dram_bytes == 0
 
 
-def test_gather_energy_counts_index_bytes(sim: TileSim) -> None:
-    sim.sram[0:16] = np.array([0, 1, 2, 3], dtype="<u4").tobytes()
-    stats = sim.run([dma_gather(0x100, 0x0, 4, 16, 0x0), halt()])
-    expected_pj = 64 * sim.cfg.dram_pj_per_byte + (64 + 16) * sim.cfg.sram_pj_per_byte
-    assert abs(stats.energy_pj - expected_pj) < 1e-6
-
-
 # ---------------------------------------------------------------------------
 # GEMM
 # ---------------------------------------------------------------------------

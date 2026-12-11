@@ -53,10 +53,6 @@ class TileConfig:
     vec_pipe_lat: int = 4
     sram_kb: int = 1024
     sram_banks: int = 8
-    dram_pj_per_byte: float = 120.0
-    sram_pj_per_byte: float = 1.5
-    mac_pj_per_op: float = 0.25
-    vec_pj_per_op: float = 0.8
     timing: Literal["rtl", "ideal"] = "rtl"
     numerics: Literal["rtl", "fast"] = "rtl"
 
@@ -86,7 +82,7 @@ KINTEX7_480T_CFG = TileConfig(
 # Hypothetical: a 1 GHz chip with LPDDR5X memory. No RTL or silicon implements it.
 EDGE_LPDDR5X_CFG = TileConfig(
     name="Velta-Edge-LPDDR5X", clock_ghz=1.0, dram_bw_gbs=68.0, dram_gather_row_cyc=12,
-    vec_lanes=32, sram_kb=4096, dram_pj_per_byte=40.0, timing="ideal", numerics="fast",
+    vec_lanes=32, sram_kb=4096, timing="ideal", numerics="fast",
 )
 
 # Constants for timing="rtl". All of them are fitted to cycle counts of the commercial
@@ -139,17 +135,10 @@ class SimStats:
     dma_busy_cycles: int = 0
     mac_busy_cycles: int = 0
     vec_busy_cycles: int = 0
-    wait_dma_cycles: int = 0
-    wait_comp_cycles: int = 0
     overlap_cycles: int = 0
     bank_conflicts: int = 0
     bank_conflict_stall_cycles: int = 0
-    energy_pj: float = 0.0
     cfg: TileConfig = field(default_factory=TileConfig)
-
-    @property
-    def time_ms(self) -> float:
-        return self.total_cycles / (self.cfg.clock_ghz * 1e6) if self.cfg.clock_ghz > 0 else 0.0
 
     @property
     def total_dram_bytes(self) -> int:
@@ -160,22 +149,6 @@ class SimStats:
         if self.total_cycles <= 0:
             return 0.0
         return (self.total_dram_bytes / self.total_cycles) * self.cfg.clock_ghz
-
-    @property
-    def dram_bw_util_pct(self) -> float:
-        if self.cfg.dram_bw_gbs <= 0:
-            return 0.0
-        return 100.0 * self.eff_dram_bw_gbs / self.cfg.dram_bw_gbs
-
-    @property
-    def mac_util_pct(self) -> float:
-        if self.total_cycles <= 0:
-            return 0.0
-        return 100.0 * self.mac_ops / (self.total_cycles * self.cfg.macs_per_cycle)
-
-    @property
-    def energy_mj(self) -> float:
-        return self.energy_pj / 1e9
 
 
 def _check_bounds(buf_len: int, addr: int, nbytes: int, name: str) -> None:
@@ -226,7 +199,6 @@ class TileSim:
         self._dma_bus_free = 0  # cycle at which the DRAM bus is free
         self._mac_free = 0
         self._vec_free = 0
-        self._sram_bytes_moved = 0
         self._dma_slot_done = [0, 0, 0, 0]
         # Transfers and compute that may still overlap later work:
         # DMA (start, end, slot, bank mask, trace index), compute (start, end, bank mask).
@@ -394,12 +366,6 @@ class TileSim:
             self._trace = None
         engines_done = (self._dma_bus_free, self._mac_free, self._vec_free)
         self.stats.total_cycles = max(self._issue_cyc, *engines_done)
-        self.stats.energy_pj = (
-            self.stats.total_dram_bytes * self.cfg.dram_pj_per_byte
-            + self._sram_bytes_moved * self.cfg.sram_pj_per_byte
-            + self.stats.mac_ops * self.cfg.mac_pj_per_op
-            + self.stats.vec_ops * self.cfg.vec_pj_per_op
-        )
         return self.stats
 
     def _schedule_dma(self, slot: int, nbytes: int, sram_ranges: list[tuple[int, int]], extra_cyc: int = 0) -> None:
@@ -411,7 +377,6 @@ class TileSim:
         transfer = math.ceil(nbytes / self.cfg.dram_bytes_per_cyc)
         dur = self.cfg.dram_startup_cyc + extra_cyc + transfer
         self.stats.dma_busy_cycles += dur
-        self._sram_bytes_moved += sum(sz for _, sz in sram_ranges)
         dma_mask = self._bank_mask(sram_ranges)
         end, conflicts = self._account_dma_vs_comp(start, start + dur, dma_mask)
         self._dma_bus_free = self._dma_slot_done[slot] = end
@@ -434,15 +399,13 @@ class TileSim:
             self._vec_free = end
             self.stats.vec_busy_cycles += dur
             self.stats.vec_ops += ops
-        sram_bytes = sum(sz for _, sz in sram_ranges)
-        self._sram_bytes_moved += sram_bytes
         comp_mask = self._bank_mask(sram_ranges)
         conflicts = self._account_comp_vs_dma(start, end, comp_mask)
         self._comp_windows.append((start, end, comp_mask))
         if self._trace is not None:
             flops = 2 * ops if engine == "MAC" else ops
             self._trace.append(TraceEvent(
-                self._cur_pc, self._cur_op, engine, start, end, bytes_moved=sram_bytes,
+                self._cur_pc, self._cur_op, engine, start, end, bytes_moved=sum(sz for _, sz in sram_ranges),
                 flops=flops, bank_mask=comp_mask, conflicts=conflicts,
             ))
 
@@ -669,13 +632,9 @@ class TileSim:
         if inst.flags & WaitFlag.WAIT_DMA:
             mask = inst.slot if inst.slot else 0xF
             done = [self._dma_slot_done[s] for s in range(4) if mask & (1 << s)]
-            target = max([self._issue_cyc] + done)
-            self.stats.wait_dma_cycles += target - self._issue_cyc
-            self._issue_cyc = target
+            self._issue_cyc = max([self._issue_cyc] + done)
         if inst.flags & WaitFlag.WAIT_COMP:
-            target = max(self._issue_cyc, self._mac_free, self._vec_free)
-            self.stats.wait_comp_cycles += target - self._issue_cyc
-            self._issue_cyc = target
+            self._issue_cyc = max(self._issue_cyc, self._mac_free, self._vec_free)
         if self._trace is not None and self._issue_cyc > w_start:
             event = TraceEvent(self._cur_pc, self._cur_op, "WAIT", w_start, self._issue_cyc)
             self._trace.append(event)
@@ -709,12 +668,10 @@ def export_cosim_bundle(
             "dma_bytes_read": stats.dma_bytes_read,
             "dma_bytes_written": stats.dma_bytes_written,
             "eff_dram_bw_gbs": round(stats.eff_dram_bw_gbs, 3),
-            "dram_bw_util_pct": round(stats.dram_bw_util_pct, 3),
             "overlap_cycles": stats.overlap_cycles,
             "bank_conflicts": stats.bank_conflicts,
             "mac_ops": stats.mac_ops,
             "vec_ops": stats.vec_ops,
-            "energy_mj": round(stats.energy_mj, 6),
         },
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

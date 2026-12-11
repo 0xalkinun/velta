@@ -272,9 +272,6 @@ class NativeBackend(VeltaBackend):
             res.tag = b"[sim]"
             res.cycles = st.total_cycles
             res.insts = st.insts_executed
-            res.dma_cycles = st.dma_busy_cycles
-            res.mac_cycles = st.mac_busy_cycles
-            res.vec_cycles = st.vec_busy_cycles
             res.overlap_cycles = st.overlap_cycles
             res.bank_conflicts = st.bank_conflicts
             return _VELTA_OK
@@ -362,11 +359,9 @@ class NativeBackend(VeltaBackend):
         st = self.last_sim_stats if self.kind == "sim" else None
         return ExecResult(
             tag=c_res.tag.decode("utf-8", errors="replace") or self.tag, cycles=int(c_res.cycles),
-            insts=int(c_res.insts), dma_cycles=int(c_res.dma_cycles), overlap_cycles=int(c_res.overlap_cycles),
+            insts=int(c_res.insts), overlap_cycles=int(c_res.overlap_cycles),
             bank_conflicts=int(c_res.bank_conflicts), eff_dram_bw_gbs=st.eff_dram_bw_gbs if st is not None else 0.0,
-            dram_bw_util_pct=st.dram_bw_util_pct if st is not None else 0.0,
-            energy_mj=st.energy_mj if st is not None else 0.0, axi_bursts=rd_bursts,
-            axi_avg_beats=(c_res.axi_rd_beats / rd_bursts) if rd_bursts else 0.0, mac_cycles=int(c_res.mac_cycles),
-            vec_cycles=int(c_res.vec_cycles), icache_misses=int(c_res.icache_misses), axi_wr_bursts=wr_bursts,
+            axi_bursts=rd_bursts, axi_avg_beats=(c_res.axi_rd_beats / rd_bursts) if rd_bursts else 0.0,
+            axi_wr_bursts=wr_bursts,
             axi_wr_avg_beats=(c_res.axi_wr_beats / wr_bursts) if wr_bursts else 0.0,
         )

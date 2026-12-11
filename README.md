@@ -339,8 +339,6 @@ How to read this table:
   and Stegun 7.1.26 polynomial.
 - **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
   all-reduce cost in `noc_cycles`, not in `cycles`.
-- **Energy figures are placeholders.** `energy_mj` uses per-byte and per-op constants
-  not calibrated to any hardware.
 
 ## Tests
 

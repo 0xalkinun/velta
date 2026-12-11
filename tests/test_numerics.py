@@ -140,5 +140,5 @@ def test_numerics_do_not_change_cycles() -> None:
             sim.sram_write_bf16(0, a)
             sim.sram[0x1000 : 0x1000 + len(w)] = w
             st = sim.run(prog)
-            counts.add((st.total_cycles, st.mac_busy_cycles, st.vec_busy_cycles, st.energy_pj))
+            counts.add((st.total_cycles, st.mac_busy_cycles, st.vec_busy_cycles))
         assert len(counts) == 1
