@@ -40,10 +40,7 @@ def test_dma_load_bit_layout() -> None:
 def test_gemm_bit_layout() -> None:
     # Format A.
     flags = GemmFlag.ACCUMULATE | GemmFlag.OUT_FP32 | GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32
-    inst = gemm(
-        dst=0x112233, src0=0x445566, src1=0x778899, m=0xABCD, n=0x123, k=0x456,
-        fmt=GemmFmt.BF16, flags=flags,
-    )
+    inst = gemm(dst=0x112233, src0=0x445566, src1=0x778899, m=0xABCD, n=0x123, k=0x456, fmt=GemmFmt.BF16, flags=flags)
     word = int.from_bytes(inst.encode(), "little")
     assert _bits(word, 0, 4) == Op.GEMM
     assert _bits(word, 4, 4) == 0xF
@@ -80,22 +77,13 @@ def test_every_opcode_and_subop_round_trips() -> None:
         insts.append(gemm(0x1000, 0x2000, 0x3000, 4, 32, 64, fmt=fmt, flags=GemmFlag.OUT_FP32))
     for op in AluOp:
         for bcast in Bcast:
-            insts.append(
-                alu(op, 0x100, 0x200, 0x300, rows=4, cols=8, bcast=bcast, flags=VecFlag.OUT_FP32)
-            )
+            insts.append(alu(op, 0x100, 0x200, 0x300, rows=4, cols=8, bcast=bcast, flags=VecFlag.OUT_FP32))
     for op in SfuOp:
         sfu_flags = VecFlag.SRC0_FP32 | VecFlag.OUT_FP32
         insts.append(sfu(op, 0x100, 0x200, rows=2, cols=16, flags=sfu_flags))
     for op in ReduceOp:
         insts.append(reduce(op, 0x100, 0x200, rows=3, cols=32, flags=VecFlag.OUT_FP32))
-    insts += [
-        wait_dma(0),
-        wait_dma(0b1010),
-        wait_comp(),
-        wait_all(0b0101),
-        loop(target_pc=2, count=10),
-        halt(),
-    ]
+    insts += [wait_dma(0), wait_dma(0b1010), wait_comp(), wait_all(0b0101), loop(target_pc=2, count=10), halt()]
     blob = encode_program(insts)
     assert len(blob) == len(insts) * INST_BYTES
     assert decode_program(blob) == insts
@@ -162,10 +150,7 @@ def test_encode_rejects_invalid_fields(make_inst) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    [
-        pytest.param(b"\x08" + b"\x00" * 15, id="unknown-opcode"),
-        pytest.param(b"\x00" * 15, id="short-instruction"),
-    ],
+    [pytest.param(b"\x08" + b"\x00" * 15, id="unknown-opcode"), pytest.param(b"\x00" * 15, id="short-instruction")],
 )
 def test_decode_rejects_malformed_instruction(raw: bytes) -> None:
     with pytest.raises(ValueError):

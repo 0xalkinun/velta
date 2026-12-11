@@ -11,9 +11,7 @@ import numpy as np
 from velta.helpers import check_shape
 from velta.quant import FORMATS
 
-CANONICAL_OPS = (
-    "linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat",
-)
+CANONICAL_OPS = ("linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat")
 DTYPES = ("bf16", "fp32", "u32")
 FLOAT_DTYPES = ("bf16", "fp32")
 ROLES = ("input", "weight", "state", "const", "act")
@@ -58,8 +56,7 @@ class TensorSpec:
         bad_fmt = self.fmt is not None and self.fmt not in FORMATS
         if self.dtype not in DTYPES or self.role not in ROLES or bad_fmt:
             raise ValueError(
-                f"Invalid TensorSpec({self.name!r}, dtype={self.dtype!r}, role={self.role!r}, "
-                f"fmt={self.fmt!r})"
+                f"Invalid TensorSpec({self.name!r}, dtype={self.dtype!r}, role={self.role!r}, fmt={self.fmt!r})"
             )
 
     @property
@@ -135,8 +132,7 @@ class IRGraph:
         return out
 
     def _store_data(
-        self, name: str, data: Any, role: str, dtype: str, store: dict[str, np.ndarray],
-        fmt: str | None = None,
+        self, name: str, data: Any, role: str, dtype: str, store: dict[str, np.ndarray], fmt: str | None = None
     ) -> str:
         arr = np.ascontiguousarray(data, dtype=np.uint32 if dtype == "u32" else np.float32)
         arr = arr.reshape(1) if arr.ndim == 0 else arr
@@ -225,14 +221,11 @@ class IRGraph:
         if bias is None:
             return out
         if self.spec(bias).shape not in ((ws.shape[0],), (1, ws.shape[0])):
-            raise ValueError(
-                f"linear bias shape {self.spec(bias).shape} incompatible with N={ws.shape[0]}"
-            )
+            raise ValueError(f"linear bias shape {self.spec(bias).shape} incompatible with N={ws.shape[0]}")
         return self.alu("add", out, bias, out_dtype=out_dtype, name=name)
 
     def gemm(
-        self, a: str, b: str, *, transpose_b: bool = False, out_dtype: str = "bf16",
-        name: str | None = None,
+        self, a: str, b: str, *, transpose_b: bool = False, out_dtype: str = "bf16", name: str | None = None
     ) -> str:
         """a @ b, or a @ b.T with transpose_b. Leading dims broadcast as batch dims."""
         _check_float_dt(out_dtype, "gemm")
@@ -245,9 +238,7 @@ class IRGraph:
         else:
             k2, n = sb.shape[-2], sb.shape[-1]
         if k != k2:
-            raise ValueError(
-                f"gemm K mismatch: a={sa.shape}, b={sb.shape}, transpose_b={transpose_b}"
-            )
+            raise ValueError(f"gemm K mismatch: a={sa.shape}, b={sb.shape}, transpose_b={transpose_b}")
         batch: tuple[int, ...] = ()
         if sa.ndim > 2 or sb.ndim > 2:
             batch = _broadcast_shapes(sa.shape[:-2], sb.shape[:-2])
@@ -255,8 +246,7 @@ class IRGraph:
         return self._emit("gemm", (a, b), (*batch, m, n), out_dtype, attrs, name, "gemm")
 
     def alu(
-        self, op: str, x: str, y: str | None = None, *, out_dtype: str | None = None,
-        name: str | None = None,
+        self, op: str, x: str, y: str | None = None, *, out_dtype: str | None = None, name: str | None = None
     ) -> str:
         """An elementwise op: neg, abs, copy, or cast on x, or add, sub, mul, max, or min of
         x and y with broadcasting. The output is fp32 if an input is, unless out_dtype says."""
@@ -292,10 +282,8 @@ class IRGraph:
         if op not in REDUCE_OPS or sx.dtype == "u32" or not (0 <= ax < sx.ndim):
             raise ValueError(f"Invalid reduce({op!r}, axis={axis}) on {sx}")
         dt = _check_float_dt(out_dtype or sx.dtype, f"reduce({op!r})")
-        if keepdim:
-            shape = (*sx.shape[:ax], 1, *sx.shape[ax + 1 :])
-        else:
-            shape = (*sx.shape[:ax], *sx.shape[ax + 1 :]) or (1,)
+        kept = (1,) if keepdim else ()
+        shape = (*sx.shape[:ax], *kept, *sx.shape[ax + 1 :]) or (1,)
         attrs = {"op": op, "axis": ax, "keepdim": bool(keepdim)}
         return self._emit("reduce", (x,), shape, dt, attrs, name, f"red_{op}")
 
@@ -323,9 +311,7 @@ class IRGraph:
             raise ValueError(f"view numel mismatch: {sx.shape} vs {out_shape}")
         return self._emit("view", (x,), out_shape, sx.dtype, {"shape": out_shape}, name, "view")
 
-    def slice(
-        self, x: str, axis: int, start: int, end: int, *, step: int = 1, name: str | None = None
-    ) -> str:
+    def slice(self, x: str, axis: int, start: int, end: int, *, step: int = 1, name: str | None = None) -> str:
         """x[start:end:step] along `axis`, with Python's clamping of start and end."""
         sx = self.spec(x)
         ax = _axis(axis, sx.ndim)
@@ -352,9 +338,7 @@ class IRGraph:
         shape = tuple(sx.shape[d] for d in perm)
         return self._emit("permute", (x,), shape, sx.dtype, {"dims": perm}, name, "perm")
 
-    def cat(
-        self, tensors: list[str] | tuple[str, ...], *, axis: int = -1, name: str | None = None
-    ) -> str:
+    def cat(self, tensors: list[str] | tuple[str, ...], *, axis: int = -1, name: str | None = None) -> str:
         if not tensors:
             raise ValueError("cat requires at least one tensor")
         specs = [self.spec(t) for t in tensors]
@@ -430,10 +414,7 @@ class IRGraph:
         one_plus_t = self.alu("add", t, self.scalar(1.0, "fp32"), out_dtype="fp32")
         return self.alu("mul", half_x, one_plus_t, out_dtype=out_dtype or self.spec(x).dtype)
 
-    def rmsnorm(
-        self, x: str, weight: str | None = None, *, eps: float = 1e-5,
-        out_dtype: str | None = None,
-    ) -> str:
+    def rmsnorm(self, x: str, weight: str | None = None, *, eps: float = 1e-5, out_dtype: str | None = None) -> str:
         """x / sqrt(mean(x^2) + eps), times weight, over the last dim."""
         sx = self.spec(x)
         dt = out_dtype or sx.dtype
@@ -492,8 +473,7 @@ class IRGraph:
         return self.cat([first, second], axis=-1)
 
     def swiglu(
-        self, x: str, w_gate: str, w_up: str, w_down: str, *, fmt: str | None = None,
-        out_dtype: str = "bf16",
+        self, x: str, w_gate: str, w_up: str, w_down: str, *, fmt: str | None = None, out_dtype: str = "bf16"
     ) -> str:
         """(silu(x @ w_gate.T) * (x @ w_up.T)) @ w_down.T."""
         gate = self.linear(x, w_gate, fmt=fmt, out_dtype="bf16")
@@ -512,10 +492,7 @@ class IRGraph:
         """
         sq, sk, sv = self.spec(q), self.spec(k), self.spec(v)
         if sq.ndim < 3 or sk.ndim != sq.ndim or sv.ndim != sq.ndim:
-            raise ValueError(
-                f"sdpa requires >= 3D q/k/v with matching rank, got {sq.shape}, {sk.shape}, "
-                f"{sv.shape}"
-            )
+            raise ValueError(f"sdpa requires >= 3D q/k/v with matching rank, got {sq.shape}, {sk.shape}, {sv.shape}")
         hq, sq_len, hd = sq.shape[-3], sq.shape[-2], sq.shape[-1]
         hkv, sk_len = sk.shape[-3], sk.shape[-2]
         if hq != hkv:
@@ -546,9 +523,8 @@ class IRGraph:
         return self.view(self.cat([grouped] * rep, axis=-3), (*lead, h * rep, s, d))
 
     def conv2d(
-        self, x: str, w_data: np.ndarray, bias: str | None = None, *,
-        stride: tuple[int, int] = (1, 1), padding: tuple[int, int] = (0, 0),
-        dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str = "bf16",
+        self, x: str, w_data: np.ndarray, bias: str | None = None, *, stride: tuple[int, int] = (1, 1),
+        padding: tuple[int, int] = (0, 0), dilation: tuple[int, int] = (1, 1), groups: int = 1, fmt: str = "bf16",
         out_dtype: str = "bf16",
     ) -> str:
         """2-D convolution on NCHW x, as sliced patches.
@@ -567,8 +543,7 @@ class IRGraph:
         dh, dw = int(dilation[0]), int(dilation[1])
         if sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0 or groups <= 0 or ph < 0 or pw < 0:
             raise ValueError(
-                f"Invalid conv2d params: stride={stride}, padding={padding}, "
-                f"dilation={dilation}, groups={groups}"
+                f"Invalid conv2d params: stride={stride}, padding={padding}, dilation={dilation}, groups={groups}"
             )
         hout = (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1
         wout = (wi + 2 * pw - dw * (kw - 1) - 1) // sw + 1
@@ -594,10 +569,7 @@ class IRGraph:
         else:
             cg_out, outs = cout // groups, []
             for gi in range(groups):
-                if groups == 1:
-                    group = patches
-                else:
-                    group = [self.slice(p, 1, gi * cin_g, (gi + 1) * cin_g) for p in patches]
+                group = patches if groups == 1 else [self.slice(p, 1, gi * cin_g, (gi + 1) * cin_g) for p in patches]
                 cols = group[0] if len(group) == 1 else self.cat(group, axis=1)
                 col = self.permute(cols, (0, 2, 3, 1))
                 w_group = w[gi * cg_out : (gi + 1) * cg_out].transpose(0, 2, 3, 1)

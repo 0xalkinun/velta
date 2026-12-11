@@ -48,11 +48,7 @@ def _snippets(doc: str) -> list[Snippet]:
     def in_fence(pos: int) -> bool:
         return any(f.start() <= pos < f.end() for f in fences)
 
-    headings = [
-        (m.start(), _anchor(m.group(1)))
-        for m in HEADING.finditer(text)
-        if not in_fence(m.start())
-    ]
+    headings = [(m.start(), _anchor(m.group(1))) for m in HEADING.finditer(text) if not in_fence(m.start())]
     snippets: list[Snippet] = []
     seen: dict[str, int] = {}
     for i, fence in enumerate(fences):

@@ -23,9 +23,7 @@ def test_softplus_is_stable_from_minus_50_to_50() -> None:
     cg = compile_graph(g, cfg=RTL_EXACT_CFG)
     assert cg.bank_proof.verified
     vals = np.array(
-        [[-50.0, -10.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 35.0,
-          50.0]],
-        dtype=np.float32,
+        [[-50.0, -10.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0]], dtype=np.float32
     )
     ref = np.where(vals > 20.0, vals, np.log1p(np.exp(np.minimum(vals, 20.0)))).astype(np.float32)
     outs, res = cg.execute(SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG), {"x": vals})
@@ -111,8 +109,7 @@ def test_kv_cache_steps_without_reload_or_recompile(kv_programs) -> None:
 
 
 @pytest.mark.parametrize(
-    ("bad_pos", "exc"),
-    [(-1, ValueError), (True, ValueError), (MAX_CTX, IndexError)],
+    ("bad_pos", "exc"), [(-1, ValueError), (True, ValueError), (MAX_CTX, IndexError)],
     ids=["negative", "bool", "max-ctx"],
 )
 def test_set_pos_rejects_bad_position(kv_programs, bad_pos, exc) -> None:
@@ -320,8 +317,7 @@ def test_qwen35_mx8_predicts_paris(qwen35_mx8) -> None:
 def test_qwen35_mx8_matches_transformers(qwen35_mx8, monkeypatch: pytest.MonkeyPatch) -> None:
     transformers = pytest.importorskip("transformers")
     qwen3_5 = pytest.importorskip(
-        "transformers.models.qwen3_5.modeling_qwen3_5",
-        reason="this transformers version has no Qwen3.5 support",
+        "transformers.models.qwen3_5.modeling_qwen3_5", reason="this transformers version has no Qwen3.5 support"
     )
     import torch
 

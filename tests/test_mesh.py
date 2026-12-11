@@ -53,10 +53,7 @@ def _smollm_block_weights() -> dict[str, np.ndarray]:
     }
 
 
-@pytest.fixture(
-    scope="module",
-    params=["random", pytest.param("smollm", marks=pytest.mark.hf(SMOLLM))],
-)
+@pytest.fixture(scope="module", params=["random", pytest.param("smollm", marks=pytest.mark.hf(SMOLLM))])
 def block_weights(request) -> dict[str, np.ndarray]:
     if request.param == "smollm":
         return _smollm_block_weights()
@@ -107,10 +104,7 @@ def build_transformer_block(w: dict[str, np.ndarray], seq: int, fmt: str):
     mlp = g.swiglu(h2, *mlp_weights, fmt=fmt, out_dtype="bf16")
     y = g.alu("add", x1, mlp, out_dtype="bf16")
     g.mark_output(y)
-    shard = {
-        "wq": "col", "wk": "col", "wv": "col", "wo": "row",
-        "wg": "col", "wu": "col", "wd": "row",
-    }
+    shard = {"wq": "col", "wk": "col", "wv": "col", "wo": "row", "wg": "col", "wu": "col", "wd": "row"}
     return g, y, shard
 
 
@@ -139,9 +133,7 @@ def test_swiglu_one_tile_mesh_matches_single_backend(block_weights, swiglu_input
 
 
 @pytest.mark.parametrize("n_tiles", [2, 4])
-@pytest.mark.parametrize(
-    ("fmt", "min_fp32_cos"), [("mx8", 0.999), ("mx4", 0.97)], ids=["mx8", "mx4"]
-)
+@pytest.mark.parametrize(("fmt", "min_fp32_cos"), [("mx8", 0.999), ("mx4", 0.97)], ids=["mx8", "mx4"])
 def test_swiglu_tensor_parallel(block_weights, swiglu_input, fmt, min_fp32_cos, n_tiles) -> None:
     w, x_in = block_weights, swiglu_input
     y_fp32 = swiglu(x_in, w["wg"], w["wu"], w["wd"])

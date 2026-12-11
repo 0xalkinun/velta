@@ -24,10 +24,7 @@ from velta.runtime import ExecResult, SimBackend, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
 _INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool)
-_BIN_OPS = {
-    "aten.add": "add", "aten.sub": "sub", "aten.mul": "mul",
-    "aten.maximum": "max", "aten.minimum": "min",
-}
+_BIN_OPS = {"aten.add": "add", "aten.sub": "sub", "aten.mul": "mul", "aten.maximum": "max", "aten.minimum": "min"}
 # erf(z) = 1 - t * poly(t) * exp(-z * z), t = 1 / (1 + p * z), z >= 0.
 # Abramowitz and Stegun 7.1.26. Highest power first.
 _ERF_P = 0.3275911
@@ -93,9 +90,7 @@ def _with_unused_stats(op: str, y: str) -> tuple[Any, ...]:
 def _check_last_dim_norm(op: str, args: list[Any]) -> None:
     if len(args[1]) != 1:
         shape = list(args[1])
-        raise NotImplementedError(
-            f"{op[5:]} with normalized_shape={shape} is not supported (last dim only)"
-        )
+        raise NotImplementedError(f"{op[5:]} with normalized_shape={shape} is not supported (last dim only)")
 
 
 # ATen op name -> the _TorchLowerer method that lowers it.
@@ -160,9 +155,7 @@ class _TorchLowerer:
                 cur = self.g.cat([cur] * dt, axis=ax)
         return cur
 
-    def _pool2d(
-        self, x: str, ksz: tuple[int, int], st: tuple[int, int], pad: tuple[int, int], mode: str
-    ) -> str:
+    def _pool2d(self, x: str, ksz: tuple[int, int], st: tuple[int, int], pad: tuple[int, int], mode: str) -> str:
         """Max or average pooling as a max or sum over strided slices."""
         g, sx = self.g, self.g.spec(x)
         b, c, h, w = sx.shape
@@ -225,9 +218,7 @@ class _TorchLowerer:
             y = g.alu("add", y, g.view(b, channel), out_dtype="fp32")
         return y if sx.dtype == "fp32" else g.alu("cast", y, out_dtype=sx.dtype)
 
-    def convert(
-        self,
-    ) -> tuple[IRGraph, list[tuple[str, torch.dtype]], dict[str, str], list[tuple[str, Any]]]:
+    def convert(self) -> tuple[IRGraph, list[tuple[str, torch.dtype]], dict[str, str], list[tuple[str, Any]]]:
         """Lower the exported program. Returns (graph, user inputs, states, user outputs)."""
         sig = self.ep.graph_signature
         for nd in self.ep.graph.nodes:
@@ -276,10 +267,7 @@ class _TorchLowerer:
                 continue
             if sp.kind not in (InputKind.PARAMETER, InputKind.BUFFER, InputKind.CONSTANT_TENSOR):
                 continue
-            if sp.kind == InputKind.CONSTANT_TENSOR:
-                t = self.ep.constants[sp.target]
-            else:
-                t = self.ep.state_dict[sp.target]
+            t = self.ep.constants[sp.target] if sp.kind == InputKind.CONSTANT_TENSOR else self.ep.state_dict[sp.target]
             arr, rdt = _to_np(t)
             self.static_np[nd.name] = arr
             if sp.kind == InputKind.BUFFER and sp.target in mutated:
@@ -362,23 +350,16 @@ class _TorchLowerer:
         if isinstance(padding, str):
             raise NotImplementedError(f"{op[5:]} padding={padding!r} is not supported")
         w_arr, bias = self.static_np[w_node.name], _arg(args, 2)
-        if op == "aten.convolution" and len(args) > 8:
-            groups = int(args[8])
-        else:
-            groups = int(_arg(args, 6, 1))
+        groups = int(args[8]) if op == "aten.convolution" and len(args) > 8 else int(_arg(args, 6, 1))
         if op == "aten.conv1d" or w_arr.ndim == 3:
             return self._conv1d(x, w_arr, bias, args, groups)
         return self.g.conv2d(
-            x, w_arr, bias,
-            stride=_pair(args[3]) if len(args) > 3 else (1, 1),
-            padding=_pair(args[4]) if len(args) > 4 else (0, 0),
-            dilation=_pair(args[5]) if len(args) > 5 else (1, 1),
+            x, w_arr, bias, stride=_pair(args[3]) if len(args) > 3 else (1, 1),
+            padding=_pair(args[4]) if len(args) > 4 else (0, 0), dilation=_pair(args[5]) if len(args) > 5 else (1, 1),
             groups=groups, fmt=self.linear_fmt,
         )
 
-    def _conv1d(
-        self, x: str, w_arr: np.ndarray, bias: str | None, args: list[Any], groups: int
-    ) -> str:
+    def _conv1d(self, x: str, w_arr: np.ndarray, bias: str | None, args: list[Any], groups: int) -> str:
         """conv1d as a conv2d over an image of height 1."""
 
         def first(i: int, default: int) -> int:
@@ -408,16 +389,11 @@ class _TorchLowerer:
                 raise NotImplementedError("avg_pool2d ceil_mode=True is not supported")
             include_pad = args[5] if len(args) > 5 else kw.get("count_include_pad", True)
             if not bool(include_pad) and (pd[0] > 0 or pd[1] > 0):
-                raise NotImplementedError(
-                    "avg_pool2d count_include_pad=False with padding > 0 is not supported"
-                )
+                raise NotImplementedError("avg_pool2d count_include_pad=False with padding > 0 is not supported")
             if (args[6] if len(args) > 6 else kw.get("divisor_override")) is not None:
                 raise NotImplementedError("avg_pool2d divisor_override is not supported")
         else:
-            if len(args) > 4 and args[4]:
-                dil = _pair(args[4])
-            else:
-                dil = _pair(kw.get("dilation", 1))
+            dil = _pair(args[4]) if len(args) > 4 and args[4] else _pair(kw.get("dilation", 1))
             if dil != (1, 1):
                 raise NotImplementedError(f"max_pool2d dilation={dil} != (1, 1) is not supported")
             if bool(args[5] if len(args) > 5 else kw.get("ceil_mode", False)):
@@ -429,9 +405,7 @@ class _TorchLowerer:
         return res
 
     @_handles("aten.adaptive_avg_pool2d")
-    def _adaptive_avg_pool(
-        self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]
-    ) -> Any:
+    def _adaptive_avg_pool(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
         g = self.g
         if _pair(args[1]) != (1, 1):
             raise NotImplementedError("adaptive_avg_pool2d only supports (1, 1)")
@@ -501,9 +475,7 @@ class _TorchLowerer:
         g = self.g
         dropout_p = float(args[4] if len(args) > 4 else kw.get("dropout_p", 0.0))
         if dropout_p > 0.0:
-            raise NotImplementedError(
-                f"scaled_dot_product_attention dropout_p={dropout_p} is not supported"
-            )
+            raise NotImplementedError(f"scaled_dot_product_attention dropout_p={dropout_p} is not supported")
         mask = args[3] if len(args) > 3 else kw.get("attn_mask")
         mask_node = nd.args[3] if len(nd.args) > 3 else nd.kwargs.get("attn_mask")
         if mask is not None and isinstance(mask_node, torch.fx.Node):
@@ -512,8 +484,7 @@ class _TorchLowerer:
                 # A constant boolean mask becomes an additive one: 0 to keep, -1e9 to drop.
                 if mask_node.name not in self.static_np:
                     raise NotImplementedError(
-                        "Dynamic boolean attn_mask in scaled_dot_product_attention "
-                        "is not supported"
+                        "Dynamic boolean attn_mask in scaled_dot_product_attention is not supported"
                     )
                 keep = self.static_np[mask_node.name] != 0
                 mask_name = g._fresh("bmask")
@@ -710,10 +681,7 @@ class _TorchLowerer:
     def _slice(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
         dim = int(args[1]) if len(args) > 1 else 0
         start = 0 if len(args) <= 2 or args[2] is None else int(args[2])
-        if len(args) <= 3 or args[3] is None:
-            end = self.g.spec(args[0]).shape[dim]
-        else:
-            end = int(args[3])
+        end = self.g.spec(args[0]).shape[dim] if len(args) <= 3 or args[3] is None else int(args[3])
         step = int(args[4]) if len(args) > 4 else 1
         return self.g.slice(args[0], dim, start, end, step=step)
 
@@ -765,9 +733,7 @@ class _TorchLowerer:
         return self._expand_to(args[0], target)
 
     @_handles("aten.repeat_interleave")
-    def _repeat_interleave(
-        self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]
-    ) -> Any:
+    def _repeat_interleave(self, nd: torch.fx.Node, op: str, args: list[Any], kw: dict[str, Any]) -> Any:
         g = self.g
         x, rep = args[0], args[1]
         if not isinstance(rep, int):
@@ -830,9 +796,8 @@ class VeltaModule:
     """Compiled PyTorch module that runs on a VeltaBackend."""
 
     def __init__(
-        self, module: nn.Module, ir_graph: IRGraph, compiled: CompiledGraph,
-        backend: VeltaBackend, user_inputs: list[tuple[str, torch.dtype]],
-        user_outputs: list[tuple[str, tuple[int, ...]]], out_spec: Any,
+        self, module: nn.Module, ir_graph: IRGraph, compiled: CompiledGraph, backend: VeltaBackend,
+        user_inputs: list[tuple[str, torch.dtype]], user_outputs: list[tuple[str, tuple[int, ...]]], out_spec: Any,
         state_fqns: dict[str, str],
     ) -> None:
         self.module = module
@@ -874,16 +839,12 @@ class VeltaModule:
 
 
 def compile(
-    model: nn.Module, example_inputs: torch.Tensor | Sequence[torch.Tensor], *,
-    cfg: TileConfig = RTL_EXACT_CFG, linear_fmt: str = "mx8",
-    fmt_overrides: dict[str, str] | None = None, backend: VeltaBackend | None = None,
+    model: nn.Module, example_inputs: torch.Tensor | Sequence[torch.Tensor], *, cfg: TileConfig = RTL_EXACT_CFG,
+    linear_fmt: str = "mx8", fmt_overrides: dict[str, str] | None = None, backend: VeltaBackend | None = None,
     dram_mb: int = 64, dram_base: int = 0,
 ) -> VeltaModule:
     """Export a PyTorch nn.Module with torch.export and compile it into a VeltaModule."""
-    if isinstance(example_inputs, torch.Tensor):
-        ex = (example_inputs,)
-    else:
-        ex = tuple(example_inputs)
+    ex = (example_inputs,) if isinstance(example_inputs, torch.Tensor) else tuple(example_inputs)
     # Velta compiles inference only, so export without autograd.
     with warnings.catch_warnings(), torch.no_grad():
         warnings.filterwarnings("ignore", category=FutureWarning, message=".*LeafSpec.*")
@@ -897,9 +858,8 @@ def compile(
 
 
 def torch_backend(
-    *, cfg: TileConfig = RTL_EXACT_CFG, linear_fmt: str = "mx8",
-    fmt_overrides: dict[str, str] | None = None, backend: VeltaBackend | None = None,
-    dram_mb: int = 64,
+    *, cfg: TileConfig = RTL_EXACT_CFG, linear_fmt: str = "mx8", fmt_overrides: dict[str, str] | None = None,
+    backend: VeltaBackend | None = None, dram_mb: int = 64,
 ) -> Callable[[torch.fx.GraphModule, list[torch.Tensor]], Callable[..., Any]]:
     """Return a torch.compile(model, backend=...) compiler.
 
@@ -908,9 +868,7 @@ def torch_backend(
     shared_be = backend if backend is not None else SimBackend(dram_mb=dram_mb, cfg=cfg)
     cursor = [0]  # where the next subgraph's DRAM starts
 
-    def _compile_subgraph(
-        gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
-    ) -> Callable[..., Any]:
+    def _compile_subgraph(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
         vm = compile(
             gm, tuple(example_inputs), cfg=cfg, linear_fmt=linear_fmt,
             fmt_overrides=fmt_overrides, backend=shared_be, dram_base=cursor[0],

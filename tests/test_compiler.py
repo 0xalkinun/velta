@@ -17,9 +17,7 @@ from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileCon
 from velta.weights import SafetensorsStore, resolve_model_path
 
 # 32 KB of SRAM (4 KB per bank) forces spills and DRAM-streamed tensors.
-TIGHT_CFG = replace(
-    EDGE_LPDDR5X_CFG, name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32
-)
+TIGHT_CFG = replace(EDGE_LPDDR5X_CFG, name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
 
 
 def _backend(cfg: TileConfig = RTL_EXACT_CFG, dram_mb: int = 8) -> SimBackend:
@@ -41,9 +39,7 @@ def _softmax(scores: np.ndarray) -> np.ndarray:
 
 
 def test_ir_has_ten_canonical_ops() -> None:
-    expected = (
-        "linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat",
-    )
+    expected = ("linear", "gemm", "alu", "sfu", "reduce", "gather", "view", "slice", "permute", "cat")
     assert CANONICAL_OPS == expected
     assert len(CANONICAL_OPS) == 10
 
@@ -234,8 +230,7 @@ def _numpy_conv2d(x, w, b, stride, padding, groups):
             channel = grp * out_per_group + oc
             for oy in range(h_out):
                 for ox in range(w_out):
-                    patch = xp[:, in_lo : in_lo + c_group,
-                               oy * s_h : oy * s_h + k_h, ox * s_w : ox * s_w + k_w]
+                    patch = xp[:, in_lo : in_lo + c_group, oy * s_h : oy * s_h + k_h, ox * s_w : ox * s_w + k_w]
                     out[:, channel, oy, ox] = np.sum(patch * w[channel], axis=(1, 2, 3))
     return out + b.reshape(1, c_out, 1, 1)
 
@@ -256,9 +251,7 @@ def test_conv2d_matches_numpy(c_in, c_out, stride, padding, groups) -> None:
     g = IRGraph("conv2d")
     x = g.input("x", xin.shape, "bf16")
     bias = g.const("b", b, "fp32")
-    y = g.conv2d(
-        x, w, bias, stride=stride, padding=padding, groups=groups, fmt="bf16", out_dtype="fp32"
-    )
+    y = g.conv2d(x, w, bias, stride=stride, padding=padding, groups=groups, fmt="bf16", out_dtype="fp32")
     g.mark_output(y)
     cg = compile_graph(g, cfg=RTL_EXACT_CFG)
     assert cg.bank_proof.verified
@@ -388,10 +381,7 @@ def test_32bit_values_copy_bit_exactly_through_shape_ops() -> None:
     g.mark_output(u_cat, f_slice)
     cg = compile_graph(g, cfg=TIGHT_CFG)
     assert cg.bank_proof.verified
-    u_vals = np.array(
-        [[0x3F807F81, 32641, 32655, 32703], [0x7F800001, 0, 123456789, 0xFFFFFFFF]],
-        dtype=np.uint32,
-    )
+    u_vals = np.array([[0x3F807F81, 32641, 32655, 32703], [0x7F800001, 0, 123456789, 0xFFFFFFFF]], dtype=np.uint32)
     f_bits = np.full(16 * 256, 0x3F807F81, dtype=np.uint32)
     f_vals = f_bits.view(np.float32).reshape(16, 256)
     outs, res = cg.execute(_backend(TIGHT_CFG, dram_mb=16), {"u": u_vals, "f": f_vals})
@@ -461,8 +451,7 @@ def gather_state_graph():
     """emb[idx] added into a running state; outputs the old state and the new one."""
     rng = np.random.default_rng(14)
     g = IRGraph("gather_state")
-    table = g.weight("emb", rng.standard_normal((32, 16)).astype(np.float32), fmt="bf16",
-                     dtype="bf16")
+    table = g.weight("emb", rng.standard_normal((32, 16)).astype(np.float32), fmt="bf16", dtype="bf16")
     idx = g.input("idx", (4,), "u32")
     state = g.state("acc", np.zeros((4, 16), dtype=np.float32), dtype="fp32")
     old_view = g.view(state, (4, 16))
@@ -474,9 +463,7 @@ def gather_state_graph():
     return g, cg, old_view, nxt
 
 
-@pytest.mark.parametrize(
-    "bad_idx", [[0, 1, 32, 3], [-1, 1, 2, 3]], ids=["past-table-end", "negative"]
-)
+@pytest.mark.parametrize("bad_idx", [[0, 1, 32, 3], [-1, 1, 2, 3]], ids=["past-table-end", "negative"])
 def test_gather_index_checked_before_execution(gather_state_graph, bad_idx) -> None:
     g, cg, old_view, nxt = gather_state_graph
     backend = _backend()
@@ -626,10 +613,7 @@ def smollm_layer0() -> dict:
     """Layer 0 weights of SmolLM-135M and an FP32 NumPy reference output."""
     store = SafetensorsStore.open(resolve_model_path(SMOLLM))
     p = "model.layers.0."
-    w = {
-        "n1": store.load(p + "input_layernorm.weight"),
-        "n2": store.load(p + "post_attention_layernorm.weight"),
-    }
+    w = {"n1": store.load(p + "input_layernorm.weight"), "n2": store.load(p + "post_attention_layernorm.weight")}
     for name in ("q", "k", "v", "o"):
         w[f"w{name}"] = store.load(p + f"self_attn.{name}_proj.weight")
     for name, short in (("gate", "g"), ("up", "u"), ("down", "d")):

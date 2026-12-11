@@ -58,9 +58,8 @@ class _VeltaExecResult(ctypes.Structure):
 
 # int sim_fn(user_data, dram, dram_size, program, program_size, dram_used, result)
 _SIM_EXEC_CB = ctypes.CFUNCTYPE(
-    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64,
-    ctypes.POINTER(_VeltaExecResult),
+    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_size_t, ctypes.c_uint64, ctypes.POINTER(_VeltaExecResult),
 )
 
 
@@ -106,9 +105,7 @@ _LIB_LOCK = threading.Lock()
 _LIB_CACHE: ctypes.CDLL | None = None
 
 
-def _check_u64(
-    val: int, name: str, *, positive: bool = False, overflow_exc: type[Exception] = MemoryError
-) -> None:
+def _check_u64(val: int, name: str, *, positive: bool = False, overflow_exc: type[Exception] = MemoryError) -> None:
     too_small = val <= 0 if positive else val < 0
     if too_small:
         what = "positive" if positive else "non-negative"
@@ -126,10 +123,7 @@ def _select_so_path(csrc_dir: Path, src_mtime: float, rebuild: bool) -> tuple[Pa
     # The package directory is read-only: build into a user cache directory instead.
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     xdg_path = Path(xdg).expanduser() if xdg else None
-    if xdg_path is not None and xdg_path.is_absolute():
-        cache_root = xdg_path
-    else:
-        cache_root = Path.home() / ".cache"
+    cache_root = xdg_path if xdg_path is not None and xdg_path.is_absolute() else Path.home() / ".cache"
     cache_base = cache_root / "velta"
     uid_dir = f"velta_lib_{os.getuid()}" if hasattr(os, "getuid") else "velta_lib"
     for cand in (cache_base, Path(tempfile.gettempdir()) / uid_dir):
@@ -141,9 +135,7 @@ def _select_so_path(csrc_dir: Path, src_mtime: float, rebuild: bool) -> tuple[Pa
                 return so_path, needs
         except OSError:
             continue
-    raise PermissionError(
-        f"Neither {csrc_dir} nor fallback cache directories are writable for libvelta.so"
-    )
+    raise PermissionError(f"Neither {csrc_dir} nor fallback cache directories are writable for libvelta.so")
 
 
 def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
@@ -174,9 +166,7 @@ def _ensure_libvelta_locked(rebuild: bool = False) -> Path:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to compile libvelta.so ({proc.returncode}): {proc.stderr.strip()}"
-                )
+                raise RuntimeError(f"Failed to compile libvelta.so ({proc.returncode}): {proc.stderr.strip()}")
             os.replace(tmp_so, so_path)
         finally:
             tmp_so.unlink(missing_ok=True)
@@ -214,20 +204,10 @@ class NativeBackend(VeltaBackend):
     """Drop-in VeltaBackend backed by the C++17 libvelta native runtime."""
 
     def __init__(
-        self,
-        kind: str = "sim",
-        *,
-        ctrl_path: str | Path | None = None,
-        dram_path: str | Path | None = None,
-        verilator_bin: str | Path | None = None,
-        dram_mode: str = "fixed",
-        clk_mhz: float = 250.0,
-        ctrl_size: int = 4096,
-        dram_size: int | None = None,
-        dram_mb: int = 128,
-        dram_offset: int = 0,
-        timeout_ms: int = 0,
-        cfg: TileConfig | None = RTL_EXACT_CFG,
+        self, kind: str = "sim", *, ctrl_path: str | Path | None = None, dram_path: str | Path | None = None,
+        verilator_bin: str | Path | None = None, dram_mode: str = "fixed", clk_mhz: float = 250.0,
+        ctrl_size: int = 4096, dram_size: int | None = None, dram_mb: int = 128, dram_offset: int = 0,
+        timeout_ms: int = 0, cfg: TileConfig | None = RTL_EXACT_CFG,
     ) -> None:
         self._ctx: ctypes.c_void_p | None = None
         self._lib: ctypes.CDLL | None = None
@@ -237,13 +217,9 @@ class NativeBackend(VeltaBackend):
         self.last_sim_stats = None
 
         if kind not in _KIND_MAP:
-            raise ValueError(
-                f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')"
-            )
+            raise ValueError(f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')")
         if not isinstance(dram_mode, str) or dram_mode not in _VALID_DRAM_MODES:
-            raise ValueError(
-                f"Unknown dram_mode {dram_mode!r} (expected one of {_VALID_DRAM_MODES})"
-            )
+            raise ValueError(f"Unknown dram_mode {dram_mode!r} (expected one of {_VALID_DRAM_MODES})")
         if dram_size is None:
             if dram_mb <= 0:
                 raise ValueError(f"dram_mb must be positive (got {dram_mb})")
@@ -271,16 +247,11 @@ class NativeBackend(VeltaBackend):
 
         lib = _load_libvelta()
         opts = _VeltaOpenOpts(
-            kind=_KIND_MAP[kind],
-            ctrl_path=os.fsencode(ctrl_path) if ctrl_path is not None else None,
+            kind=_KIND_MAP[kind], ctrl_path=os.fsencode(ctrl_path) if ctrl_path is not None else None,
             dram_path=os.fsencode(dram_path) if dram_path is not None else None,
             verilator_bin=os.fsencode(verilator_bin) if verilator_bin is not None else None,
-            dram_mode=dram_mode.encode("utf-8"),
-            clk_mhz=clk_val,
-            ctrl_size=int(ctrl_size),
-            dram_size=int(dram_size),
-            dram_offset=int(dram_offset),
-            timeout_ms=int(timeout_ms),
+            dram_mode=dram_mode.encode("utf-8"), clk_mhz=clk_val, ctrl_size=int(ctrl_size), dram_size=int(dram_size),
+            dram_offset=int(dram_offset), timeout_ms=int(timeout_ms),
         )
 
         if kind == "sim":
@@ -288,9 +259,7 @@ class NativeBackend(VeltaBackend):
             self_ref = weakref.ref(self)
 
             # libvelta calls this to run a program. A weak reference lets the backend be freed.
-            def _sim_trampoline(
-                _ud: Any, d_ptr: Any, d_sz: int, p_ptr: Any, p_sz: int, _used: int, r_ptr: Any
-            ) -> int:
+            def _sim_trampoline(_ud: Any, d_ptr: Any, d_sz: int, p_ptr: Any, p_sz: int, _used: int, r_ptr: Any) -> int:
                 owner = self_ref()
                 if owner is None:
                     return _VELTA_ERR_EXEC
@@ -309,9 +278,7 @@ class NativeBackend(VeltaBackend):
         self._lib, self._ctx = lib, ctx
         self._dram_write_seq = 0
 
-    def _run_sim_callback(
-        self, dram_ptr: Any, dram_size: int, prog_ptr: Any, prog_bytes: int, res_ptr: Any
-    ) -> int:
+    def _run_sim_callback(self, dram_ptr: Any, dram_size: int, prog_ptr: Any, prog_bytes: int, res_ptr: Any) -> int:
         assert self._sim is not None
         try:
             dram_addr = ctypes.cast(dram_ptr, ctypes.c_void_p).value
@@ -418,20 +385,12 @@ class NativeBackend(VeltaBackend):
         rd_bursts, wr_bursts = int(c_res.axi_rd_bursts), int(c_res.axi_wr_bursts)
         st = self.last_sim_stats if self.kind == "sim" else None
         return ExecResult(
-            tag=c_res.tag.decode("utf-8", errors="replace") or self.tag,
-            cycles=int(c_res.cycles),
-            insts=int(c_res.insts),
-            dma_cycles=int(c_res.dma_cycles),
-            overlap_cycles=int(c_res.overlap_cycles),
-            bank_conflicts=int(c_res.bank_conflicts),
-            eff_dram_bw_gbs=st.eff_dram_bw_gbs if st is not None else 0.0,
+            tag=c_res.tag.decode("utf-8", errors="replace") or self.tag, cycles=int(c_res.cycles),
+            insts=int(c_res.insts), dma_cycles=int(c_res.dma_cycles), overlap_cycles=int(c_res.overlap_cycles),
+            bank_conflicts=int(c_res.bank_conflicts), eff_dram_bw_gbs=st.eff_dram_bw_gbs if st is not None else 0.0,
             dram_bw_util_pct=st.dram_bw_util_pct if st is not None else 0.0,
-            energy_mj=st.energy_mj if st is not None else 0.0,
-            axi_bursts=rd_bursts,
-            axi_avg_beats=(c_res.axi_rd_beats / rd_bursts) if rd_bursts else 0.0,
-            mac_cycles=int(c_res.mac_cycles),
-            vec_cycles=int(c_res.vec_cycles),
-            icache_misses=int(c_res.icache_misses),
-            axi_wr_bursts=wr_bursts,
+            energy_mj=st.energy_mj if st is not None else 0.0, axi_bursts=rd_bursts,
+            axi_avg_beats=(c_res.axi_rd_beats / rd_bursts) if rd_bursts else 0.0, mac_cycles=int(c_res.mac_cycles),
+            vec_cycles=int(c_res.vec_cycles), icache_misses=int(c_res.icache_misses), axi_wr_bursts=wr_bursts,
             axi_wr_avg_beats=(c_res.axi_wr_beats / wr_bursts) if wr_bursts else 0.0,
         )

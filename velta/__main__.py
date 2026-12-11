@@ -158,8 +158,7 @@ def _verify_torch(target: str) -> int:
     # Build each model before drawing its input: both use the torch RNG.
     if target == "cnn":
         m = nn.Sequential(
-            nn.Conv2d(8, 8, 3, padding=1, groups=8), nn.GroupNorm(4, 8), nn.ReLU(),
-            nn.Conv2d(8, 16, 1),
+            nn.Conv2d(8, 8, 3, padding=1, groups=8), nn.GroupNorm(4, 8), nn.ReLU(), nn.Conv2d(8, 16, 1)
         ).eval()
         x = torch.randn(1, 8, 8, 8)
     elif target == "transformer":
@@ -215,9 +214,7 @@ def _run_model(ns: argparse.Namespace) -> int:
             return 2
     be: VeltaBackend | None = None
     if ns.backend == "verilator":
-        be = VerilatorAXIBackend(
-            axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG
-        )
+        be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
     elif ns.backend == "fpga":
         dram_size = (ns.dram_mb or 256) * 1024 * 1024
         be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
@@ -225,8 +222,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
         try:
             model = load_model(
-                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx,
-                n_layers=ns.layers, dram_mb=ns.dram_mb,
+                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb
             )
         except FileNotFoundError as exc:
             print(f"velta: {exc}", file=sys.stderr)
@@ -245,10 +241,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         tok_s = (model.cfg.clock_ghz * 1e9) / cyc_tok if cyc_tok > 0 else 0.0
         bw = (sum(r.eff_dram_bw_gbs * r.cycles for r in results) / tot_cyc) if tot_cyc > 0 else 0.0
         bc = sum(r.bank_conflicts for r in results)
-        if ns.backend == "fpga":
-            kind = f"at {model.cfg.clock_ghz * 1000:g} MHz, from cycle counters"
-        else:
-            kind = "simulated"
+        kind = f"at {model.cfg.clock_ghz * 1000:g} MHz, from cycle counters" if ns.backend == "fpga" else "simulated"
         print(f"cfg: {_cfg_label(model.cfg)}")
         print(
             f"run {ns.model} {model.backend.tag} ({model.fmt}, {model.num_layers}L): "
@@ -274,20 +267,12 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("model", help="HF repo id in the local cache, or a local model directory")
     rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
     rp.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
+    rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
+    rp.add_argument("--fmt", choices=("mx4", "mx8", "bf16"), default="mx8", help="linear weight format (default: mx8)")
     rp.add_argument(
-        "--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)"
+        "--backend", choices=("sim", "verilator", "fpga"), default="sim", help="where to run (default: sim)"
     )
-    rp.add_argument(
-        "--fmt", choices=("mx4", "mx8", "bf16"), default="mx8",
-        help="linear weight format (default: mx8)",
-    )
-    rp.add_argument(
-        "--backend", choices=("sim", "verilator", "fpga"), default="sim",
-        help="where to run (default: sim)",
-    )
-    rp.add_argument(
-        "--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)"
-    )
+    rp.add_argument("--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)")
     rp.add_argument(
         "--cfg", choices=tuple(RUN_CFGS), default=None,
         help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",

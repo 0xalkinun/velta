@@ -103,8 +103,7 @@ _RTL_REDUCE_CYC = {ReduceOp.SUM: 6, ReduceOp.MAX: 3}
 _RTL_REDUCE_ROW_CYC = {ReduceOp.SUM: 14, ReduceOp.MAX: 4}
 
 _ALU_BINARY = {
-    AluOp.ADD: np.add, AluOp.SUB: np.subtract, AluOp.MUL: np.multiply,
-    AluOp.MAX: np.maximum, AluOp.MIN: np.minimum,
+    AluOp.ADD: np.add, AluOp.SUB: np.subtract, AluOp.MUL: np.multiply, AluOp.MAX: np.maximum, AluOp.MIN: np.minimum
 }
 
 
@@ -176,9 +175,7 @@ def _check_bounds(buf_len: int, addr: int, nbytes: int, name: str) -> None:
         raise IndexError(f"{name} OOB: addr={addr}+{nbytes}/{buf_len}")
 
 
-def _read_arr(
-    buf: bytearray | memoryview, addr: int, shape: tuple[int, ...], fp32: bool, name: str
-) -> np.ndarray:
+def _read_arr(buf: bytearray | memoryview, addr: int, shape: tuple[int, ...], fp32: bool, name: str) -> np.ndarray:
     """Read an fp32 or bf16 array from a byte buffer, as float32."""
     count = int(math.prod(shape))
     _check_bounds(len(buf), addr, count * (4 if fp32 else 2), name)
@@ -188,9 +185,7 @@ def _read_arr(
     return bf16_u16_to_f32(bits)
 
 
-def _write_arr(
-    buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bool, name: str
-) -> int:
+def _write_arr(buf: bytearray | memoryview, addr: int, arr: np.ndarray, fp32: bool, name: str) -> int:
     """Write an array as fp32 or bf16. Returns the number of bytes written."""
     raw = np.ascontiguousarray(arr, dtype="<f4").tobytes() if fp32 else f32_to_bf16_bytes(arr)
     _check_bounds(len(buf), addr, len(raw), name)
@@ -345,10 +340,7 @@ class TileSim:
 
         If `trace` is a list, a TraceEvent is appended for each engine busy period.
         """
-        if isinstance(program, (bytes, bytearray, memoryview)):
-            insts = decode_program(program)
-        else:
-            insts = program
+        insts = decode_program(program) if isinstance(program, (bytes, bytearray, memoryview)) else program
         pc, loop_rem = 0, {}
         self.stats = SimStats(cfg=self.cfg)
         self._reset_timing()
@@ -368,13 +360,10 @@ class TileSim:
                         break
                     if inst.op == Op.LOOP:
                         if not (0 <= inst.dst < len(insts)):
-                            raise IndexError(
-                                f"LOOP target_pc={inst.dst} out of range (len={len(insts)})"
-                            )
+                            raise IndexError(f"LOOP target_pc={inst.dst} out of range (len={len(insts)})")
                         if inst.dst > pc or inst.dim0 < 1:
                             raise ValueError(
-                                f"LOOP target_pc={inst.dst} must be <= pc={pc} with count >= 1 "
-                                f"(got {inst.dim0})"
+                                f"LOOP target_pc={inst.dst} must be <= pc={pc} with count >= 1 (got {inst.dim0})"
                             )
                         rem = loop_rem.get(pc, inst.dim0) - 1
                         if rem > 0:
@@ -405,9 +394,7 @@ class TileSim:
         )
         return self.stats
 
-    def _schedule_dma(
-        self, slot: int, nbytes: int, sram_ranges: list[tuple[int, int]], extra_cyc: int = 0
-    ) -> None:
+    def _schedule_dma(self, slot: int, nbytes: int, sram_ranges: list[tuple[int, int]], extra_cyc: int = 0) -> None:
         if not (0 <= slot <= 3):
             raise ValueError(f"DMA slot must be in 0..3, got {slot}")
         if nbytes == 0:
@@ -428,9 +415,7 @@ class TileSim:
                 bank_mask=dma_mask, conflicts=conflicts,
             ))
 
-    def _schedule_comp(
-        self, engine: str, ops: int, dur: int, sram_ranges: list[tuple[int, int]]
-    ) -> None:
+    def _schedule_comp(self, engine: str, ops: int, dur: int, sram_ranges: list[tuple[int, int]]) -> None:
         start = max(self._issue_cyc, self._mac_free, self._vec_free)
         end = start + dur
         if engine == "MAC":
@@ -545,8 +530,7 @@ class TileSim:
         self._schedule_comp("MAC", macs, dur, ranges)
 
     def _rtl_gemm_cycles(
-        self, m: int, n: int, k: int, fmt: GemmFmt,
-        acc: bool, out_f32: bool, trans_b: bool, src1_f32: bool,
+        self, m: int, n: int, k: int, fmt: GemmFmt, acc: bool, out_f32: bool, trans_b: bool, src1_f32: bool
     ) -> int:
         """GEMM cycles for timing="rtl". The small constants here are fitted to the RTL too."""
         if fmt == GemmFmt.BF16 and src1_f32:
@@ -594,10 +578,7 @@ class TileSim:
         is_bin = sub not in ALU_UNARY
         if is_bin:
             bcast = Bcast(inst.dim2)
-            s1_shapes = {
-                Bcast.ELEM: (rows, cols), Bcast.SCALAR: (1, 1), Bcast.ROW: (rows, 1),
-                Bcast.COL: (1, cols),
-            }
+            s1_shapes = {Bcast.ELEM: (rows, cols), Bcast.SCALAR: (1, 1), Bcast.ROW: (rows, 1), Bcast.COL: (1, cols)}
             s1_shape = s1_shapes[bcast]
             x1 = _read_arr(self.sram, inst.src1, s1_shape, s1_f32, "ALU src1 SRAM")
             ranges.append((inst.src1, int(math.prod(s1_shape)) * (4 if s1_f32 else 2)))
@@ -647,10 +628,7 @@ class TileSim:
         s0_f32 = bool(inst.flags & VecFlag.SRC0_FP32)
         out_f32 = bool(inst.flags & VecFlag.OUT_FP32)
         x = _read_arr(self.sram, inst.src0, (rows, cols), s0_f32, "REDUCE src0 SRAM")
-        if sub == ReduceOp.SUM:
-            y = np.sum(x, axis=1, dtype=np.float32)
-        else:
-            y = np.max(x, axis=1).astype(np.float32)
+        y = np.sum(x, axis=1, dtype=np.float32) if sub == ReduceOp.SUM else np.max(x, axis=1).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, y, out_f32, "REDUCE dst SRAM")
         ops = rows * cols
         if self.cfg.timing == "rtl":

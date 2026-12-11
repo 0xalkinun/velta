@@ -45,10 +45,9 @@ def test_tile_config_defaults_are_rtl_exact_cfg() -> None:
 
 
 CFG_ENTRY_POINTS = [
-    velta.TileSim, velta.SimBackend, velta.NativeBackend, velta.VerilatorAXIBackend,
-    velta.FPGAMmioBackend, velta.SimMeshBackend, velta.VerilatorMeshBackend,
-    velta.compile_graph, velta.compile_mesh, velta.KernelBuilder, velta.kernel,
-    velta.verify_zero_bank_conflicts,
+    velta.TileSim, velta.SimBackend, velta.NativeBackend, velta.VerilatorAXIBackend, velta.FPGAMmioBackend,
+    velta.SimMeshBackend, velta.VerilatorMeshBackend, velta.compile_graph, velta.compile_mesh, velta.KernelBuilder,
+    velta.kernel, velta.verify_zero_bank_conflicts,
 ]
 
 

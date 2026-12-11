@@ -65,7 +65,6 @@ select = ["E", "F", "W", "B", "UP", "SIM"]
 ignore = [
     "B905",  # zip() without strict=: adding it would change behavior
     "SIM102",  # nested ifs can read better than one long condition
-    "SIM108",  # a conditional expression is not always clearer than if/else
     "SIM300",  # flags `CONSTANT == value` in tests, which reads fine
 ]
 

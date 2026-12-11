@@ -44,9 +44,7 @@ def test_unsupported_formats_rejected(call, fmt: str) -> None:
 
 
 def test_bf16_rounds_ties_to_even_and_keeps_special_values() -> None:
-    tie_u32 = np.array(
-        [0x3F808000, 0x3F818000, 0x80000000, 0x7F800000, 0x7FC00001], dtype=np.uint32
-    )
+    tie_u32 = np.array([0x3F808000, 0x3F818000, 0x80000000, 0x7F800000, 0x7FC00001], dtype=np.uint32)
     bits = f32_to_bf16_u16(tie_u32.view(np.float32))
     assert bits.tolist() == [0x3F80, 0x3F82, 0x8000, 0x7F80, 0x7FC0]
     assert np.array_equal(bf16_u16_to_f32(bits[:4]), bf16_round(tie_u32[:4].view(np.float32)))

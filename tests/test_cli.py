@@ -64,9 +64,7 @@ def test_run_rejects_unknown_cfg(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 @pytest.mark.parametrize("backend", ["verilator", "fpga"])
-def test_run_rejects_cfg_with_hardware_backend(
-    backend: str, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_run_rejects_cfg_with_hardware_backend(backend: str, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["run", "x", "--backend", backend, "--cfg", "rtl"])
     assert exc_info.value.code == 2
@@ -117,9 +115,7 @@ def test_run_default_prompt_without_tokenizer_file(
     assert "--prompt" not in err
 
 
-def test_run_model_dir_without_safetensors(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_run_model_dir_without_safetensors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["run", str(tmp_path), "--token-ids", "1"]) == 2
     err = capsys.readouterr().err
     assert err.count("\n") == 1
@@ -133,9 +129,7 @@ def _snapshot(repo: Path, name: str, mtime: float) -> Path:
     return snap
 
 
-def test_resolve_model_path_prefers_refs_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_model_path_prefers_refs_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
     repo = tmp_path / "models--org--name"
     pinned = _snapshot(repo, "bbb", 1000)
@@ -146,9 +140,7 @@ def test_resolve_model_path_prefers_refs_main(
     assert resolve_model_path("org/name") == pinned
 
 
-def test_resolve_model_path_falls_back_to_newest_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_model_path_falls_back_to_newest_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
     repo = tmp_path / "models--org--name"
     newest = _snapshot(repo, "aaa", 2000)
@@ -167,10 +159,7 @@ def test_resolve_model_path_falls_back_to_newest_snapshot(
 def test_run_prints_cfg_and_cycles_per_cfg() -> None:
     cycles = {}
     for key, (_, cfg) in RUN_CFGS.items():
-        out = _velta(
-            "run", SMOLLM, "--token-ids", "504", "--max-tokens", "1", "--layers", "1",
-            "--cfg", key,
-        )
+        out = _velta("run", SMOLLM, "--token-ids", "504", "--max-tokens", "1", "--layers", "1", "--cfg", key)
         assert f"cfg: {_cfg_label(cfg)}" in out
         assert "tok/s simulated" in out
         assert "bank_conflicts=0" in out

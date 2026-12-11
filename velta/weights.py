@@ -79,10 +79,7 @@ _ST_DTYPE = {
 class SafetensorsStore:
     """Lazy reader over one or more HuggingFace `.safetensors` files."""
 
-    def __init__(
-        self, root: Path, config: dict[str, Any],
-        index: dict[str, tuple[Path, dict[str, Any], int]],
-    ):
+    def __init__(self, root: Path, config: dict[str, Any], index: dict[str, tuple[Path, dict[str, Any], int]]):
         self.root = root
         self.config = config
         self._index = index
@@ -139,9 +136,7 @@ class SafetensorsStore:
             f.seek(data_start + start)
             raw = f.read(expected)
         if len(raw) != expected:
-            raise EOFError(
-                f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}"
-            )
+            raise EOFError(f"Truncated safetensors tensor {name!r}: expected {expected} bytes, got {len(raw)}")
         arr = np.frombuffer(raw, dtype=np_dt).reshape(tuple(meta["shape"])).copy()
         if dtype_name == "BF16":
             return bf16_u16_to_f32(arr) if as_fp32 else arr
@@ -158,10 +153,7 @@ _GGUF_TYPE_Q4_0 = 2
 _GGUF_TYPE_Q8_0 = 8
 _GGUF_TYPE_BF16 = 30
 
-_GGUF_SCALAR = {
-    0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
-    6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
-}
+_GGUF_SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
 def _gguf_read_str(f: BinaryIO) -> str:
@@ -254,9 +246,7 @@ class GGUFStore:
             f.seek(self._data_offset + offset)
             raw = f.read(nbytes)
         if len(raw) != nbytes:
-            raise EOFError(
-                f"Truncated GGUF tensor {name!r}: expected {nbytes} bytes, got {len(raw)}"
-            )
+            raise EOFError(f"Truncated GGUF tensor {name!r}: expected {nbytes} bytes, got {len(raw)}")
 
         if ggml_type == _GGUF_TYPE_F32:
             return np.frombuffer(raw, dtype="<f4").reshape(shape).copy()

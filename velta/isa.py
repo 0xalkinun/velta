@@ -105,8 +105,7 @@ def vec_flags(src0_fp32: bool = False, src1_fp32: bool = False, out_fp32: bool =
 
 
 def gemm_flags(
-    accumulate: bool = False, out_fp32: bool = False,
-    transpose_b: bool = False, src1_fp32: bool = False,
+    accumulate: bool = False, out_fp32: bool = False, transpose_b: bool = False, src1_fp32: bool = False
 ) -> int:
     """The GemmFlag bits for a GEMM instruction."""
     flags = 0
@@ -140,9 +139,7 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
     if op not in (Op.DMA, Op.WAIT) and slot != 0:
         raise ValueError(f"ISA slot must be 0 for {op.name}, got {slot}")
     if op == Op.DMA and (flags != 0 or slot > 3):
-        raise ValueError(
-            f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)"
-        )
+        raise ValueError(f"ISA invalid DMA header: flags={flags} (expected 0), slot={slot} (expected 0..3)")
     elif op == Op.GEMM:
         if subop != GemmFmt.BF16 and (flags & (GemmFlag.TRANSPOSE_B | GemmFlag.SRC1_FP32)):
             raise ValueError("ISA TRANSPOSE_B and SRC1_FP32 are only valid for GemmFmt.BF16")
@@ -157,9 +154,7 @@ def _check_semantic(op: Op, flags: int, subop: int, slot: int, dim0: int, dim2: 
     elif op == Op.WAIT and not (1 <= flags <= 3):
         raise ValueError(f"ISA flags out of range for WAIT: {flags} (expected 1..3)")
     elif op == Op.LOOP and (flags != 0 or dim0 < 1):
-        raise ValueError(
-            f"ISA invalid LOOP: flags={flags} (expected 0), count={dim0} (expected >= 1)"
-        )
+        raise ValueError(f"ISA invalid LOOP: flags={flags} (expected 0), count={dim0} (expected >= 1)")
     elif op == Op.HALT and flags != 0:
         raise ValueError(f"ISA flags must be 0 for HALT, got {flags}")
 
@@ -240,8 +235,7 @@ class Inst:
         if op == Op.DMA:
             _check_semantic(op, flags, subop, slot, 0, 0)
             return cls(
-                op=op, flags=flags, subop=subop, slot=slot,
-                sram_addr=_from_le(b[2:5]), dram_addr=_from_le(b[5:10]),
+                op=op, flags=flags, subop=subop, slot=slot, sram_addr=_from_le(b[2:5]), dram_addr=_from_le(b[5:10]),
                 size=_from_le(b[10:13]), stride=_from_le(b[13:16]),
             )
         dim0 = _from_le(b[11:13])
@@ -250,9 +244,8 @@ class Inst:
         dim2 = (dim12 >> 12) & 0xFFF
         _check_semantic(op, flags, subop, slot, dim0, dim2)
         return cls(
-            op=op, flags=flags, subop=subop, slot=slot,
-            dst=_from_le(b[2:5]), src0=_from_le(b[5:8]), src1=_from_le(b[8:11]),
-            dim0=dim0, dim1=dim1, dim2=dim2,
+            op=op, flags=flags, subop=subop, slot=slot, dst=_from_le(b[2:5]), src0=_from_le(b[5:8]),
+            src1=_from_le(b[8:11]), dim0=dim0, dim1=dim1, dim2=dim2,
         )
 
 
@@ -273,10 +266,7 @@ def _pack_2d(hi: int, lo: int, name: str) -> int:
 
 
 def _dma(subop: DmaOp, sram_addr: int, dram_addr: int, size: int, stride: int, slot: int) -> Inst:
-    return Inst(
-        Op.DMA, subop=subop, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr,
-        size=size, stride=stride,
-    )
+    return Inst(Op.DMA, subop=subop, slot=slot, sram_addr=sram_addr, dram_addr=dram_addr, size=size, stride=stride)
 
 
 def dma_load(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
@@ -287,52 +277,37 @@ def dma_store(sram_addr: int, dram_addr: int, size: int, slot: int = 0) -> Inst:
     return _dma(DmaOp.STORE_1D, sram_addr, dram_addr, size, 0, slot)
 
 
-def dma_load_2d(
-    sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0
-) -> Inst:
+def dma_load_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
     size = _pack_2d(rows, row_bytes, "LOAD_2D")
     return _dma(DmaOp.LOAD_2D, sram_addr, dram_addr, size, stride, slot)
 
 
-def dma_store_2d(
-    sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0
-) -> Inst:
+def dma_store_2d(sram_addr: int, dram_addr: int, rows: int, row_bytes: int, stride: int, slot: int = 0) -> Inst:
     size = _pack_2d(rows, row_bytes, "STORE_2D")
     return _dma(DmaOp.STORE_2D, sram_addr, dram_addr, size, stride, slot)
 
 
-def dma_gather(
-    sram_addr: int, dram_addr: int, n_idx: int, row_bytes: int, idx_sram_addr: int, slot: int = 0
-) -> Inst:
+def dma_gather(sram_addr: int, dram_addr: int, n_idx: int, row_bytes: int, idx_sram_addr: int, slot: int = 0) -> Inst:
     size = _pack_2d(n_idx, row_bytes, "GATHER")
     return _dma(DmaOp.GATHER, sram_addr, dram_addr, size, idx_sram_addr, slot)
 
 
-def gemm(
-    dst: int, src0: int, src1: int, m: int, n: int, k: int, fmt: GemmFmt, flags: int = 0
-) -> Inst:
-    return Inst(
-        Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k
-    )
+def gemm(dst: int, src0: int, src1: int, m: int, n: int, k: int, fmt: GemmFmt, flags: int = 0) -> Inst:
+    return Inst(Op.GEMM, flags=flags, subop=fmt, dst=dst, src0=src0, src1=src1, dim0=m, dim1=n, dim2=k)
 
 
 def alu(
     subop: AluOp, dst: int, src0: int, src1: int = 0, rows: int = 1, cols: int = 1,
     bcast: Bcast = Bcast.ELEM, flags: int = 0,
 ) -> Inst:
-    return Inst(
-        Op.ALU, flags=flags, subop=subop, dst=dst, src0=src0, src1=src1,
-        dim0=rows, dim1=cols, dim2=bcast,
-    )
+    return Inst(Op.ALU, flags=flags, subop=subop, dst=dst, src0=src0, src1=src1, dim0=rows, dim1=cols, dim2=bcast)
 
 
 def sfu(subop: SfuOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
     return Inst(Op.SFU, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
 
 
-def reduce(
-    subop: ReduceOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0
-) -> Inst:
+def reduce(subop: ReduceOp, dst: int, src0: int, rows: int = 1, cols: int = 1, flags: int = 0) -> Inst:
     return Inst(Op.REDUCE, flags=flags, subop=subop, dst=dst, src0=src0, dim0=rows, dim1=cols)
 
 

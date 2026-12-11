@@ -90,10 +90,7 @@ def test_gather_energy_counts_index_bytes(sim: TileSim) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("fmt_name", "gemm_fmt"),
-    [("mx4", GemmFmt.MX4), ("mx8", GemmFmt.MX8), ("bf16", GemmFmt.BF16)],
-)
+@pytest.mark.parametrize(("fmt_name", "gemm_fmt"), [("mx4", GemmFmt.MX4), ("mx8", GemmFmt.MX8), ("bf16", GemmFmt.BF16)])
 def test_gemm_matches_dequantized_reference(sim: TileSim, fmt_name: str, gemm_fmt) -> None:
     rng = np.random.default_rng(42)
     m, n, k = 3, 16, 64
@@ -144,19 +141,11 @@ def test_gemm_accumulate_requires_fp32_output() -> None:
 # ---------------------------------------------------------------------------
 
 BINARY_REFS = {
-    AluOp.ADD: lambda u, v: u + v,
-    AluOp.SUB: lambda u, v: u - v,
-    AluOp.MUL: lambda u, v: u * v,
-    AluOp.MAX: np.maximum,
+    AluOp.ADD: lambda u, v: u + v, AluOp.SUB: lambda u, v: u - v, AluOp.MUL: lambda u, v: u * v, AluOp.MAX: np.maximum,
     AluOp.MIN: np.minimum,
 }
 ROWS, COLS = 4, 6
-BCAST_SHAPES = {
-    Bcast.ELEM: (ROWS, COLS),
-    Bcast.SCALAR: (1, 1),
-    Bcast.ROW: (ROWS, 1),
-    Bcast.COL: (1, COLS),
-}
+BCAST_SHAPES = {Bcast.ELEM: (ROWS, COLS), Bcast.SCALAR: (1, 1), Bcast.ROW: (ROWS, 1), Bcast.COL: (1, COLS)}
 
 
 @pytest.mark.parametrize("bcast", list(BCAST_SHAPES), ids=lambda b: b.name.lower())
@@ -173,8 +162,7 @@ def test_alu_binary_op_with_broadcast(sim: TileSim, op: AluOp, bcast: Bcast) -> 
 
 
 @pytest.mark.parametrize(
-    ("op", "reference"),
-    [(AluOp.NEG, np.negative), (AluOp.ABS, np.abs), (AluOp.COPY, np.copy)],
+    ("op", "reference"), [(AluOp.NEG, np.negative), (AluOp.ABS, np.abs), (AluOp.COPY, np.copy)],
     ids=["neg", "abs", "copy"],
 )
 def test_alu_unary_op_ignores_src1(sim: TileSim, op: AluOp, reference) -> None:
@@ -481,12 +469,8 @@ def test_cosim_bundle_export_and_verify(rtl_sim_with_weights, tmp_path: Path) ->
     sim, a, w_bytes = rtl_sim_with_weights
     bundle = tmp_path / "vec0"
     export_cosim_bundle(
-        bundle,
-        sim=sim,
-        program=_overlapped_mx4_program(a, w_bytes),
-        dram_used=0x12000,
-        outputs=[{"name": "y", "dram_addr": 0x10000, "size": 8 * 64 * 2}],
-        name="mx4_overlap",
+        bundle, sim=sim, program=_overlapped_mx4_program(a, w_bytes), dram_used=0x12000,
+        outputs=[{"name": "y", "dram_addr": 0x10000, "size": 8 * 64 * 2}], name="mx4_overlap",
     )
     manifest = verify_cosim_bundle(bundle)
     assert manifest["isa_version"] == "v0.2"
@@ -503,11 +487,7 @@ COPY_16_BYTES = [dma_load(0, 0, 16), wait_dma(0), dma_store(0, 16, 16), wait_dma
 def small_bundle(sim: TileSim, tmp_path: Path) -> Path:
     bundle = tmp_path / "b"
     export_cosim_bundle(
-        bundle,
-        sim=sim,
-        program=COPY_16_BYTES,
-        dram_used=32,
-        outputs=[{"name": "ok", "dram_addr": 16, "size": 16}],
+        bundle, sim=sim, program=COPY_16_BYTES, dram_used=32, outputs=[{"name": "ok", "dram_addr": 16, "size": 16}]
     )
     verify_cosim_bundle(bundle)
     return bundle
@@ -518,10 +498,7 @@ def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_pat
     # Bundles written before `timing` existed have no such key in tile_cfg.
     bundle = tmp_path / "old"
     export_cosim_bundle(
-        bundle,
-        sim=TileSim(dram_mb=4, cfg=cfg),
-        program=COPY_16_BYTES[:-1] + EXP2_X1024,
-        dram_used=32,
+        bundle, sim=TileSim(dram_mb=4, cfg=cfg), program=COPY_16_BYTES[:-1] + EXP2_X1024, dram_used=32,
         outputs=[{"name": "ok", "dram_addr": 16, "size": 16}],
     )
     manifest_path = bundle / "manifest.json"
@@ -534,10 +511,7 @@ def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_pat
 def test_cosim_bundle_rejects_output_past_dram_used(sim: TileSim, tmp_path: Path) -> None:
     with pytest.raises(IndexError):
         export_cosim_bundle(
-            tmp_path / "b",
-            sim=sim,
-            program=COPY_16_BYTES,
-            dram_used=32,
+            tmp_path / "b", sim=sim, program=COPY_16_BYTES, dram_used=32,
             outputs=[{"name": "bad", "dram_addr": 24, "size": 16}],
         )
 

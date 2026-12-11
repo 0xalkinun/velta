@@ -82,8 +82,7 @@ class KernelBuilder:
         self.insts: list[Inst] = []
 
     def arg(
-        self, name: str, shape: tuple[int, ...], dtype: str = "bf16", *,
-        fmt: str | None = None, is_output: bool = False,
+        self, name: str, shape: tuple[int, ...], dtype: str = "bf16", *, fmt: str | None = None, is_output: bool = False
     ) -> DramArg:
         """Declare a DRAM argument. With fmt, it holds a weight packed in that format."""
         if name in self.args:
@@ -91,22 +90,17 @@ class KernelBuilder:
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported kernel arg dtype {dtype!r} (expected one of {DTYPES})")
         if fmt is not None and fmt not in FORMATS:
-            raise ValueError(
-                f"Unsupported kernel arg fmt {fmt!r} (expected None or one of {FORMATS})"
-            )
+            raise ValueError(f"Unsupported kernel arg fmt {fmt!r} (expected None or one of {FORMATS})")
         shape = check_shape(shape, f"Kernel arg {name!r}")
-        if fmt is not None:
-            nbytes = tensor_nbytes(shape, fmt)
-        else:
-            nbytes = int(math.prod(shape)) * (2 if dtype == "bf16" else 4)
+        elem_bytes = 2 if dtype == "bf16" else 4
+        nbytes = tensor_nbytes(shape, fmt) if fmt is not None else int(math.prod(shape)) * elem_bytes
         arg = DramArg(name, shape, dtype, fmt, self._dram_cursor, nbytes, is_output)
         self._dram_cursor += align(max(nbytes, 64))
         self.args[name] = arg
         return arg
 
     def sram(
-        self, size_or_shape: int | tuple[int, ...], *, bank: int, dtype: str = "bf16",
-        offset: int | None = None,
+        self, size_or_shape: int | tuple[int, ...], *, bank: int, dtype: str = "bf16", offset: int | None = None
     ) -> SramBuf:
         """Reserve a buffer in `bank`: a byte size, or a shape of `dtype` elements."""
         if not (0 <= bank < self.cfg.sram_banks):
@@ -124,9 +118,7 @@ class KernelBuilder:
         off = self._bank_cursor[bank] if offset is None else int(offset)
         addr = bank * self._bsz + off
         if off < 0 or addr + nbytes > self._sram_total or off + nbytes > self._bsz:
-            raise MemoryError(
-                f"SRAM allocation ({nbytes}B at bank {bank} off {off}) exceeds bank ({self._bsz}B)"
-            )
+            raise MemoryError(f"SRAM allocation ({nbytes}B at bank {bank} off {off}) exceeds bank ({self._bsz}B)")
         if offset is None:
             self._bank_cursor[bank] = align(off + nbytes)
         return SramBuf(addr, nbytes, bank, dtype, shape)
@@ -182,9 +174,8 @@ class KernelBuilder:
     # --- compute ---
 
     def gemm(
-        self, dst: SramBuf, a: SramBuf, b: SramBuf, m: int, n: int, k: int, *,
-        fmt: str | GemmFmt, accumulate: bool = False, out_fp32: bool = False,
-        transpose_b: bool = False, src1_fp32: bool = False,
+        self, dst: SramBuf, a: SramBuf, b: SramBuf, m: int, n: int, k: int, *, fmt: str | GemmFmt,
+        accumulate: bool = False, out_fp32: bool = False, transpose_b: bool = False, src1_fp32: bool = False,
         dst_offset: int = 0, a_offset: int = 0, b_offset: int = 0,
     ) -> None:
         gemm_fmt = fmt if isinstance(fmt, GemmFmt) else _FMTS[fmt]
@@ -195,17 +186,14 @@ class KernelBuilder:
         self.insts.append(gemm(dst_addr, a_addr, b_addr, m, n, k, gemm_fmt, flags))
 
     def alu(
-        self, op: str | AluOp, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, *,
-        rows: int = 1, cols: int = 1, bcast: str | Bcast = "elem",
-        src0_fp32: bool | None = None, src1_fp32: bool | None = None,
+        self, op: str | AluOp, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, *, rows: int = 1,
+        cols: int = 1, bcast: str | Bcast = "elem", src0_fp32: bool | None = None, src1_fp32: bool | None = None,
         out_fp32: bool | None = None,
     ) -> None:
         """An ALU op. The FP32 flags default to the buffers' dtypes."""
         sub = op if isinstance(op, AluOp) else _ALU_OPS[op]
         bc = bcast if isinstance(bcast, Bcast) else _BCASTS[bcast]
-        flags = vec_flags(
-            _is_fp32(src0, src0_fp32), _is_fp32(src1, src1_fp32), _is_fp32(dst, out_fp32)
-        )
+        flags = vec_flags(_is_fp32(src0, src0_fp32), _is_fp32(src1, src1_fp32), _is_fp32(dst, out_fp32))
         src1_addr = 0 if src1 is None else src1.addr
         self.insts.append(alu(sub, dst.addr, src0.addr, src1_addr, rows, cols, bc, flags))
 
@@ -306,9 +294,7 @@ class CompiledKernel:
     args: dict[str, DramArg]
     dram_used: int
 
-    def execute(
-        self, backend: VeltaBackend, inputs: dict[str, Any]
-    ) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def execute(self, backend: VeltaBackend, inputs: dict[str, Any]) -> tuple[dict[str, np.ndarray], ExecResult]:
         """Write the inputs, run, and return (outputs by name, ExecResult).
 
         Each input is an array, a QuantTensor for an arg with fmt, or raw bytes.
@@ -321,9 +307,7 @@ class CompiledKernel:
                 raise KeyError(f"Missing kernel argument {nm!r} for {self.name!r}")
             raw = _arg_bytes(inputs[nm], arg)
             if len(raw) != arg.nbytes:
-                raise ValueError(
-                    f"Kernel arg {nm!r} byte length {len(raw)} != expected {arg.nbytes}"
-                )
+                raise ValueError(f"Kernel arg {nm!r} byte length {len(raw)} != expected {arg.nbytes}")
             backend.write_dram(arg.dram_addr, raw)
         res = backend.execute(self.program, self.dram_used)
         outs = {}
@@ -338,9 +322,7 @@ class CompiledKernel:
         return self.execute(backend, inputs)
 
 
-def kernel(
-    fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True
-) -> Any:
+def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:
     """Decorator compiling a Python kernel function into a verified Velta CompiledKernel.
 
     Use it as @velta.kernel or @velta.kernel(cfg=..., verify=...). The decorated
@@ -355,9 +337,7 @@ def kernel(
             kb.insts.append(halt())
             proof = verify_zero_bank_conflicts(kb.insts, cfg)
             if verify and not proof.verified:
-                raise RuntimeError(
-                    f"@velta.kernel {f.__name__!r} failed static bank verification: {proof.detail}"
-                )
+                raise RuntimeError(f"@velta.kernel {f.__name__!r} failed static bank verification: {proof.detail}")
             return CompiledKernel(
                 name=f.__name__, cfg=cfg, program=encode_program(kb.insts), insts=kb.insts,
                 bank_proof=proof, args=kb.args, dram_used=kb._dram_cursor,

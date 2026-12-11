@@ -29,6 +29,8 @@ from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, unpack
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
+# The weight axis that each shard mode splits: output features (col) or input features (row).
+_SPLIT_AXIS = {"col": 0, "row": 1}
 # A fused bias: (row-split linear, the add of a bias right after it, weight format).
 _Fused = tuple[IRNode, IRNode, str]
 # A stage: (nodes, tensor to all-reduce at the end or None, fused bias or None).
@@ -140,9 +142,7 @@ class CompiledMesh:
             outs[nm] = unpack_array(raws[0], spec.shape, spec.dtype)
         return outs
 
-    def execute(
-        self, backend: Any, inputs: dict[str, np.ndarray]
-    ) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def execute(self, backend: Any, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], ExecResult]:
         if isinstance(backend, (VeltaBackend, SimMeshBackend, VerilatorMeshBackend)):
             check_backend_cfg(self.cfg, backend)
         if self.n_tiles == 1 and isinstance(backend, VeltaBackend):
@@ -163,9 +163,7 @@ class SimMeshBackend:
     into `noc_cycles`, not `cycles`.
     """
 
-    def __init__(
-        self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG
-    ) -> None:
+    def __init__(self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG) -> None:
         bad_tiles = not is_int(n_tiles) or n_tiles not in (1, 2, 4)
         if bad_tiles or not is_int(dram_mb) or dram_mb <= 0:
             raise ValueError(f"Invalid SimMeshBackend({n_tiles!r}, {dram_mb!r})")
@@ -174,9 +172,7 @@ class SimMeshBackend:
         self.tag = "[sim]" if n_tiles == 1 else f"[sim-mesh-{n_tiles}x]"
         self.tiles = [TileSim(dram_mb=dram_mb, cfg=cfg) for _ in range(n_tiles)]
 
-    def run_compiled_mesh(
-        self, cm: CompiledMesh, packed: dict[str, bytes]
-    ) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def run_compiled_mesh(self, cm: CompiledMesh, packed: dict[str, bytes]) -> tuple[dict[str, np.ndarray], ExecResult]:
         for t, tile in enumerate(self.tiles):
             if cm.dram_size > len(tile.dram):
                 raise MemoryError(f"Tile {t} needs {cm.dram_size}B DRAM")
@@ -203,9 +199,8 @@ class SimMeshBackend:
                 noc += 1 if st.vec_len == 0 else st.vec_len * (4 * self.n_tiles - 1) + 1
         outs = cm._unpack_outputs(lambda t, a, n: self.tiles[t].dram_read(a, n))
         res = ExecResult(
-            self.tag, cycles, insts, dma_cycles=dma, overlap_cycles=overlap,
-            bank_conflicts=conflicts, energy_mj=energy, mac_cycles=mac, vec_cycles=vec,
-            noc_cycles=noc,
+            self.tag, cycles, insts, dma_cycles=dma, overlap_cycles=overlap, bank_conflicts=conflicts, energy_mj=energy,
+            mac_cycles=mac, vec_cycles=vec, noc_cycles=noc,
         )
         return outs, res
 
@@ -241,8 +236,7 @@ class VerilatorMeshBackend:
     """Drives Vvelta_mesh (2x) / Vvelta_mesh4 (4x) RTL via --run-dir [verilator-mesh-*]."""
 
     def __init__(
-        self, mesh_bin: str | Path, n_tiles: int = 2, cfg: TileConfig = RTL_EXACT_CFG, *,
-        timeout_s: float = 300.0,
+        self, mesh_bin: str | Path, n_tiles: int = 2, cfg: TileConfig = RTL_EXACT_CFG, *, timeout_s: float = 300.0
     ) -> None:
         if not is_int(n_tiles) or n_tiles not in (2, 4):
             raise ValueError(f"VerilatorMeshBackend requires n_tiles in (2, 4), got {n_tiles!r}")
@@ -263,9 +257,7 @@ class VerilatorMeshBackend:
         self.timeout_s = float(timeout_s)
         self.tag = f"[verilator-mesh-{n_tiles}x]"
 
-    def run_compiled_mesh(
-        self, cm: CompiledMesh, packed: dict[str, bytes]
-    ) -> tuple[dict[str, np.ndarray], ExecResult]:
+    def run_compiled_mesh(self, cm: CompiledMesh, packed: dict[str, bytes]) -> tuple[dict[str, np.ndarray], ExecResult]:
         # The binary writes back DRAM [lo, hi), which covers every output.
         ends = []
         for nm in cm.outputs:
@@ -292,13 +284,9 @@ class VerilatorMeshBackend:
                     (run_dir / f"s{s}_t{t}.vbin").write_bytes(st.programs[t])
             (run_dir / "plan.txt").write_text("\n".join(plan) + "\n")
             cmd = [str(self.mesh_bin), "--run-dir", str(run_dir)]
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=self.timeout_s, check=False
-            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout_s, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Verilator mesh failed rc={proc.returncode}:\n{proc.stdout}\n{proc.stderr}"
-                )
+                raise RuntimeError(f"Verilator mesh failed rc={proc.returncode}:\n{proc.stdout}\n{proc.stderr}")
             kv = _parse_mesh_result(proc.stdout)
             if kv.get("tag") != self.tag or int(kv.get("oob_errs", "1")) != 0:
                 raise RuntimeError(f"Unexpected Verilator mesh result: {proc.stdout.strip()}")
@@ -316,8 +304,7 @@ class VerilatorMeshBackend:
 
 
 def _merge_shard(
-    out: TensorSpec, a: str, a_axis: int | None, b: str, b_axis: int | None, g: IRGraph,
-    allow_slice: bool = False,
+    out: TensorSpec, a: str, a_axis: int | None, b: str, b_axis: int | None, g: IRGraph, allow_slice: bool = False
 ) -> tuple[int | None, tuple[str, int] | None]:
     """The split axis of a broadcasting binary op's output, from its operands' axes.
 
@@ -344,9 +331,7 @@ def _merge_shard(
     raise ValueError(f"Cannot mix sharded axis {axis} with replicated {rep!r} in {out.name!r}")
 
 
-def _view_axis(
-    in_shape: tuple[int, ...], out_shape: tuple[int, ...], axis: int | None, n_tiles: int
-) -> int | None:
+def _view_axis(in_shape: tuple[int, ...], out_shape: tuple[int, ...], axis: int | None, n_tiles: int) -> int | None:
     """The split axis after a view: the one with as many elements before it as before."""
     if axis is None:
         return None
@@ -358,8 +343,7 @@ def _view_axis(
 
 
 def _propagate_axis(
-    g: IRGraph, nd: IRNode, axes: dict[str, int | None],
-    const_slices: dict[tuple[str, str], int], n_tiles: int,
+    g: IRGraph, nd: IRNode, axes: dict[str, int | None], const_slices: dict[tuple[str, str], int], n_tiles: int
 ) -> None:
     """Set axes[nd.output], the split axis of a node's output. Not for linear nodes."""
     out = g.spec(nd.output)
@@ -406,9 +390,7 @@ def _propagate_axis(
         axes[nd.output] = None
 
 
-def _fusable_bias(
-    g: IRGraph, nodes: list[IRNode], i: int, uses: dict[str, int]
-) -> IRNode | None:
+def _fusable_bias(g: IRGraph, nodes: list[IRNode], i: int, uses: dict[str, int]) -> IRNode | None:
     """The node after the row-split linear nodes[i], if all it does is add a bias.
 
     The linear's output must have no other use, and the bias must be a const or weight
@@ -468,9 +450,7 @@ def _plan_stages(
         fmt = linear_fmt(nd, g.spec(w), overrides)
         k_shard = g.spec(w).shape[1] // n_tiles
         if x_axis != g.spec(x).ndim - 1 or (fmt in ("mx4", "mx8") and k_shard % GROUP_SIZE != 0):
-            raise ValueError(
-                f"Invalid row-sharded linear {w!r} (sx={x_axis}, fmt={fmt}, K_shard={k_shard})"
-            )
+            raise ValueError(f"Invalid row-sharded linear {w!r} (sx={x_axis}, fmt={fmt}, K_shard={k_shard})")
         bias_add = _fusable_bias(g, nodes, i - 1, uses)
         cur.append(nd)
         if bias_add is None:
@@ -481,9 +461,7 @@ def _plan_stages(
             i += 1
         spec = g.spec(reduced)
         if spec.dtype != "bf16" or spec.numel > 0xFFFF or spec.nbytes > sram_bytes:
-            raise ValueError(
-                f"AllReduce tensor {reduced!r} ({spec}) incompatible with BF16 Ring NoC / SRAM"
-            )
+            raise ValueError(f"AllReduce tensor {reduced!r} ({spec}) incompatible with BF16 Ring NoC / SRAM")
         axes[nd.output] = None
         axes[reduced] = None
         stages.append((cur, reduced, fused))
@@ -529,10 +507,7 @@ def _emit_tile(
             inps.append(x)
             continue
         split_weight = nd.op == "linear" and k == 1 and x in shard
-        if split_weight:
-            axis = 0 if shard[x] == "col" else 1
-        else:
-            axis = const_slices.get((nd.output, x))
+        axis = _SPLIT_AXIS[shard[x]] if split_weight else const_slices.get((nd.output, x))
         name = x if (split_weight or axis is None) else f"{x}__sh{axis}"
         if name not in g.tensors:
             spec = src.spec(x)
@@ -568,9 +543,7 @@ def _emit_tile(
         g.cat(inps, axis=a["axis"], name=nm)
 
 
-def _stage_program(
-    cg: CompiledGraph, prologue: list[Inst], reduced: str | None, reduced_bytes: int
-) -> list[Inst]:
+def _stage_program(cg: CompiledGraph, prologue: list[Inst], reduced: str | None, reduced_bytes: int) -> list[Inst]:
     """A tile's program for a stage: the prologue, the compiled body, and, when the stage
     ends in an all-reduce, a load of the tile's partial sum into SRAM at 0."""
     if prologue:
@@ -595,9 +568,8 @@ class _MeshCompiler:
     """
 
     def __init__(
-        self, graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileConfig,
-        overrides: dict[str, str], axes: dict[str, int | None],
-        const_slices: dict[tuple[str, str], int],
+        self, graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileConfig, overrides: dict[str, str],
+        axes: dict[str, int | None], const_slices: dict[tuple[str, str], int],
     ) -> None:
         self.graph = graph
         self.n_tiles = n_tiles
@@ -608,9 +580,7 @@ class _MeshCompiler:
         self.const_slices = const_slices
         self.sram_bytes = cfg.sram_kb * 1024
         self.stages: list[MeshStage] = []
-        self.static_writes: tuple[list[tuple[int, bytes]], ...] = tuple(
-            [] for _ in range(n_tiles)
-        )
+        self.static_writes: tuple[list[tuple[int, bytes]], ...] = tuple([] for _ in range(n_tiles))
         self.input_addrs = {nm: tuple([] for _ in range(n_tiles)) for nm in graph.inputs}
         self.home: dict[str, list[int]] = {}
         self.prev_outputs: list[dict[str, int]] = [{} for _ in range(n_tiles)]
@@ -618,9 +588,7 @@ class _MeshCompiler:
         self.reduced: str | None = None
         self.reduced_bytes = 0
 
-    def tile_graph(
-        self, s: int, r: int, stage: _Stage, inputs: list[str], outputs: list[str]
-    ) -> IRGraph:
+    def tile_graph(self, s: int, r: int, stage: _Stage, inputs: list[str], outputs: list[str]) -> IRGraph:
         """Stage s for tile r as an IRGraph, with split weights cut to the tile's part."""
         stage_nodes, _, fused = stage
         g = self.graph
@@ -696,10 +664,7 @@ class _MeshCompiler:
         """Store the last all-reduce sum, and move outputs that sit at different addresses
         on different tiles to one address."""
         g, n_tiles = self.graph, self.n_tiles
-        spread = [
-            o for o in g.outputs
-            if o != self.reduced and o in self.home and len(set(self.home[o])) > 1
-        ]
+        spread = [o for o in g.outputs if o != self.reduced and o in self.home and len(set(self.home[o])) > 1]
         if self.reduced is None and not spread:
             return
         final_addr: dict[str, int] = {}
@@ -730,36 +695,29 @@ def _check_mesh_args(graph: IRGraph, n_tiles: int, shard: dict[str, str]) -> Non
     bad_tiles = not is_int(n_tiles) or n_tiles not in (1, 2, 4)
     if bad_tiles or not graph.outputs or (n_tiles > 1 and graph.states):
         raise ValueError(
-            f"Invalid compile_mesh(n_tiles={n_tiles}, outputs={len(graph.outputs)}, "
-            f"states={len(graph.states)})"
+            f"Invalid compile_mesh(n_tiles={n_tiles}, outputs={len(graph.outputs)}, states={len(graph.states)})"
         )
     for wn, mode in shard.items():
         if wn not in graph.weights or mode not in ("col", "row"):
             raise ValueError(f"Invalid shard spec ({wn!r}: {mode!r})")
         ws = graph.spec(wn)
-        split_dim = 0 if mode == "col" else 1
+        split_dim = _SPLIT_AXIS[mode]
         if ws.ndim != 2 or (n_tiles > 1 and ws.shape[split_dim] % n_tiles != 0):
-            raise ValueError(
-                f"Weight {wn!r} shape {ws.shape} invalid for {mode!r} shard on {n_tiles} tiles"
-            )
+            raise ValueError(f"Weight {wn!r} shape {ws.shape} invalid for {mode!r} shard on {n_tiles} tiles")
 
 
-def _compile_one_tile(
-    graph: IRGraph, cfg: TileConfig, fmt_overrides: dict[str, str] | None
-) -> CompiledMesh:
+def _compile_one_tile(graph: IRGraph, cfg: TileConfig, fmt_overrides: dict[str, str] | None) -> CompiledMesh:
     cg = compile_graph(graph, cfg=cfg, fmt_overrides=fmt_overrides)
     plan = cg.plan
     blobs = (*plan.qgraph.static_blobs.items(), *plan.qgraph.init_state_blobs.items())
     return CompiledMesh(
-        name=graph.name, n_tiles=1, cfg=cfg,
-        stages=[MeshStage((cg.program,), (cg.insts,), (cg.bank_proof,))],
+        name=graph.name, n_tiles=1, cfg=cfg, stages=[MeshStage((cg.program,), (cg.insts,), (cg.bank_proof,))],
         inputs=list(graph.inputs), outputs=list(graph.outputs), specs=dict(graph.tensors),
         input_addrs={nm: ([plan.dram_addrs[nm]],) for nm in graph.inputs},
         output_addrs={nm: plan.output_addrs[nm] for nm in graph.outputs},
         output_shard_axes={nm: None for nm in graph.outputs},
-        static_writes=([(plan.dram_addrs[nm], blob) for nm, blob in blobs],),
-        dram_size=max(64, cg.dram_used), gather_bounds=tuple(plan.qgraph.gather_bounds),
-        _single=cg,
+        static_writes=([(plan.dram_addrs[nm], blob) for nm, blob in blobs],), dram_size=max(64, cg.dram_used),
+        gather_bounds=tuple(plan.qgraph.gather_bounds), _single=cg,
     )
 
 
@@ -788,19 +746,16 @@ def compile_mesh(
             uses[x] = uses.get(x, 0) + 1
     overrides = dict(fmt_overrides or {})
     sram_bytes = cfg.sram_kb * 1024
-    axes, const_slices, stages = _plan_stages(
-        graph, nodes, n_tiles, shard, overrides, uses, sram_bytes
-    )
+    axes, const_slices, stages = _plan_stages(graph, nodes, n_tiles, shard, overrides, uses, sram_bytes)
     stage_inputs, stage_outputs = _stage_io(graph, stages)
     mc = _MeshCompiler(graph, n_tiles, shard, cfg, overrides, axes, const_slices)
     for s, stage in enumerate(stages):
         mc.compile_stage(s, stage, stage_inputs[s], stage_outputs[s])
     mc.final_stage()
     return CompiledMesh(
-        name=graph.name, n_tiles=n_tiles, cfg=cfg, stages=mc.stages,
-        inputs=list(graph.inputs), outputs=list(graph.outputs), specs=dict(graph.tensors),
-        input_addrs=mc.input_addrs, output_addrs={o: mc.home[o][0] for o in graph.outputs},
-        output_shard_axes={nm: axes[nm] for nm in graph.outputs},
-        static_writes=mc.static_writes, dram_size=max(64, mc.dram_base),
-        gather_bounds=tuple(gather_bounds(graph, nodes)),
+        name=graph.name, n_tiles=n_tiles, cfg=cfg, stages=mc.stages, inputs=list(graph.inputs),
+        outputs=list(graph.outputs), specs=dict(graph.tensors), input_addrs=mc.input_addrs,
+        output_addrs={o: mc.home[o][0] for o in graph.outputs},
+        output_shard_axes={nm: axes[nm] for nm in graph.outputs}, static_writes=mc.static_writes,
+        dram_size=max(64, mc.dram_base), gather_bounds=tuple(gather_bounds(graph, nodes)),
     )

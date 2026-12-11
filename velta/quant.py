@@ -13,8 +13,7 @@ FORMATS = ("mx4", "mx8", "bf16")
 BITS_PER_ELEM = {"mx4": 4.25, "mx8": 8.25, "bf16": 16.0}
 BLOCK_BYTES = {"mx4": 17, "mx8": 33, "bf16": 64}
 FP4_E2M1_LUT = np.array(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-    dtype=np.float32,
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32
 )
 _FP4_MIDPOINTS = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
 
@@ -210,9 +209,7 @@ def pack_blocks(qt: QuantTensor) -> bytes:
     return out.tobytes()
 
 
-def unpack_blocks(
-    raw: bytes | bytearray | memoryview, fmt: str, shape: tuple[int, ...]
-) -> QuantTensor:
+def unpack_blocks(raw: bytes | bytearray | memoryview, fmt: str, shape: tuple[int, ...]) -> QuantTensor:
     """Deserialize contiguous [scale | data] bytes (exact count, padded-buffer safe)."""
     nbytes = tensor_nbytes(shape, fmt)
     if len(raw) < nbytes:

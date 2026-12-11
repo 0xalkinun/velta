@@ -61,10 +61,7 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
         cfg, arch = raw, "llama"
     else:
         raise ValueError(f"Unsupported model_type {mtype!r} in {model_dir / 'config.json'}")
-    if "model.language_model.embed_tokens.weight" in st:
-        prefix = "model.language_model."
-    else:
-        prefix = "model."
+    prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     hidden = int(cfg["hidden_size"])
     n_total = int(cfg["num_hidden_layers"])
     n_used = n_total if n_layers is None else int(n_layers)
@@ -75,10 +72,7 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
     rope = cfg.get("rope_parameters") if isinstance(cfg.get("rope_parameters"), dict) else {}
     theta = float(rope.get("rope_theta", cfg.get("rope_theta", 10000.0)))
     rotary = float(rope.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 1.0)))
-    if arch == "qwen3_5":
-        layer_types = tuple(cfg["layer_types"][:n_used])
-    else:
-        layer_types = ("full_attention",) * n_used
+    layer_types = tuple(cfg["layer_types"][:n_used]) if arch == "qwen3_5" else ("full_attention",) * n_used
     raw_eos = cfg.get("eos_token_id", raw.get("eos_token_id"))
     if raw_eos is None:
         eos = []
@@ -88,16 +82,12 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
         eos = [raw_eos]
     tie = cfg.get("tie_word_embeddings", raw.get("tie_word_embeddings", False))
     return _ModelSpec(
-        arch=arch, prefix=prefix, hidden_size=hidden, num_layers=n_used,
-        vocab_size=int(cfg["vocab_size"]), rms_norm_eps=float(cfg.get("rms_norm_eps", 1e-5)),
-        tie_word_embeddings=bool(tie), num_attention_heads=n_heads,
-        num_key_value_heads=int(cfg.get("num_key_value_heads", n_heads)), head_dim=head_dim,
-        rope_theta=theta, rot_dim=int(round(head_dim * rotary)), layer_types=layer_types,
-        eos_token_ids=frozenset(int(t) for t in eos),
-        lin_nk=int(cfg.get("linear_num_key_heads", 0)),
-        lin_nv=int(cfg.get("linear_num_value_heads", 0)),
-        lin_dk=int(cfg.get("linear_key_head_dim", 0)),
-        lin_dv=int(cfg.get("linear_value_head_dim", 0)),
+        arch=arch, prefix=prefix, hidden_size=hidden, num_layers=n_used, vocab_size=int(cfg["vocab_size"]),
+        rms_norm_eps=float(cfg.get("rms_norm_eps", 1e-5)), tie_word_embeddings=bool(tie), num_attention_heads=n_heads,
+        num_key_value_heads=int(cfg.get("num_key_value_heads", n_heads)), head_dim=head_dim, rope_theta=theta,
+        rot_dim=int(round(head_dim * rotary)), layer_types=layer_types, eos_token_ids=frozenset(int(t) for t in eos),
+        lin_nk=int(cfg.get("linear_num_key_heads", 0)), lin_nv=int(cfg.get("linear_num_value_heads", 0)),
+        lin_dk=int(cfg.get("linear_key_head_dim", 0)), lin_dv=int(cfg.get("linear_value_head_dim", 0)),
         conv_k=int(cfg.get("linear_conv_kernel_dim", 4)),
     )
 
@@ -118,9 +108,7 @@ def _l2norm(g: IRGraph, x: str, eps: float = 1e-6) -> str:
     return g.alu("mul", x, g.sfu("rsqrt", sum_eps, out_dtype="fp32"), out_dtype="fp32")
 
 
-def _mlp_tail(
-    g: IRGraph, x1: str, st: SafetensorsStore, lp: str, norm_off: float, eps: float, fmt: str
-) -> str:
+def _mlp_tail(g: IRGraph, x1: str, st: SafetensorsStore, lp: str, norm_off: float, eps: float, fmt: str) -> str:
     """x1 + swiglu(rmsnorm(x1)): the second half of a decoder layer."""
     norm_w = st.load(lp + "post_attention_layernorm.weight") + norm_off
     h2 = g.rmsnorm(x1, g.const("post_norm", norm_w, "fp32"), eps=eps, out_dtype="bf16")
@@ -131,9 +119,7 @@ def _mlp_tail(
     return g.alu("add", x1, mlp, out_dtype="bf16")
 
 
-def _build_attn_layer(
-    spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str, max_ctx: int
-) -> IRGraph:
+def _build_attn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str, max_ctx: int) -> IRGraph:
     """One attention layer for one token. The KV cache is a state, written at set_pos."""
     lp = f"{spec.prefix}layers.{idx}."
     is_q35 = spec.arch == "qwen3_5"
@@ -266,19 +252,14 @@ def _build_gdn_layer(spec: _ModelSpec, st: SafetensorsStore, idx: int, fmt: str)
     return g
 
 
-def _build_head_graph(
-    spec: _ModelSpec, st: SafetensorsStore, embed_w: np.ndarray, fmt: str
-) -> IRGraph:
+def _build_head_graph(spec: _ModelSpec, st: SafetensorsStore, embed_w: np.ndarray, fmt: str) -> IRGraph:
     """Final norm and the output projection to logits."""
     g = IRGraph("lm_head")
     x = g.input("x", (1, spec.hidden_size), "bf16")
     off = 1.0 if spec.arch == "qwen3_5" else 0.0
     fnorm = g.const("fnorm", st.load(spec.prefix + "norm.weight") + off, "fp32")
     h = g.rmsnorm(x, fnorm, eps=spec.rms_norm_eps, out_dtype="bf16")
-    if spec.tie_word_embeddings or "lm_head.weight" not in st:
-        lm_w = embed_w
-    else:
-        lm_w = st.load("lm_head.weight")
+    lm_w = embed_w if spec.tie_word_embeddings or "lm_head.weight" not in st else st.load("lm_head.weight")
     g.mark_output(g.linear(h, g.weight("lm_head", lm_w, fmt), fmt=fmt, out_dtype="fp32"))
     return g
 
@@ -292,22 +273,14 @@ def _agg_exec(results: list[ExecResult], cfg: TileConfig) -> ExecResult:
     rd_beats = sum(r.axi_avg_beats * r.axi_bursts for r in results)
     wr_beats = sum(r.axi_wr_avg_beats * r.axi_wr_bursts for r in results)
     return ExecResult(
-        tag=results[0].tag if results else "",
-        cycles=cycles,
-        insts=sum(r.insts for r in results),
-        dma_cycles=sum(r.dma_cycles for r in results),
-        overlap_cycles=sum(r.overlap_cycles for r in results),
-        bank_conflicts=sum(r.bank_conflicts for r in results),
-        eff_dram_bw_gbs=eff_bw,
+        tag=results[0].tag if results else "", cycles=cycles, insts=sum(r.insts for r in results),
+        dma_cycles=sum(r.dma_cycles for r in results), overlap_cycles=sum(r.overlap_cycles for r in results),
+        bank_conflicts=sum(r.bank_conflicts for r in results), eff_dram_bw_gbs=eff_bw,
         dram_bw_util_pct=(100.0 * eff_bw / cfg.dram_bw_gbs) if cfg.dram_bw_gbs else 0.0,
-        energy_mj=sum(r.energy_mj for r in results),
-        axi_bursts=rd_bursts,
-        axi_avg_beats=(rd_beats / rd_bursts) if rd_bursts else 0.0,
-        mac_cycles=sum(r.mac_cycles for r in results),
-        vec_cycles=sum(r.vec_cycles for r in results),
-        icache_misses=sum(r.icache_misses for r in results),
-        axi_wr_bursts=wr_bursts,
-        axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
+        energy_mj=sum(r.energy_mj for r in results), axi_bursts=rd_bursts,
+        axi_avg_beats=(rd_beats / rd_bursts) if rd_bursts else 0.0, mac_cycles=sum(r.mac_cycles for r in results),
+        vec_cycles=sum(r.vec_cycles for r in results), icache_misses=sum(r.icache_misses for r in results),
+        axi_wr_bursts=wr_bursts, axi_wr_avg_beats=(wr_beats / wr_bursts) if wr_bursts else 0.0,
     )
 
 
@@ -315,9 +288,8 @@ class VeltaModel:
     """Compiled autoregressive LLM executing on a shared-DRAM VeltaBackend."""
 
     def __init__(
-        self, model_id: str, model_dir: Path, spec: _ModelSpec, fmt: str, max_ctx: int,
-        embed_weight: np.ndarray, layers: list[tuple[str, CompiledGraph]],
-        head: CompiledGraph | None, backend: VeltaBackend, dram_top: int,
+        self, model_id: str, model_dir: Path, spec: _ModelSpec, fmt: str, max_ctx: int, embed_weight: np.ndarray,
+        layers: list[tuple[str, CompiledGraph]], head: CompiledGraph | None, backend: VeltaBackend, dram_top: int,
     ) -> None:
         self.model_id = model_id
         self.model_dir = model_dir
@@ -420,9 +392,8 @@ class VeltaModel:
 
 
 def load_model(
-    model_id: str | Path, *, fmt: str = "mx8", backend: VeltaBackend | None = None,
-    cfg: TileConfig | None = None, max_ctx: int = 128, n_layers: int | None = None,
-    compute_logits: bool = True, dram_mb: int | None = None,
+    model_id: str | Path, *, fmt: str = "mx8", backend: VeltaBackend | None = None, cfg: TileConfig | None = None,
+    max_ctx: int = 128, n_layers: int | None = None, compute_logits: bool = True, dram_mb: int | None = None,
 ) -> VeltaModel:
     """Load a cached HF safetensors model and compile all layers onto a single VeltaBackend."""
     if max_ctx <= 0:
@@ -464,18 +435,12 @@ def load_model(
     need_mb = math.ceil((need_bytes + 4 * _MB) / _MB)
     if backend is None:
         if dram_mb is not None and dram_mb * _MB < need_bytes:
-            raise MemoryError(
-                f"Requested dram_mb={dram_mb} MB < required {need_bytes / _MB:.1f} MB "
-                f"for {model_id}"
-            )
+            raise MemoryError(f"Requested dram_mb={dram_mb} MB < required {need_bytes / _MB:.1f} MB for {model_id}")
         backend = SimBackend(dram_mb=dram_mb or need_mb, cfg=eff_cfg)
     else:
         backend_bytes = getattr(backend, "dram_size", None)
         if backend_bytes is not None and backend_bytes < need_bytes:
             raise MemoryError(
-                f"Backend DRAM ({backend_bytes / _MB:.1f} MB) < required "
-                f"{need_bytes / _MB:.1f} MB for {model_id}"
+                f"Backend DRAM ({backend_bytes / _MB:.1f} MB) < required {need_bytes / _MB:.1f} MB for {model_id}"
             )
-    return VeltaModel(
-        str(model_id), model_dir, spec, fmt, max_ctx, embed_w, layers, head, backend, cursor
-    )
+    return VeltaModel(str(model_id), model_dir, spec, fmt, max_ctx, embed_w, layers, head, backend, cursor)

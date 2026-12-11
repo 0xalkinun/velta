@@ -29,16 +29,12 @@ def _check_dram_range(addr: int, size: int, limit: int, name: str = "DRAM") -> N
     if addr < 0 or size < 0:
         raise ValueError(f"{name} range must be non-negative (got addr={addr}, size={size})")
     if addr + size > limit:
-        raise MemoryError(
-            f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)"
-        )
+        raise MemoryError(f"{name} access [0x{addr:x}, 0x{addr + size:x}) exceeds limit ({limit} bytes)")
 
 
 def _check_program(program: bytes, *, max_insts: int = PROG_LEN_MAX) -> int:
     if len(program) == 0 or len(program) % 16 != 0:
-        raise ValueError(
-            f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)"
-        )
+        raise ValueError(f"Program must be non-empty and a multiple of 16 bytes (got {len(program)} bytes)")
     n_insts = len(program) // 16
     if n_insts > max_insts:
         raise ValueError(f"Program has {n_insts} instructions, exceeding limit of {max_insts}")
@@ -51,13 +47,10 @@ def _align_prog_base(dram_used: int, prog_len: int, dram_limit: int | None = Non
     end = prog_base + prog_len
     if dram_limit is not None and end > dram_limit:
         raise MemoryError(
-            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size "
-            f"({dram_limit} bytes)"
+            f"Program ({prog_len} bytes at 0x{prog_base:x}) exceeds mapped DRAM size ({dram_limit} bytes)"
         )
     if end > DRAM_ADDR_LIMIT:
-        raise ValueError(
-            f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})"
-        )
+        raise ValueError(f"Program end 0x{end:x} exceeds 40-bit DRAM address limit (0x{DRAM_ADDR_LIMIT:x})")
     return prog_base
 
 
@@ -172,16 +165,9 @@ class SimBackend(VeltaBackend):
         st = self.sim.run(program)
         self.last_sim_stats = st
         return ExecResult(
-            tag=self.tag,
-            cycles=st.total_cycles,
-            insts=st.insts_executed,
-            dma_cycles=st.dma_busy_cycles,
-            overlap_cycles=st.overlap_cycles,
-            bank_conflicts=st.bank_conflicts,
-            eff_dram_bw_gbs=st.eff_dram_bw_gbs,
-            dram_bw_util_pct=st.dram_bw_util_pct,
-            energy_mj=st.energy_mj,
-            mac_cycles=st.mac_busy_cycles,
+            tag=self.tag, cycles=st.total_cycles, insts=st.insts_executed, dma_cycles=st.dma_busy_cycles,
+            overlap_cycles=st.overlap_cycles, bank_conflicts=st.bank_conflicts, eff_dram_bw_gbs=st.eff_dram_bw_gbs,
+            dram_bw_util_pct=st.dram_bw_util_pct, energy_mj=st.energy_mj, mac_cycles=st.mac_busy_cycles,
             vec_cycles=st.vec_busy_cycles,
         )
 
@@ -217,14 +203,8 @@ class VerilatorAXIBackend(_NativeWrapper):
     """Drives Vvelta_axi_top RTL via C++17 libvelta [verilator-axi4*]."""
 
     def __init__(
-        self,
-        axi_bin: str | Path | None = None,
-        dram_mb: int = 128,
-        cfg: TileConfig = RTL_EXACT_CFG,
-        *,
-        dram_mode: str = "fixed",
-        clk_mhz: float = 0.0,
-        timeout_ms: int = 0,
+        self, axi_bin: str | Path | None = None, dram_mb: int = 128, cfg: TileConfig = RTL_EXACT_CFG, *,
+        dram_mode: str = "fixed", clk_mhz: float = 0.0, timeout_ms: int = 0,
     ) -> None:
         if dram_mb <= 0:
             raise ValueError(f"dram_mb must be positive (got {dram_mb})")
@@ -236,8 +216,7 @@ class VerilatorAXIBackend(_NativeWrapper):
         bin_path = axi_bin or os.environ.get("VELTA_VERILATOR_BIN")
         if not bin_path or not Path(bin_path).is_file():
             raise FileNotFoundError(
-                f"Verilator AXI4 binary not found: {bin_path!r} "
-                "(pass axi_bin=... or set VELTA_VERILATOR_BIN)"
+                f"Verilator AXI4 binary not found: {bin_path!r} (pass axi_bin=... or set VELTA_VERILATOR_BIN)"
             )
         if not os.access(bin_path, os.X_OK):
             raise PermissionError(f"Verilator AXI4 binary is not executable: {bin_path!r}")
@@ -245,13 +224,8 @@ class VerilatorAXIBackend(_NativeWrapper):
 
         self.axi_bin = Path(bin_path)
         self._native = NativeBackend(
-            kind="verilator",
-            verilator_bin=self.axi_bin,
-            dram_mb=dram_mb,
-            cfg=cfg,
-            dram_mode=dram_mode,
-            clk_mhz=clk_val,
-            timeout_ms=timeout_ms,
+            kind="verilator", verilator_bin=self.axi_bin, dram_mb=dram_mb, cfg=cfg, dram_mode=dram_mode,
+            clk_mhz=clk_val, timeout_ms=timeout_ms,
         )
         self.cfg = self._native.cfg
         self.tag = self._native.tag
@@ -273,15 +247,8 @@ class FPGAMmioBackend(_NativeWrapper):
     """
 
     def __init__(
-        self,
-        ctrl_path: str | Path,
-        dram_path: str | Path,
-        *,
-        ctrl_size: int = 4096,
-        dram_size: int = 64 * 1024 * 1024,
-        dram_offset: int = 0,
-        timeout_ms: float = 30_000.0,
-        cfg: TileConfig = RTL_EXACT_CFG,
+        self, ctrl_path: str | Path, dram_path: str | Path, *, ctrl_size: int = 4096, dram_size: int = 64 * 1024 * 1024,
+        dram_offset: int = 0, timeout_ms: float = 30_000.0, cfg: TileConfig = RTL_EXACT_CFG,
     ) -> None:
         if ctrl_size <= 0:
             raise ValueError(f"ctrl_size must be positive (got {ctrl_size})")
@@ -298,14 +265,8 @@ class FPGAMmioBackend(_NativeWrapper):
         self._dram_offset = dram_offset
         self._timeout_ms = eff_timeout
         self._native = NativeBackend(
-            kind="mmio",
-            ctrl_path=ctrl_path,
-            dram_path=dram_path,
-            ctrl_size=ctrl_size,
-            dram_size=dram_size,
-            dram_offset=dram_offset,
-            timeout_ms=max(1, int(math.ceil(eff_timeout))),
-            cfg=cfg,
+            kind="mmio", ctrl_path=ctrl_path, dram_path=dram_path, ctrl_size=ctrl_size, dram_size=dram_size,
+            dram_offset=dram_offset, timeout_ms=max(1, int(math.ceil(eff_timeout))), cfg=cfg,
         )
         self.cfg = self._native.cfg
         self.tag = self._native.tag
@@ -314,9 +275,7 @@ class FPGAMmioBackend(_NativeWrapper):
     def load_program(self, program: bytes) -> None:
         self._native.load_program(program)
 
-    def execute(
-        self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None
-    ) -> ExecResult:
+    def execute(self, program: bytes, dram_used: int = 0, *, timeout_ms: float | None = None) -> ExecResult:
         """Run a program. timeout_ms overrides the backend's timeout for this run only."""
         _check_program(program, max_insts=PROG_LEN_MAX)
         _check_dram_range(0, dram_used, self.dram_size)

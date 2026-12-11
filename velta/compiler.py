@@ -105,9 +105,7 @@ def pack_inputs(
         if _is_float_or_bool(arr):
             raise TypeError(f"Gather index {idx_nm!r} must be integer, got {arr.dtype}")
         if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= n_rows):
-            raise IndexError(
-                f"Gather index {idx_nm!r} OOB [0, {n_rows}): min={arr.min()}, max={arr.max()}"
-            )
+            raise IndexError(f"Gather index {idx_nm!r} OOB [0, {n_rows}): min={arr.min()}, max={arr.max()}")
     packed: dict[str, bytes] = {}
     for nm in names:
         spec = specs[nm]
@@ -202,19 +200,14 @@ def _bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, boo
     return mask, in_bounds
 
 
-def verify_zero_bank_conflicts(
-    program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG
-) -> BankProof:
+def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG) -> BankProof:
     """Check a program statically for SRAM bank conflicts, OOB accesses, and a missing HALT.
 
     A conflict is a DMA and a compute instruction that may use the same SRAM bank between
     WAITs. Two DMAs are not checked against each other, and LOOP bodies are walked at
     most twice.
     """
-    if isinstance(program, (bytes, bytearray, memoryview)):
-        insts = decode_program(program)
-    else:
-        insts = list(program)
+    insts = decode_program(program) if isinstance(program, (bytes, bytearray, memoryview)) else list(program)
     if not insts:
         return BankProof(False, 0, 0, 0, 0, "Empty program (missing HALT)")
     sram_bytes = cfg.sram_kb * 1024
@@ -320,9 +313,7 @@ def _check_graph(graph: IRGraph) -> None:
             raise ValueError(f"Node {nd.output!r} ({nd.op}) references undefined input")
         defined.add(nd.output)
     bad_output = any(nm not in defined for nm in graph.outputs)
-    bad_update = any(
-        st not in graph.states or src not in defined for st, src in graph.state_updates.items()
-    )
+    bad_update = any(st not in graph.states or src not in defined for st, src in graph.state_updates.items())
     bad_row_write = any(
         st not in graph.states or src not in defined or st in graph.state_updates
         for st, src, _, _ in graph.state_row_writes
@@ -331,9 +322,7 @@ def _check_graph(graph: IRGraph) -> None:
         raise ValueError("Invalid graph outputs, state_updates, or state_row_writes")
 
 
-def _live_nodes(
-    graph: IRGraph, live: set[str]
-) -> tuple[list[IRNode], list[tuple[str, str, int, int]]]:
+def _live_nodes(graph: IRGraph, live: set[str]) -> tuple[list[IRNode], list[tuple[str, str, int, int]]]:
     """The live nodes in order, and the state row writes with their position remapped.
 
     write_state_row records how many nodes existed when it was called. That becomes the
@@ -367,9 +356,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
     nodes, row_writes = _live_nodes(graph, live)
     overrides = dict(fmt_overrides or {})
     tensors = dict(graph.tensors)
-    read_directly = {
-        inp for nd in nodes for k, inp in enumerate(nd.inputs) if not _is_linear_weight(nd, k)
-    }
+    read_directly = {inp for nd in nodes for k, inp in enumerate(nd.inputs) if not _is_linear_weight(nd, k)}
     alias_of = {nm: nm for nm in tensors}
     static_blobs: dict[str, bytes] = {}
     linear_fmts: dict[str, str] = {}
@@ -407,9 +394,7 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             const_idx = graph.consts.get(alias_of.get(idx, idx))
             if const_idx is not None and const_idx.size:
                 if int(const_idx.min()) < 0 or int(const_idx.max()) >= n_rows:
-                    raise IndexError(
-                        f"Constant gather indices {idx!r} OOB for table {table!r} (V={n_rows})"
-                    )
+                    raise IndexError(f"Constant gather indices {idx!r} OOB for table {table!r} (V={n_rows})")
         new_nodes.append(nd)
 
     for w, arr in graph.weights.items():
@@ -420,12 +405,10 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             static_blobs[c] = pack_array(arr, tensors[c].dtype)
     init_state_blobs = {s: pack_array(arr, tensors[s].dtype) for s, arr in graph.states.items()}
     return QuantizedGraph(
-        name=graph.name, tensors=tensors, nodes=new_nodes,
-        inputs=list(graph.inputs), outputs=list(graph.outputs), states=list(graph.states),
-        state_updates=dict(graph.state_updates), state_row_writes=row_writes,
+        name=graph.name, tensors=tensors, nodes=new_nodes, inputs=list(graph.inputs), outputs=list(graph.outputs),
+        states=list(graph.states), state_updates=dict(graph.state_updates), state_row_writes=row_writes,
         static_blobs=static_blobs, init_state_blobs=init_state_blobs, linear_fmts=linear_fmts,
-        streamed_weights=streamed, gather_tables=gather_tables,
-        gather_bounds=gather_bounds(graph, nodes),
+        streamed_weights=streamed, gather_tables=gather_tables, gather_bounds=gather_bounds(graph, nodes),
     )
 
 
@@ -744,9 +727,7 @@ class _Allocator:
         return ops, output_addrs
 
 
-def pass_allocate_sram(
-    qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: int = 0
-) -> AllocationPlan:
+def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: int = 0) -> AllocationPlan:
     """Pass 2: partition the banks, lay out DRAM, and place tensors in SRAM.
 
     DRAM holds weights and consts, then states, then inputs, then other tensors as
@@ -777,13 +758,10 @@ def pass_allocate_sram(
             al.row_writes(i, node_post[i])
     post_ops, output_addrs = al.final_ops()
     return AllocationPlan(
-        qgraph=qgraph, cfg=cfg,
-        dram_base=dram_base, static_end=static_end, state_end=state_end, dram_used=al.dram_end,
-        dram_addrs=al.dram_addrs, output_addrs=output_addrs, alias_of=al.alias_of,
-        init_ops=init_ops, node_pre=node_pre, node_post=node_post, node_locs=node_locs,
-        post_ops=post_ops,
-        weight_banks=weight_banks, gather_bank=gather_bank, scratch_bank=scratch_bank,
-        num_spills=al.num_spills, num_reloads=al.num_reloads, spill_bytes=al.spill_bytes,
+        qgraph=qgraph, cfg=cfg, dram_base=dram_base, static_end=static_end, state_end=state_end, dram_used=al.dram_end,
+        dram_addrs=al.dram_addrs, output_addrs=output_addrs, alias_of=al.alias_of, init_ops=init_ops, node_pre=node_pre,
+        node_post=node_post, node_locs=node_locs, post_ops=post_ops, weight_banks=weight_banks, gather_bank=gather_bank,
+        scratch_bank=scratch_bank, num_spills=al.num_spills, num_reloads=al.num_reloads, spill_bytes=al.spill_bytes,
         peak_sram_bytes=al.pool.peak,
     )
 
@@ -965,8 +943,7 @@ class _Lowerer:
         self._dma_wait(dma_store(src, loc[1] + off, nbytes, slot=0))
 
     def _emit_flat(
-        self, make: Callable[[int, int, int, int], Inst], dst: int, src: int, n: int,
-        src_bytes: int, dst_bytes: int,
+        self, make: Callable[[int, int, int, int], Inst], dst: int, src: int, n: int, src_bytes: int, dst_bytes: int
     ) -> None:
         """Apply a one-input vector op to n contiguous elements. make(dst, src, rows, cols)."""
         for off, rows, cols in _flat_chunks(n):
@@ -993,9 +970,7 @@ class _Lowerer:
             s = src + off * src_bytes
             self.emit_comp(alu(AluOp.CAST, d, s, 0, rows, cols, Bcast.ELEM, flags))
 
-    def _copy_loc(
-        self, dst: Loc, dst_off: int, src: Loc, src_off: int, nbytes: int, wide32: bool
-    ) -> None:
+    def _copy_loc(self, dst: Loc, dst_off: int, src: Loc, src_off: int, nbytes: int, wide32: bool) -> None:
         """Copy nbytes between any two locations. DRAM to DRAM goes through scratch."""
         if nbytes <= 0:
             return
@@ -1035,8 +1010,7 @@ class _Lowerer:
         return self.insts
 
     def _lower_unary(
-        self, make: Callable[[int, int, int, int], Inst], x_nm: str, out_nm: str,
-        locs: dict[str, Loc],
+        self, make: Callable[[int, int, int, int], Inst], x_nm: str, out_nm: str, locs: dict[str, Loc]
     ) -> None:
         sx = self.qg.tensors[x_nm]
         so = self.qg.tensors[out_nm]
@@ -1090,10 +1064,7 @@ class _Lowerer:
             load_w(bufs[0], sched[0], 0)
             for ti, (n0, nc, k0, kc, ki) in enumerate(sched):
                 slot = ti & 1  # tile ti is in bufs[slot], loaded on DMA slot `slot`
-                if direct_x:
-                    x_sram = x_loc[1] + m0 * k * 2
-                else:
-                    x_sram = self._stage_linear_x(x_loc, xs, m0, mc, k, k0, kc)
+                x_sram = x_loc[1] + m0 * k * 2 if direct_x else self._stage_linear_x(x_loc, xs, m0, mc, k, k0, kc)
                 if ti > 0:
                     self.sync_comp()
                 self.sync_dma(1 << slot)
@@ -1143,9 +1114,7 @@ class _Lowerer:
             m_tile = min(m_tile, self.scr_h // (n_tile * 4))
         return k_tiles, n_tiles, max(1, m_tile), direct_x, direct_y
 
-    def _stage_linear_x(
-        self, x_loc: Loc, xs: TensorSpec, m0: int, mc: int, k: int, k0: int, kc: int
-    ) -> int:
+    def _stage_linear_x(self, x_loc: Loc, xs: TensorSpec, m0: int, mc: int, k: int, k0: int, kc: int) -> int:
         """Copy rows m0:m0+mc, columns k0:k0+kc of x into scratch a as bf16."""
         self.sync_comp()
         x_bytes = xs.elem_bytes
@@ -1172,9 +1141,7 @@ class _Lowerer:
             self._cast_sram(self.scr_a, self.scr_b, mc * kc, True, False)
         return self.scr_a
 
-    def _store_linear_tile(
-        self, y_loc: Loc, ys: TensorSpec, m0: int, mc: int, n: int, n0: int, nc: int
-    ) -> None:
+    def _store_linear_tile(self, y_loc: Loc, ys: TensorSpec, m0: int, mc: int, n: int, n0: int, nc: int) -> None:
         """Move a finished [mc, nc] fp32 tile from scratch c to y, as bf16 unless y is fp32."""
         out_fp32 = ys.dtype == "fp32"
         eb = ys.elem_bytes
@@ -1224,8 +1191,7 @@ class _Lowerer:
         direct = direct and n <= _DIM_MAX and k <= _DIM_MAX
         # Hardware TRANSPOSE_B means b is [k, n]: the opposite of the IR flag.
         flags = gemm_flags(
-            transpose_b=not nd.attrs["transpose_b"], src1_fp32=sb.dtype == "fp32",
-            out_fp32=sc.dtype == "fp32",
+            transpose_b=not nd.attrs["transpose_b"], src1_fp32=sb.dtype == "fp32", out_fp32=sc.dtype == "fp32"
         )
         for idx in itertools.product(*(range(d) for d in batch)):
             a_off = _dot(idx, a_strides) * sa.elem_bytes
@@ -1237,9 +1203,7 @@ class _Lowerer:
             else:
                 self._gemm_tiled(nd, locs, a_off, b_off, c_off)
 
-    def _gemm_tiled(
-        self, nd: IRNode, locs: dict[str, Loc], a_off: int, b_off: int, c_off: int
-    ) -> None:
+    def _gemm_tiled(self, nd: IRNode, locs: dict[str, Loc], a_off: int, b_off: int, c_off: int) -> None:
         """One batch item of a gemm, tiled through scratch: a in a, b in b, fp32 c in c."""
         sa, sb, sc, m, n, k = self._gemm_shapes(nd)
         b_is_nk = bool(nd.attrs["transpose_b"])
@@ -1261,9 +1225,7 @@ class _Lowerer:
                     self._stage_gemm_a(a_loc, sa, a_off, k, (m0, mc), (k0, kc))
                     self._stage_gemm_b(b_loc, sb, b_off, b_is_nk, n, k, (n0, nc), (k0, kc))
                     flags = base_flags | gemm_flags(accumulate=ki > 0, out_fp32=True)
-                    self.emit_comp(gemm(
-                        self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, flags
-                    ))
+                    self.emit_comp(gemm(self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, flags))
                 if c_fp32:
                     src = self.scr_c
                 else:
@@ -1274,8 +1236,7 @@ class _Lowerer:
                     self._copy_loc(c_loc, dst_off, ("sram", src), r * nc * ceb, nc * ceb, c_fp32)
 
     def _stage_gemm_a(
-        self, a_loc: Loc, sa: TensorSpec, a_off: int, k: int,
-        m_tile: tuple[int, int], k_tile: tuple[int, int],
+        self, a_loc: Loc, sa: TensorSpec, a_off: int, k: int, m_tile: tuple[int, int], k_tile: tuple[int, int]
     ) -> None:
         """Copy the (m, k) tile of a into scratch a as bf16."""
         (m0, mc), (k0, kc) = m_tile, k_tile
@@ -1304,9 +1265,7 @@ class _Lowerer:
         n_rows, row_len = (nc, kc) if b_is_nk else (kc, nc)
         for r in range(n_rows):
             start = (n0 + r) * k + k0 if b_is_nk else (k0 + r) * n + n0
-            self._copy_loc(
-                scratch, r * row_len * beb, b_loc, b_off + start * beb, row_len * beb, b_fp32
-            )
+            self._copy_loc(scratch, r * row_len * beb, b_loc, b_off + start * beb, row_len * beb, b_fp32)
 
     # --- vector ops ---
 
@@ -1315,9 +1274,7 @@ class _Lowerer:
         x_fp32 = self.qg.tensors[nd.inputs[0]].dtype == "fp32"
         out_fp32 = self.qg.tensors[nd.output].dtype == "fp32"
         flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
-        self._lower_unary(
-            lambda d, s, r, c: sfu(op, d, s, r, c, flags), nd.inputs[0], nd.output, locs
-        )
+        self._lower_unary(lambda d, s, r, c: sfu(op, d, s, r, c, flags), nd.inputs[0], nd.output, locs)
 
     def _lower_alu(self, nd: IRNode, locs: dict[str, Loc]) -> None:
         if len(nd.inputs) == 2:
@@ -1327,10 +1284,7 @@ class _Lowerer:
         x_fp32 = self.qg.tensors[nd.inputs[0]].dtype == "fp32"
         out_fp32 = self.qg.tensors[nd.output].dtype == "fp32"
         flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
-        self._lower_unary(
-            lambda d, s, r, c: alu(op, d, s, 0, r, c, Bcast.ELEM, flags),
-            nd.inputs[0], nd.output, locs,
-        )
+        self._lower_unary(lambda d, s, r, c: alu(op, d, s, 0, r, c, Bcast.ELEM, flags), nd.inputs[0], nd.output, locs)
 
     def _lower_binary_alu(self, nd: IRNode, locs: dict[str, Loc]) -> None:
         """out = x <op> y with NumPy broadcasting.
@@ -1403,8 +1357,7 @@ class _Lowerer:
                     self._alu_2d(op, out_row, x, y_elem, 1, c_dim, Bcast.SCALAR)
 
     def _alu_2d(
-        self, op: AluOp, out: _Operand, src0: _Operand, src1: _Operand,
-        rows: int, cols: int, bcast: Bcast,
+        self, op: AluOp, out: _Operand, src0: _Operand, src1: _Operand, rows: int, cols: int, bcast: Bcast
     ) -> None:
         """out = src0 <op> src1 over [rows, cols], with src1 broadcast by `bcast`.
 
@@ -1482,9 +1435,7 @@ class _Lowerer:
         else:
             self._reduce_inner_axis(op, nd.attrs["axis"], sx, so, xl, yl)
 
-    def _reduce_last_axis(
-        self, op: ReduceOp, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc
-    ) -> None:
+    def _reduce_last_axis(self, op: ReduceOp, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc) -> None:
         x_fp32, out_fp32 = sx.dtype == "fp32", so.dtype == "fp32"
         xeb, oeb = sx.elem_bytes, so.elem_bytes
         flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
@@ -1515,9 +1466,7 @@ class _Lowerer:
             if yl[0] == "dram":
                 self._from_sram(yl, r * oeb, oeb, dst, wide32=out_fp32)
 
-    def _reduce_inner_axis(
-        self, op: ReduceOp, axis: int, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc
-    ) -> None:
+    def _reduce_inner_axis(self, op: ReduceOp, axis: int, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc) -> None:
         """Reduce a non-last axis: gather its strided elements into scratch, then reduce."""
         x_fp32, out_fp32 = sx.dtype == "fp32", so.dtype == "fp32"
         xeb, oeb = sx.elem_bytes, so.elem_bytes
@@ -1661,11 +1610,9 @@ class CompiledGraph:
         plan, proof = self.plan, self.bank_proof
         return {
             "name": self.name, "insts": len(self.insts), "program_bytes": len(self.program),
-            "dram_base": self.dram_base, "dram_used": self.dram_used,
-            "static_bytes": self.static_end - self.dram_base,
-            "state_bytes": self.state_end - self.static_end,
-            "peak_sram_bytes": plan.peak_sram_bytes, "spills": plan.num_spills,
-            "reloads": plan.num_reloads, "spill_bytes": plan.spill_bytes,
+            "dram_base": self.dram_base, "dram_used": self.dram_used, "static_bytes": self.static_end - self.dram_base,
+            "state_bytes": self.state_end - self.static_end, "peak_sram_bytes": plan.peak_sram_bytes,
+            "spills": plan.num_spills, "reloads": plan.num_reloads, "spill_bytes": plan.spill_bytes,
             "bank_proof_verified": proof.verified, "bank_conflicts_static": proof.conflicts,
             "overlap_pairs_static": proof.overlap_pairs,
         }
@@ -1740,9 +1687,7 @@ class CompiledGraph:
             return
         for _, _, _, max_pos in self.pos_patches:
             if pos >= max_pos:
-                raise IndexError(
-                    f"pos={pos} out of bounds for max_pos={max_pos} in graph {self.name!r}"
-                )
+                raise IndexError(f"pos={pos} out of bounds for max_pos={max_pos} in graph {self.name!r}")
         prog = bytearray(self.program)
         for idx, base_addr, pos_bytes, _ in self.pos_patches:
             old = self.insts[idx]
@@ -1782,8 +1727,7 @@ class CompiledGraph:
 
 
 def compile_graph(
-    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None,
-    *, dram_base: int = 0,
+    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None, *, dram_base: int = 0
 ) -> CompiledGraph:
     """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check."""
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
@@ -1792,12 +1736,9 @@ def compile_graph(
     insts = lowerer.lower()
     proof = verify_zero_bank_conflicts(insts, cfg)
     if not proof.verified:
-        raise RuntimeError(
-            f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}"
-        )
+        raise RuntimeError(f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}")
     return CompiledGraph(
-        name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts,
-        bank_proof=proof, plan=plan, dram_base=plan.dram_base, static_end=plan.static_end,
-        state_end=plan.state_end, dram_used=plan.dram_used,
+        name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts, bank_proof=proof, plan=plan,
+        dram_base=plan.dram_base, static_end=plan.static_end, state_end=plan.state_end, dram_used=plan.dram_used,
         pos_patches=tuple(lowerer.pos_patches),
     )
