@@ -93,31 +93,14 @@ ALU_UNARY = frozenset({AluOp.NEG, AluOp.ABS, AluOp.COPY, AluOp.CAST})
 
 
 def vec_flags(src0_fp32: bool = False, src1_fp32: bool = False, out_fp32: bool = False) -> int:
-    """The VecFlag bits for an ALU, SFU, or REDUCE instruction."""
-    flags = 0
-    if src0_fp32:
-        flags |= VecFlag.SRC0_FP32
-    if src1_fp32:
-        flags |= VecFlag.SRC1_FP32
-    if out_fp32:
-        flags |= VecFlag.OUT_FP32
-    return int(flags)
+    return VecFlag.SRC0_FP32 * bool(src0_fp32) | VecFlag.SRC1_FP32 * bool(src1_fp32) | VecFlag.OUT_FP32 * bool(out_fp32)
 
 
 def gemm_flags(
     accumulate: bool = False, out_fp32: bool = False, transpose_b: bool = False, src1_fp32: bool = False
 ) -> int:
-    """The GemmFlag bits for a GEMM instruction."""
-    flags = 0
-    if accumulate:
-        flags |= GemmFlag.ACCUMULATE
-    if out_fp32:
-        flags |= GemmFlag.OUT_FP32
-    if transpose_b:
-        flags |= GemmFlag.TRANSPOSE_B
-    if src1_fp32:
-        flags |= GemmFlag.SRC1_FP32
-    return int(flags)
+    flags = GemmFlag.ACCUMULATE * bool(accumulate) | GemmFlag.OUT_FP32 * bool(out_fp32)
+    return flags | GemmFlag.TRANSPOSE_B * bool(transpose_b) | GemmFlag.SRC1_FP32 * bool(src1_fp32)
 
 
 def _u(name: str, val: object, hi: int, lbl: object, lo: int = 0) -> int:
