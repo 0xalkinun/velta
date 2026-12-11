@@ -499,8 +499,9 @@ def small_bundle(sim: TileSim, tmp_path: Path) -> Path:
 def test_cosim_bundle_without_timing_key_still_verifies(cfg: TileConfig, tmp_path: Path) -> None:
     # Bundles written before `timing` or `numerics` existed have no such keys in tile_cfg.
     bundle = tmp_path / "old"
+    sim = TileSim(dram_mb=4, cfg=replace(cfg, numerics="fast"))  # what such bundles used
     export_cosim_bundle(
-        bundle, sim=TileSim(dram_mb=4, cfg=cfg), program=COPY_16_BYTES[:-1] + EXP2_X1024, dram_used=32,
+        bundle, sim=sim, program=COPY_16_BYTES[:-1] + EXP2_X1024, dram_used=32,
         outputs=[{"name": "ok", "dram_addr": 16, "size": 16}],
     )
     manifest_path = bundle / "manifest.json"
