@@ -494,22 +494,10 @@ def test_qwen35_mx8_predicts_paris(qwen35_mx8) -> None:
 @pytest.mark.slow
 @pytest.mark.torch
 @pytest.mark.hf(QWEN35)
-def test_qwen35_mx8_matches_transformers(qwen35_mx8, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_qwen35_mx8_matches_transformers(qwen35_mx8) -> None:
     transformers = pytest.importorskip("transformers")
-    qwen3_5 = pytest.importorskip(
-        "transformers.models.qwen3_5.modeling_qwen3_5", reason="this transformers version has no Qwen3.5 support"
-    )
+    pytest.importorskip("transformers.models.qwen3_5", reason="this transformers version has no Qwen3.5 support")
     import torch
-
-    # Force the plain PyTorch code paths, not optional fused kernels.
-    for name in (
-        "chunk_gated_delta_rule",
-        "fused_recurrent_gated_delta_rule",
-        "causal_conv1d_fn",
-        "causal_conv1d_update",
-        "FusedRMSNormGated",
-    ):
-        monkeypatch.setattr(qwen3_5, name, None, raising=False)
 
     model, logits, _ = qwen35_mx8
     hf_model = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(
