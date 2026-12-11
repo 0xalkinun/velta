@@ -10,7 +10,7 @@ those programs.
 Open source, in this repo (AGPL-3.0-or-later):
 
 - the compiler: graph IR, SRAM allocator, code generator, and a bank-conflict check
-- `TileSim`, the functional and cycle-level simulator, with three timing configs
+- `TileSim`, the functional and cycle-level simulator, with two timing configs
 - a PyTorch frontend (`velta.compile`, built on `torch.export`)
 - `@velta.kernel`, a small Python DSL for writing kernels by hand
 - an LLM runner for SmolLM-135M and Qwen3.5-0.8B
@@ -276,7 +276,6 @@ and argmax.
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
 | `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | compute fitted to the RTL | 16.91 tok/s | 24.28 tok/s | 1.39 tok/s | `--cfg rtl` |
 | `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | idealized | 81.24 tok/s | 112.39 tok/s | 9.67 tok/s | `--cfg kintex7` |
-| `EDGE_LPDDR5X_CFG`, hypothetical | 1 GHz | 68 GB/s | idealized | 381.43 tok/s | 455.46 tok/s | 61.47 tok/s | `--cfg edge` |
 
 Commands to reproduce the table. Swap `--fmt` and `--cfg` for other cells, and add
 `--max-ctx 16` or `--max-ctx 1024` for the context numbers:
@@ -292,17 +291,14 @@ How to read this table:
 
 - `RTL_EXACT_CFG` is the only config with compute cycle formulas fitted to the RTL. It
   models the commercial RTL: 128-bit AXI memory bus, 8 vector lanes, and 1 MB SRAM. DMA
-  uses the same bandwidth formula as the other configs. No fit error is published. You
+  uses the same bandwidth formula as the other config. No fit error is published. You
   cannot check the fit with this repo alone.
-- `KINTEX7_480T_CFG` and `EDGE_LPDDR5X_CFG` use an idealized cost model. A GEMM takes
-  8 + ceil(M·N·K / 128) cycles. Every vector instruction takes 4 + ceil(n / 32) cycles
-  whatever the op. For example, `exp2` over 1,024 values takes 7,168 cycles on
-  `RTL_EXACT_CFG` and 36 on the idealized configs
-  ([how to check](docs/isa.md#4-timing-configs)).
+- `KINTEX7_480T_CFG` uses an idealized cost model. A GEMM takes 8 + ceil(M·N·K / 128)
+  cycles. Every vector instruction takes 4 + ceil(n / 32) cycles whatever the op. For
+  example, `exp2` over 1,024 values takes 7,168 cycles on `RTL_EXACT_CFG` and 36 on
+  `KINTEX7_480T_CFG` ([how to check](docs/isa.md#4-timing-configs)).
 - `KINTEX7_480T_CFG` is also a what-if. It has 32 vector lanes and the idealized timing
   model, while the RTL has 8. It does not predict the RTL on a Kintex-7 board.
-- `EDGE_LPDDR5X_CFG` describes a chip that does not exist: 1 GHz, LPDDR5X memory,
-  4 MB SRAM, and 32 vector lanes. No RTL implements it. Treat its row as a what-if.
 
 ## Known limitations
 
@@ -317,8 +313,8 @@ How to read this table:
   checks every output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
   not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds GEMM
   products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)). This
-  model is slower than NumPy float32. `KINTEX7_480T_CFG` and `EDGE_LPDDR5X_CFG` use
-  NumPy float32 (`numerics="fast"`), whose last bits can differ across machines.
+  model is slower than NumPy float32. `KINTEX7_480T_CFG` uses NumPy float32
+  (`numerics="fast"`), whose last bits can differ across machines.
   `verify_cosim_bundle` checks only that the simulator reproduces its own output.
 - **The bank-conflict check is narrow.** It catches DMA and compute instructions that may
   touch the same SRAM bank between `WAIT`s. It does not check two DMAs against each
@@ -361,7 +357,7 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/quant.py` | MX4, MX8, BF16 packing |
 | `velta/ir.py` | Graph IR (10 ops) and helpers such as `rmsnorm`, `sdpa`, `conv2d` |
 | `velta/compiler.py` | Compiler and bank-conflict check |
-| `velta/sim.py` | `TileSim` and the three timing configs |
+| `velta/sim.py` | `TileSim` and the two timing configs |
 | `velta/numerics.py` | Bit-exact model of the RTL arithmetic |
 | `velta/torch_frontend.py` | PyTorch frontend |
 | `velta/dsl.py` | `@velta.kernel` DSL |

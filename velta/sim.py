@@ -79,11 +79,6 @@ KINTEX7_480T_CFG = TileConfig(
     name="Velta-Kintex7-480T", clock_ghz=0.2, dram_bw_gbs=12.8, dram_startup_cyc=20,
     dram_gather_row_cyc=12, vec_lanes=32, timing="ideal", numerics="fast",
 )
-# Hypothetical: a 1 GHz chip with LPDDR5X memory. No RTL or silicon implements it.
-EDGE_LPDDR5X_CFG = TileConfig(
-    name="Velta-Edge-LPDDR5X", clock_ghz=1.0, dram_bw_gbs=68.0, dram_gather_row_cyc=12,
-    vec_lanes=32, sram_kb=4096, timing="ideal", numerics="fast",
-)
 
 # Constants for timing="rtl". All of them are fitted to cycle counts of the commercial
 # RTL; they are not derived from a design document.

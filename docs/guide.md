@@ -136,7 +136,7 @@ A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
 `CompiledKernel.execute`, and `CompiledMesh.execute` raise a `ValueError` if the backend
 uses a config with other values. `load_model(cfg=, backend=)` and
 `velta.compile(backend=)` raise the same error. This example runs the
-`velta verify` graph on a matching backend, then on an `EDGE_LPDDR5X_CFG`
+`velta verify` graph on a matching backend, then on a `KINTEX7_480T_CFG`
 backend:
 
 ```python
@@ -156,14 +156,14 @@ xin = {"x": rng.standard_normal((2, 128)).astype(np.float32)}
 _, same = cg.execute(velta.SimBackend(dram_mb=16, cfg=velta.RTL_EXACT_CFG), xin)
 print("same cfg:", same.cycles, "cycles")
 try:
-    cg.execute(velta.SimBackend(dram_mb=16, cfg=velta.EDGE_LPDDR5X_CFG), xin)
+    cg.execute(velta.SimBackend(dram_mb=16, cfg=velta.KINTEX7_480T_CFG), xin)
 except ValueError as err:
     print(err)
 ```
 
 ```text
 same cfg: 32334 cycles
-Backend config 'Velta-Edge-LPDDR5X' differs from compiled config 'Velta-RTL-AXI4' in clock_ghz, dram_bw_gbs, dram_gather_row_cyc, vec_lanes, sram_kb, timing; pass the same cfg= to both
+Backend config 'Velta-Kintex7-480T' differs from compiled config 'Velta-RTL-AXI4' in clock_ghz, dram_bw_gbs, dram_startup_cyc, dram_gather_row_cyc, vec_lanes, timing; pass the same cfg= to both
 ```
 
 ## 3. Hand-written kernels (`@velta.kernel`)
@@ -310,13 +310,13 @@ assert hidden.shape == (model.hidden_size,)
 ```
 
 `velta run` runs the full model from the command line. It defaults to `RTL_EXACT_CFG`.
-Use `--cfg kintex7` or `--cfg edge` for the other two configs. Text prompts need
+Use `--cfg kintex7` for the other config. Text prompts need
 `tokenizers` or `transformers`. `--token-ids` needs neither.
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 8
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 --fmt mx4
-velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --cfg edge
+velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --cfg kintex7
 ```
 
 The output prints the config and clock and marks `tok/s` as simulated. `tok/s` is the

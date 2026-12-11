@@ -9,7 +9,7 @@ from velta.isa import GemmFmt, dma_load, dma_store, encode_program, gemm, halt, 
 from velta.native import NativeBackend, ensure_libvelta
 from velta.quant import bf16_round, dequantize, pack_blocks, quantize
 from velta.runtime import SimBackend
-from velta.sim import EDGE_LPDDR5X_CFG
+from velta.sim import KINTEX7_480T_CFG
 
 pytestmark = pytest.mark.native
 
@@ -33,8 +33,8 @@ def test_native_sim_backend_matches_python_backend() -> None:
         halt(),
     ])
     with (
-        SimBackend(dram_mb=4, cfg=EDGE_LPDDR5X_CFG) as py_be,
-        NativeBackend(kind="sim", dram_mb=4, cfg=EDGE_LPDDR5X_CFG) as native_be,
+        SimBackend(dram_mb=4, cfg=KINTEX7_480T_CFG) as py_be,
+        NativeBackend(kind="sim", dram_mb=4, cfg=KINTEX7_480T_CFG) as native_be,
     ):
         results = []
         outputs = []

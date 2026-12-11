@@ -17,7 +17,7 @@ from velta.quant import QuantTensor, dequantize, pack_blocks, quantize, unpack_b
 from velta.runner import VeltaModel, load_model
 from velta.runtime import ExecResult, FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import (
-    EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, SimStats, TileConfig, TileSim, TraceEvent, export_cosim_bundle,
+    KINTEX7_480T_CFG, RTL_EXACT_CFG, SimStats, TileConfig, TileSim, TraceEvent, export_cosim_bundle,
     verify_cosim_bundle,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
@@ -43,7 +43,7 @@ __all__ = [
     "Inst", "encode_program", "decode_program", "TensorSpec", "IRNode", "IRGraph", "BankProof", "CompiledGraph",
     "compile_graph", "verify_zero_bank_conflicts", "DramArg", "SramBuf", "KernelBuilder", "CompiledKernel", "kernel",
     "compile", "torch_backend", "QuantTensor", "quantize", "dequantize", "pack_blocks", "unpack_blocks", "TileConfig",
-    "TileSim", "SimStats", "TraceEvent", "KINTEX7_480T_CFG", "EDGE_LPDDR5X_CFG", "RTL_EXACT_CFG", "export_cosim_bundle",
+    "TileSim", "SimStats", "TraceEvent", "KINTEX7_480T_CFG", "RTL_EXACT_CFG", "export_cosim_bundle",
     "verify_cosim_bundle", "ExecResult", "VeltaBackend", "SimBackend", "VerilatorAXIBackend", "FPGAMmioBackend",
     "NativeBackend", "ensure_libvelta", "mesh", "MeshStage", "CompiledMesh", "SimMeshBackend", "VerilatorMeshBackend",
     "compile_mesh", "runner", "VeltaModel", "load_model", "SafetensorsStore", "resolve_model_path",

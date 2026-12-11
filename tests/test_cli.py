@@ -13,7 +13,7 @@ import pytest
 import velta.__main__ as cli
 from helpers import SMOLLM
 from velta.__main__ import RUN_CFGS, _cfg_label, main
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path
 
 PROMPT_IDS = "504,3575,282,4649,314"  # "The capital of France is"
@@ -41,7 +41,6 @@ def test_verify_mlp_matches_readme(capsys: pytest.CaptureFixture[str]) -> None:
 def test_run_cfg_choices() -> None:
     assert RUN_CFGS["rtl"][1] is RTL_EXACT_CFG
     assert RUN_CFGS["kintex7"][1] is KINTEX7_480T_CFG
-    assert RUN_CFGS["edge"][1] is EDGE_LPDDR5X_CFG
 
 
 @pytest.mark.parametrize(
@@ -49,9 +48,8 @@ def test_run_cfg_choices() -> None:
     [
         (RTL_EXACT_CFG, "RTL_EXACT_CFG 250 MHz 3.2 GB/s"),
         (KINTEX7_480T_CFG, "KINTEX7_480T_CFG (idealized) 200 MHz 12.8 GB/s"),
-        (EDGE_LPDDR5X_CFG, "EDGE_LPDDR5X_CFG (hypothetical, idealized) 1000 MHz 68 GB/s"),
     ],
-    ids=["rtl", "kintex7", "edge"],
+    ids=["rtl", "kintex7"],
 )
 def test_cfg_label(cfg, label: str) -> None:
     assert _cfg_label(cfg) == label
@@ -165,7 +163,7 @@ def test_run_prints_cfg_and_cycles_per_cfg() -> None:
         assert "tok/s simulated" in out
         assert "bank_conflicts=0" in out
         cycles[key] = out.split(" cyc/tok")[0].rsplit("| ", 1)[1]
-    assert len(set(cycles.values())) == 3, cycles
+    assert len(set(cycles.values())) == 2, cycles
 
 
 @pytest.mark.slow

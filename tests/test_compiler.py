@@ -13,11 +13,15 @@ from velta.compiler import compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph
 from velta.isa import dma_load, halt, loop
 from velta.runtime import SimBackend
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
 
 # 32 KB of SRAM (4 KB per bank) forces spills and DRAM-streamed tensors.
-TIGHT_CFG = replace(EDGE_LPDDR5X_CFG, name="Velta-Tight-32KB", clock_ghz=0.25, dram_bw_gbs=4.0, sram_kb=32)
+TIGHT_CFG = TileConfig(
+    name="Velta-Tight-32KB", dram_bw_gbs=4.0, dram_gather_row_cyc=12, vec_lanes=32, sram_kb=32, timing="ideal",
+    numerics="fast",
+)
+BIG_SRAM_CFG = replace(RTL_EXACT_CFG, name="Velta-4MB", sram_kb=4096)
 
 
 def _backend(cfg: TileConfig = RTL_EXACT_CFG, dram_mb: int = 8) -> SimBackend:
@@ -575,12 +579,12 @@ def _neg_graph() -> IRGraph:
 @pytest.mark.parametrize(
     ("compiled", "backend", "field"),
     [
-        (RTL_EXACT_CFG, EDGE_LPDDR5X_CFG, "sram_kb"),
-        (EDGE_LPDDR5X_CFG, RTL_EXACT_CFG, "sram_kb"),
+        (RTL_EXACT_CFG, BIG_SRAM_CFG, "sram_kb"),
+        (BIG_SRAM_CFG, RTL_EXACT_CFG, "sram_kb"),
         (RTL_EXACT_CFG, KINTEX7_480T_CFG, "vec_lanes"),
         (RTL_EXACT_CFG, replace(RTL_EXACT_CFG, timing="ideal"), "timing"),
     ],
-    ids=["rtl-on-edge", "edge-on-rtl", "rtl-on-kintex7", "timing-only"],
+    ids=["rtl-on-4mb", "4mb-on-rtl", "rtl-on-kintex7", "timing-only"],
 )
 def test_execute_rejects_backend_with_other_cfg(compiled, backend, field: str) -> None:
     cg = compile_graph(_neg_graph(), cfg=compiled)

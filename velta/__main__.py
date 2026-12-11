@@ -18,14 +18,13 @@ from velta.isa import ISA_VERSION
 from velta.quant import FORMATS
 from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import resolve_model_path
 
 # Timing configs selectable with `velta run --cfg`. Only RTL_EXACT_CFG is calibrated to RTL.
 RUN_CFGS: dict[str, tuple[str, TileConfig]] = {
     "rtl": ("RTL_EXACT_CFG", RTL_EXACT_CFG),
     "kintex7": ("KINTEX7_480T_CFG (idealized)", KINTEX7_480T_CFG),
-    "edge": ("EDGE_LPDDR5X_CFG (hypothetical, idealized)", EDGE_LPDDR5X_CFG),
 }
 
 

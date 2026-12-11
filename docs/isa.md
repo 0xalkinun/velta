@@ -7,8 +7,7 @@ disagree, the code wins.
 ## 1. Tile
 
 A tile has three engines that share an on-chip SRAM scratchpad. The SRAM has 8 equal,
-contiguous banks. Its size depends on the config: 1 MB in `RTL_EXACT_CFG` and
-`KINTEX7_480T_CFG`, and 4 MB in the hypothetical `EDGE_LPDDR5X_CFG`.
+contiguous banks. It is 1 MB in both `RTL_EXACT_CFG` and `KINTEX7_480T_CFG`.
 
 1. **DMA engine.** Four slots (0 to 3). Moves 1D, 2D strided, and gather transfers between
    DRAM (40-bit addresses) and SRAM (24-bit addresses). Runs in parallel with compute.
@@ -66,18 +65,17 @@ The other 112 bits use one of two layouts:
 
 ## 4. Timing configs
 
-`velta/sim.py` defines three `TileConfig`s. They set clock, DRAM bandwidth, SRAM size, and
+`velta/sim.py` defines two `TileConfig`s. They set clock, DRAM bandwidth, SRAM size, and
 how `TileSim` counts cycles.
 
 | Config | Clock | DRAM bandwidth | SRAM | Vector lanes | Cost model | What it stands for |
 | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
 | `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | 1 MB | 8 | Compute fitted to the RTL | The commercial RTL with a 128-bit AXI memory bus |
 | `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | 1 MB | 32 | Idealized | A what-if for a Kintex-7 480T FPGA board. It has 32 vector lanes, the RTL has 8. It does not predict the RTL on that board. |
-| `EDGE_LPDDR5X_CFG` | 1 GHz | 68 GB/s | 4 MB | 32 | Idealized | Hypothetical. A chip with LPDDR5X memory. No RTL or silicon implements it. |
 
-All three move DMA data at the configured bandwidth, after a fixed startup cost per
+Both move DMA data at the configured bandwidth, after a fixed startup cost per
 transfer. The `numerics` field sets how values are computed (section 5): `"rtl"` for
-`RTL_EXACT_CFG`, `"fast"` for the other two. It does not change cycle counts.
+`RTL_EXACT_CFG`, `"fast"` for `KINTEX7_480T_CFG`. It does not change cycle counts.
 
 The cost model is set by the config's `timing` field:
 
@@ -86,17 +84,16 @@ The cost model is set by the config's `timing` field:
   1x576x576 MX8 GEMV gets about 17 MACs per cycle, and `EXP2` costs 56 cycles per 8 BF16
   values (see below). DMA uses the same bandwidth formula as the other configs. No fit
   error is published. You cannot check the fit with this repo alone.
-- **`timing="ideal"` (the other two).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
+- **`timing="ideal"` (`KINTEX7_480T_CFG`).** GEMM takes 8 + ceil(M·N·K / 128) cycles. Every
   `ALU`, `SFU`, and `REDUCE` takes 4 + ceil(rows·cols / 32) cycles, whatever the op.
 
-Compare the three configs:
+Compare the two configs:
 
 ```python
 from velta.isa import GemmFmt, SfuOp, gemm, halt, sfu
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
 
-cfgs = [("rtl", RTL_EXACT_CFG), ("kintex7", KINTEX7_480T_CFG), ("edge", EDGE_LPDDR5X_CFG)]
-for name, cfg in cfgs:
+for name, cfg in [("rtl", RTL_EXACT_CFG), ("kintex7", KINTEX7_480T_CFG)]:
     gemv_prog = [gemm(0, 400_000, 200_000, 1, 576, 576, fmt=GemmFmt.MX8), halt()]
     exp2_prog = [sfu(SfuOp.EXP2, 0, 4096, rows=1, cols=1024), halt()]
     gemv = TileSim(dram_mb=1, cfg=cfg).run(gemv_prog).total_cycles
@@ -107,7 +104,6 @@ for name, cfg in cfgs:
 ```text
 rtl 1x576x576 MX8 GEMV: 19584 cycles; exp2 x1024: 7168 cycles
 kintex7 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
-edge 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
 ```
 
 ## 5. Simulator semantics

@@ -14,7 +14,7 @@ import pytest
 from velta import numerics
 from velta.isa import AluOp, GemmFlag, GemmFmt, ReduceOp, SfuOp, alu, gemm, halt, reduce, sfu
 from velta.quant import pack_blocks, quantize, unpack_blocks
-from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileSim
 
 
 def f32(*bits: int) -> np.ndarray:
@@ -133,7 +133,7 @@ def test_numerics_do_not_change_cycles() -> None:
         reduce(ReduceOp.SUM, 0xC000, 0, 4, 64),
         halt(),
     ]
-    for cfg in (RTL_EXACT_CFG, KINTEX7_480T_CFG, EDGE_LPDDR5X_CFG):
+    for cfg in (RTL_EXACT_CFG, KINTEX7_480T_CFG):
         counts = set()
         for num in ("rtl", "fast"):
             sim = TileSim(dram_mb=1, cfg=replace(cfg, numerics=num))

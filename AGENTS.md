@@ -9,8 +9,7 @@ are commercial and live elsewhere.
 2. Every performance or accuracy number in the docs must name its tool, config, and
    clock, and include a command to reproduce it. Delete any number you cannot reproduce.
 3. State known limitations plainly. Never call the simulator hardware-measured. Call it
-   bit-exact only for `numerics="rtl"` and only against the commercial RTL. Always label
-   `EDGE_LPDDR5X_CFG` as hypothetical.
+   bit-exact only for `numerics="rtl"` and only against the commercial RTL.
 4. Write in plain English. Short sentences, no marketing words, no em dashes.
 5. No code golf: one idea per line, lines under 120 characters.
 6. Prefer deleting code to adding it. Keep the core to Python and NumPy. PyTorch stays

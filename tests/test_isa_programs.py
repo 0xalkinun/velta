@@ -11,7 +11,7 @@ from velta.isa import (
     wait_all, wait_comp, wait_dma,
 )
 from velta.quant import bf16_round, dequantize, pack_blocks, quantize
-from velta.sim import EDGE_LPDDR5X_CFG, TileSim
+from velta.sim import KINTEX7_480T_CFG, TileSim
 
 SRC1_OUT_FP32 = VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
 LOG2E = float(np.log2(np.e))
@@ -20,7 +20,7 @@ ROWS, COLS = 4, 64
 
 @pytest.fixture
 def sim() -> TileSim:
-    return TileSim(dram_mb=8, cfg=EDGE_LPDDR5X_CFG)
+    return TileSim(dram_mb=8, cfg=KINTEX7_480T_CFG)
 
 
 def test_rmsnorm_in_seven_instructions(sim: TileSim) -> None:

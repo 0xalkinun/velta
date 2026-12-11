@@ -7,7 +7,7 @@ import pytest
 
 from helpers import SMOLLM, cosine, swiglu
 from velta import (
-    EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, IRGraph, SimBackend, SimMeshBackend, TileConfig,
+    KINTEX7_480T_CFG, RTL_EXACT_CFG, IRGraph, SimBackend, SimMeshBackend, TileConfig,
     VerilatorMeshBackend, compile_graph, compile_mesh,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
@@ -309,6 +309,7 @@ def test_mesh_gather_checks_indices(gather_mesh, idx, exc) -> None:
 # ---------------------------------------------------------------------------
 
 FOUR_BANK_CFG = TileConfig(sram_kb=RTL_EXACT_CFG.sram_kb, sram_banks=4)
+BIG_SRAM_CFG = TileConfig(sram_kb=4096)
 
 
 @pytest.fixture(scope="module")
@@ -324,7 +325,7 @@ def two_linear_graph(two_layer_weights) -> IRGraph:
 @pytest.mark.parametrize(
     "make_backend",
     [
-        pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=EDGE_LPDDR5X_CFG), id="sram-size"),
+        pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=BIG_SRAM_CFG), id="sram-size"),
         pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=FOUR_BANK_CFG), id="bank-count"),
         pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=KINTEX7_480T_CFG), id="timing"),
     ],
@@ -335,7 +336,7 @@ def test_execute_rejects_backend_with_other_cfg(two_linear_graph, make_backend):
         cm.execute(make_backend(), {"x": np.zeros((1, 64), np.float32)})
 
 
-@pytest.mark.parametrize("cfg", [EDGE_LPDDR5X_CFG, FOUR_BANK_CFG], ids=["sram-size", "bank-count"])
+@pytest.mark.parametrize("cfg", [BIG_SRAM_CFG, FOUR_BANK_CFG], ids=["sram-size", "bank-count"])
 def test_verilator_mesh_requires_rtl_sram_layout(cfg) -> None:
     with pytest.raises(ValueError):
         VerilatorMeshBackend("/bin/sh", n_tiles=2, cfg=cfg)

@@ -14,7 +14,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import SimBackend
-from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
+from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path
 
 
@@ -182,9 +182,9 @@ def test_share_rejects_dram_base() -> None:
 
 def test_sharing_program_checks_the_backend_config() -> None:
     """The peer is compiled for another config than its owner, so only its own check catches the backend."""
-    owner = compile_graph(_scale_graph(2.5)[0], cfg=EDGE_LPDDR5X_CFG)
+    owner = compile_graph(_scale_graph(2.5)[0], cfg=KINTEX7_480T_CFG)
     peer = compile_graph(_scale_graph(2.5)[0], cfg=RTL_EXACT_CFG, share=owner)
-    backend = SimBackend(dram_mb=16, cfg=EDGE_LPDDR5X_CFG)
+    backend = SimBackend(dram_mb=16, cfg=KINTEX7_480T_CFG)
     with pytest.raises(ValueError, match="differs from compiled config"):
         peer.load_into(backend)
     with pytest.raises(ValueError, match="differs from compiled config"):
@@ -281,8 +281,8 @@ def test_load_model_rejects_too_small_backend() -> None:
 
 def test_load_model_rejects_cfg_that_differs_from_backend() -> None:
     backend = SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG)
-    with pytest.raises(ValueError, match="'Velta-RTL-AXI4'.*'Velta-Edge-LPDDR5X'"):
-        load_model(SMOLLM, backend=backend, cfg=EDGE_LPDDR5X_CFG, **ONE_LAYER)
+    with pytest.raises(ValueError, match="'Velta-RTL-AXI4'.*'Velta-Kintex7-480T'"):
+        load_model(SMOLLM, backend=backend, cfg=KINTEX7_480T_CFG, **ONE_LAYER)
 
 
 @pytest.mark.hf(SMOLLM)
