@@ -454,6 +454,12 @@ def test_unknown_timing_model_or_numerics_rejected() -> None:
         TileConfig(numerics="exact")
 
 
+@pytest.mark.parametrize(("sram_kb", "sram_banks"), [(0, 8), (-1, 8), (1, 0), (1, -2), (1, 3), (1, 2048)])
+def test_sram_that_does_not_split_into_banks_rejected(sram_kb: int, sram_banks: int) -> None:
+    with pytest.raises(ValueError, match="sram_banks"):
+        TileConfig(sram_kb=sram_kb, sram_banks=sram_banks)
+
+
 # ---------------------------------------------------------------------------
 # Co-simulation bundles
 # ---------------------------------------------------------------------------

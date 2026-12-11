@@ -61,6 +61,12 @@ class TileConfig:
             raise ValueError(f"TileConfig timing must be 'rtl' or 'ideal', got {self.timing!r}")
         if self.numerics not in ("rtl", "fast"):
             raise ValueError(f"TileConfig numerics must be 'rtl' or 'fast', got {self.numerics!r}")
+        # bank_mask needs whole banks of at least one byte.
+        if self.sram_kb < 1 or self.sram_banks < 1 or (self.sram_kb * 1024) % self.sram_banks:
+            raise ValueError(
+                f"TileConfig needs sram_kb >= 1 and sram_banks >= 1 that divide its bytes evenly, "
+                f"got sram_kb={self.sram_kb}, sram_banks={self.sram_banks}"
+            )
 
     @property
     def dram_bytes_per_cyc(self) -> float:
