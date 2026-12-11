@@ -297,7 +297,22 @@ def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -
             static_blobs[c] = _pack_arr(arr, tensors[c].dtype)
     for s, arr in graph.states.items():
         init_state_blobs[s] = _pack_arr(arr, tensors[s].dtype)
-    return QuantizedGraph(graph.name, tensors, new_nodes, list(graph.inputs), list(graph.outputs), list(graph.states), dict(graph.state_updates), mapped_row_writes, static_blobs, init_state_blobs, linear_fmts, streamed_weights, gather_tables, gather_bounds)
+    return QuantizedGraph(
+        graph.name,
+        tensors,
+        new_nodes,
+        list(graph.inputs),
+        list(graph.outputs),
+        list(graph.states),
+        dict(graph.state_updates),
+        mapped_row_writes,
+        static_blobs,
+        init_state_blobs,
+        linear_fmts,
+        streamed_weights,
+        gather_tables,
+        gather_bounds,
+    )
 
 
 # --- Pass 2: Dynamic 8-Bank SRAM Allocator + Belady MIN Spilling ---
