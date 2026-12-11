@@ -662,44 +662,6 @@ int velta_read_dram(velta_ctx_t *ctx, uint64_t addr, void *dst, size_t nbytes) {
     });
 }
 
-int velta_mmio_load_imem(velta_ctx_t *ctx, const void *program, size_t prog_bytes) {
-    return api_guard(ctx, "velta_mmio_load_imem", [&]() noexcept -> int {
-        if (ctx == nullptr || program == nullptr) return VELTA_ERR_INVALID_ARG;
-        set_err(ctx, nullptr);
-        if (ctx->kind != VELTA_BACKEND_MMIO) {
-            return fail(ctx, VELTA_ERR_UNSUPPORTED, "velta_mmio_load_imem is only supported on VELTA_BACKEND_MMIO");
-        }
-        int chk = check_program(ctx, prog_bytes, VELTA_IMEM_MAX_INSTS,
-                                "program exceeds direct MMIO IMEM ceiling (4096 instructions)");
-        if (chk != VELTA_OK) return chk;
-        mmio_write32(ctx, VELTA_REG_PROG_LEN, 0u);
-        mmio_write32(ctx, VELTA_REG_IMEM_WR_PC, 0u);
-        static constexpr uint32_t kImemRegs[4] = {
-            VELTA_REG_IMEM_W0, VELTA_REG_IMEM_W1, VELTA_REG_IMEM_W2, VELTA_REG_IMEM_W3
-        };
-        const auto *p = static_cast<const uint8_t *>(program);
-        for (size_t i = 0; i < prog_bytes; i += 16) {
-            for (size_t k = 0; k < 4; ++k) {
-                uint32_t word = 0;
-                std::memcpy(&word, p + i + k * 4, 4);
-                mmio_write32(ctx, kImemRegs[k], word);
-            }
-        }
-        return VELTA_OK;
-    });
-}
-
-int velta_set_timeout_ms(velta_ctx_t *ctx, uint32_t timeout_ms) {
-    return api_guard(ctx, "velta_set_timeout_ms", [&]() noexcept -> int {
-        if (ctx == nullptr) return VELTA_ERR_INVALID_ARG;
-        set_err(ctx, nullptr);
-        ctx->timeout_ms = (timeout_ms > 0u)
-            ? timeout_ms
-            : ((ctx->kind == VELTA_BACKEND_MMIO) ? 30000u : 0u);
-        return VELTA_OK;
-    });
-}
-
 int velta_execute(velta_ctx_t *ctx, const void *program, size_t prog_bytes,
                   uint64_t dram_used, velta_exec_result_t *res) {
     return api_guard(ctx, "velta_execute", [&]() -> int {
@@ -738,15 +700,6 @@ int velta_execute(velta_ctx_t *ctx, const void *program, size_t prog_bytes,
             return fail(ctx, VELTA_ERR_UNSUPPORTED, "unsupported backend kind");
         }
     });
-}
-
-uint8_t *velta_dram_ptr(velta_ctx_t *ctx, size_t *size_out) {
-    if (ctx == nullptr) {
-        if (size_out != nullptr) *size_out = 0;
-        return nullptr;
-    }
-    if (size_out != nullptr) *size_out = ctx->dram_size;
-    return dram_base(ctx);
 }
 
 const char *velta_last_error(const velta_ctx_t *ctx) {
