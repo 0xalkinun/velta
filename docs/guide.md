@@ -264,6 +264,34 @@ one shared simulated DRAM. You then call `step()` one token at a time. The KV ca
 address changes with position. `set_pos(pos)` patches those DMA addresses in place
 instead of recompiling.
 
+Attention cost follows the position, not `max_ctx`. For each attention layer,
+`load_model` also compiles programs that read only the first 16, 32, 64, and so on cache
+slots, up to `max_ctx`. It compiles them with `compile_graph(..., share=cg)`, so they use
+the layer's weights and KV cache in DRAM, not copies. `step()` runs the shortest program
+that holds the position. This prints the simulated cycles of one SmolLM-135M layer (MX8,
+`RTL_EXACT_CFG`, 250 MHz) at a few positions:
+
+```python
+import velta
+
+model = velta.load_model("HuggingFaceTB/SmolLM-135M", max_ctx=1024, n_layers=1, compute_logits=False)
+cycles = [model.step(504)[1].cycles for _ in range(257)]
+for pos in (0, 16, 32, 64, 128, 256):
+    print(f"position {pos}: {cycles[pos]:,} cycles")
+```
+
+```text
+position 0: 415,650 cycles
+position 16: 435,623 cycles
+position 32: 475,929 cycles
+position 64: 556,397 cycles
+position 128: 667,491 cycles
+position 256: 1,224,355 cycles
+```
+
+Positions 0 to 15 run the 16-slot program, 16 to 31 the 32-slot one, and so on. From 512
+slots on, attention no longer fits in SRAM, so each slot costs more.
+
 Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and
 `Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet and 6 attention layers). Batch size is 1.
 
@@ -293,17 +321,16 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --c
 
 The output prints the config and clock and marks `tok/s` as simulated. `tok/s` is the
 clock rate divided by the average cycles per token across all forward passes, including
-prompt tokens. Attention reads every cache slot up to `--max-ctx` (default 128) on each
-step, so cycles per token grow with `--max-ctx`. For SmolLM-135M MX8 on `RTL_EXACT_CFG`
-(250 MHz), this gives 16.92 tok/s at 16, 13.16 at 128, and 2.97 at 1024:
+prompt tokens. Since attention follows the position, `--max-ctx` (default 128) hardly
+changes a short run. For SmolLM-135M MX8 on `RTL_EXACT_CFG` (250 MHz), 5 prompt tokens
+and 8 new ones give 16.92 tok/s at `--max-ctx 16`, and 16.91 at 128 and at 1024:
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 \
     --max-ctx 16
 ```
 
-The 1024 run takes a few minutes. Host work is not counted: embedding, RoPE and mask
-setup, moving activations between per-layer programs, and argmax. `--backend verilator`
+Host work is not counted: embedding, RoPE and mask setup, moving activations between per-layer programs, and argmax. `--backend verilator`
 and `--backend fpga` need commercial binaries or a bitstream. `--backend fpga` also needs
 `--ctrl-path` and `--dram-path`. It reads cycles from the board's cycle counters and
 labels `tok/s` with the clock it assumes, such as `tok/s at 250 MHz, from cycle counters`.

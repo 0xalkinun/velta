@@ -87,7 +87,7 @@ velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-toke
 ```text
 tokens: [504, 3575, 282, 4649, 314] -> [7042, 28, 260, 3575, 282, 4649, 314, 7042]
 cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s
-run HuggingFaceTB/SmolLM-135M [sim] (mx8, 30L): 13.16 tok/s simulated | 19,001,670 cyc/tok | 1.87 GB/s | bank_proof=True | bank_conflicts=0
+run HuggingFaceTB/SmolLM-135M [sim] (mx8, head mx8, 30L): 16.91 tok/s simulated | 14,782,230 cyc/tok | 2.36 GB/s | bank_proof=True | bank_conflicts=0
 ```
 
 For a text prompt, install `tokenizers` (`pip install tokenizers`):
@@ -102,13 +102,18 @@ The capital of France is Paris, the capital of France is Paris
 
 It then prints the same `cfg:` and `run` lines as above.
 
-Velta compiles each of the 30 layers and the output head into its own program. All 31
-programs run on `TileSim`. The host runs the embedding lookup and argmax in NumPy. Tokens
-pass through the model one at a time, including the prompt. `tok/s` is the clock rate
-divided by the average simulated cycles per token.
+Velta compiles each of the 30 layers and the output head into its own program. Each
+token runs these 31 programs on `TileSim`. The host runs the embedding lookup and argmax
+in NumPy. Tokens pass through the model one at a time, including the prompt. `tok/s` is
+the clock rate divided by the average simulated cycles per token.
 
-Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers and 6 attention layers, so it
-runs as 25 programs. The download is about 1.8 GB. A run takes about a minute on a
+An attention layer has one program per cache length: 16, 32, 64, and so on up to
+`--max-ctx` slots. All of them use the layer's weights and KV cache in the same DRAM.
+Each token runs the shortest one that holds its position, so attention reads only the
+slots up to the position, rounded up to a power of two.
+
+Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers and 6 attention layers, so each
+token runs 25 programs. The download is about 1.8 GB. A run takes about a minute on a
 desktop CPU:
 
 ```bash
@@ -197,20 +202,21 @@ runtime.
 
 Tool: `TileSim`, simulated cycles. No numbers here come from silicon or an FPGA.
 Workload: 5 prompt tokens, then 8 generated tokens, batch 1, `--max-ctx 128` (the
-default). Attention reads every cache slot up to `--max-ctx` on each step, so cycles per
-token grow with `--max-ctx`. For SmolLM-135M MX8 on `RTL_EXACT_CFG`, that gives
-16.92 tok/s at 16 and 2.97 at 1024. Host work is not counted: embedding, RoPE and mask
-setup, moving activations between per-layer programs, and argmax.
+default). All 13 positions fit in the 16-slot attention programs, so `--max-ctx` hardly
+changes the result. For SmolLM-135M MX8 on `RTL_EXACT_CFG`, it gives 16.92 tok/s at
+`--max-ctx 16` and 16.91 at 1024. Longer sequences cost more cycles per token
+([guide](docs/guide.md#4-llm-runner-veltaload_model-velta-run)). Host work is not
+counted: embedding, RoPE and mask setup, moving activations between per-layer programs,
+and argmax.
 
-| Config | Clock | DRAM bandwidth | Timing model | SmolLM-135M MX8 | SmolLM-135M MX4 | Qwen3.5-0.8B MX8 | Flag |
+| Config | Clock | DRAM bandwidth | Timing model | SmolLM-135M MX8 | SmolLM-135M MX4, MX8 head | Qwen3.5-0.8B MX8 | Flag |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
-| `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | compute fitted to the RTL | 13.16 tok/s | 18.65 tok/s | 1.37 tok/s | `--cfg rtl` |
-| `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | idealized | 75.10 tok/s | 113.72 tok/s | 9.44 tok/s | `--cfg kintex7` |
-| `EDGE_LPDDR5X_CFG`, hypothetical | 1 GHz | 68 GB/s | idealized | 354.62 tok/s | 456.67 tok/s | 60.95 tok/s | `--cfg edge` |
+| `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | compute fitted to the RTL | 16.91 tok/s | 24.28 tok/s | 1.39 tok/s | `--cfg rtl` |
+| `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | idealized | 81.24 tok/s | 112.39 tok/s | 9.67 tok/s | `--cfg kintex7` |
+| `EDGE_LPDDR5X_CFG`, hypothetical | 1 GHz | 68 GB/s | idealized | 381.43 tok/s | 455.46 tok/s | 61.47 tok/s | `--cfg edge` |
 
 Commands to reproduce the table. Swap `--fmt` and `--cfg` for other cells, and add
-`--max-ctx 16` or `--max-ctx 1024` for the context numbers. The 1024 run takes a few
-minutes:
+`--max-ctx 16` or `--max-ctx 1024` for the context numbers:
 
 ```bash
 velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 \
@@ -238,6 +244,9 @@ How to read this table:
 ## Known limitations
 
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
+- **MX4 costs accuracy.** On SmolLM-135M, MX4 layers with an MX8 head raise perplexity
+  from 9.99 to 12.94. The top token matches float32 at 77.1% of positions
+  ([Accuracy](#accuracy) has the command).
 - **Numerics are close, not bit-exact.** The simulator runs GEMM as a NumPy float32
   matrix multiply on dequantized weights, and `REDUCE SUM` with `np.sum`. BLAS sets
   summation order, so the last bits can differ across machines. Commercial RTL
