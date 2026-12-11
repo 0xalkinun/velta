@@ -88,10 +88,10 @@ def fold_add(acc: np.ndarray, terms: np.ndarray) -> np.ndarray:
     if terms.shape[-1] == 0:
         return acc
     z = np.concatenate([acc[..., None], terms], axis=-1)
-    z = np.where(np.abs(z) < _MIN_NORMAL, np.float32(0), z)
+    z = np.where(np.abs(z) < _MIN_NORMAL, np.float32(0), z)  # also turns -0 into +0, so no sum is -0
     with np.errstate(over="ignore", invalid="ignore"):
         run = np.cumsum(z, axis=-1, dtype=np.float32)  # sequential float32 adds
-        out = np.where(run[..., -1] == 0, np.float32(0), run[..., -1])
+        out = run[..., -1]
         # The float32 running sum is the RTL's unless a value along the way is Inf, NaN or subnormal.
         bad = ~(np.isfinite(run) & ((np.abs(run) >= _MIN_NORMAL) | (run == 0))).all(-1)
         if bad.any():
