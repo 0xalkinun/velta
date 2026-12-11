@@ -155,7 +155,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         print(f"cfg: {_cfg_label(model.cfg)}")
         print(
             f"run {ns.model} {model.backend.tag} ({model.fmt}, head {model.head_fmt}, {model.num_layers}L): "
-            f"{tok_s:.2f} tok/s {kind} | {cyc_tok:,.0f} cyc/tok | {bw:.2f} GB/s | "
+            f"{tok_s:.2f} tok/s {kind} | {cyc_tok:,.0f} cyc/tok | avg DRAM {bw:.2f} GB/s | "
             f"bank_proof={model.bank_proof_verified} | bank_conflicts={bc}"
         )
         return 0 if (model.bank_proof_verified and bc == 0) else 1

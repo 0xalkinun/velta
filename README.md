@@ -89,7 +89,7 @@ velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-toke
 ```text
 tokens: [504, 3575, 282, 4649, 314] -> [7042, 28, 260, 3575, 282, 4649, 314, 7042]
 cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s
-run HuggingFaceTB/SmolLM-135M [sim] (mx8, head mx8, 30L): 16.91 tok/s simulated | 14,782,230 cyc/tok | 2.36 GB/s | bank_proof=True | bank_conflicts=0
+run HuggingFaceTB/SmolLM-135M [sim] (mx8, head mx8, 30L): 16.91 tok/s simulated | 14,782,230 cyc/tok | avg DRAM 2.36 GB/s | bank_proof=True | bank_conflicts=0
 ```
 
 For a text prompt, install `tokenizers` (`pip install tokenizers`):
@@ -107,7 +107,8 @@ It then prints the same `cfg:` and `run` lines as above.
 Velta compiles each of the 30 layers and the output head into its own program. Each
 token runs these 31 programs on `TileSim`. The host runs the embedding lookup and argmax
 in NumPy. Tokens pass through the model one at a time, including the prompt. `tok/s` is
-the clock rate divided by the average simulated cycles per token.
+the clock rate divided by the average simulated cycles per token. `avg DRAM` is the bytes
+read from and written to DRAM, divided by the simulated time.
 
 An attention layer has one program per cache length: 16, 32, 64, and so on up to
 `--max-ctx` slots. All of them use the layer's weights and KV cache in the same DRAM.

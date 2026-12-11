@@ -230,7 +230,7 @@ def test_run_prints_cfg_and_cycles_per_cfg() -> None:
         assert f"cfg: {_cfg_label(cfg)}" in out
         assert "[sim]" in out
         assert "tok/s simulated" in out
-        assert "GB/s" in out
+        assert "avg DRAM" in out
         assert "bank_proof=True" in out
         assert "bank_conflicts=0" in out
         cycles[key] = out.split(" cyc/tok")[0].rsplit("| ", 1)[1]
