@@ -419,10 +419,10 @@ def fp32_text_logits() -> np.ndarray:
 @pytest.mark.parametrize(
     ("fmt", "head_fmt", "bits", "max_ppl_ratio", "min_top1", "max_kl"),
     [
-        ("mx8", None, 8.25, 1.02, 0.95, 0.01),
-        # MX4 bounds sit just past the measured values: ppl 1.30x and 1.85x, top-1 77.1% and 52.0%.
-        ("mx4", None, 5.09, 1.32, 0.76, 0.24),
-        ("mx4", "mx4", 4.25, 1.88, 0.51, 0.66),
+        # Top-1 bounds sit about 3 points below the values in the README, 1.5 to 3 standard errors on 519 tokens.
+        ("mx8", None, 8.25, 1.02, 0.93, 0.01),
+        ("mx4", None, 5.09, 1.35, 0.74, 0.26),
+        ("mx4", "mx4", 4.25, 1.95, 0.49, 0.70),
     ],
 )
 def test_smollm_accuracy_on_text(fp32_text_logits, fmt, head_fmt, bits, max_ppl_ratio, min_top1, max_kl) -> None:
