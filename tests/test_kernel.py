@@ -111,14 +111,6 @@ def test_execute_rejects_backend_with_other_cfg() -> None:
         lk.execute(backend, {"x": np.ones((1, 16), np.float32)})
 
 
-def test_run_is_execute_with_keyword_inputs() -> None:
-    lk = loop_add_kernel()
-    v = np.arange(1, 17, dtype=np.float32).reshape(1, 16)
-    out_run, res_run = lk.run(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), x=v)
-    out_exec, res_exec = lk.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"x": v})
-    assert np.array_equal(out_run["y"], out_exec["y"]) and res_run == res_exec
-
-
 def test_bank_check_flags_dma_and_gemm_on_same_bank() -> None:
     prog = [
         dma_load(0, 0, 1024, slot=0),

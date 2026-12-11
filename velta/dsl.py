@@ -285,9 +285,6 @@ class CompiledKernel:
                 outs[nm] = unpack_array(raw, arg.shape, arg.dtype)
         return outs, res
 
-    def run(self, backend: VeltaBackend, **inputs: Any) -> tuple[dict[str, np.ndarray], ExecResult]:
-        """execute() with keyword inputs. Kept only for the private RTL co-sim; use execute()."""
-        return self.execute(backend, inputs)
 
 
 def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:
