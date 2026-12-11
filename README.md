@@ -1,45 +1,111 @@
 # Velta
 
-Velta is an open, compiler-first AI accelerator stack for deterministic, low-power edge, robotics, VLA, and local LLM inference. It pairs a minimal 8-opcode, 128-bit ISA and 10-op algebraic IR with a cycle-accurate simulator, zero-rewrite PyTorch frontend, custom kernel DSL, and multi-tile tensor-parallel mesh compiler.
+Velta is a compiler, simulator, and small runtime for a simple AI accelerator.
+It turns PyTorch modules, NumPy graphs, or hand-written kernels into programs for an
+8-instruction, 128-bit instruction set, and runs them on a cycle-level simulator
+written in Python and NumPy.
 
-```text
-PyTorch / HuggingFace / @velta.kernel
-                |
-                v
-     10-Op Algebraic SSA IR          linear, gemm, alu, sfu, reduce, gather, ...
-                |
-                v
-        3-Pass Compiler              lowering -> 8-bank SRAM + Belady -> static 0-conflict proof
-                |
-                v
-       8-Op Fixed 128-bit ISA        DMA, GEMM, ALU, SFU, REDUCE, WAIT, LOOP, HALT
-                |
-                v
-    TileSim / RTL / FPGA / Mesh      bit-exact sim, AXI4 Verilator, MMIO FPGA, 2x/4x Ring NoC
-```
+## What is in this repo, and what is not
 
-## Why Velta
+Open source, in this repo (AGPL-3.0-or-later):
 
-- **Native Hardware Microscaling (`G=32`):** First-class `MX4` (`4.25` bits/elem), `MX8` (`8.25` bits/elem), and `BF16` with `FP32` accumulation maximize effective memory bandwidth on commodity `LPDDR5X` and `DDR4`.
-- **8 Orthogonal Primitives, Zero Model Bloat:** A fixed 128-bit ISA and 10-op algebraic IR compose `RMSNorm`, `Softmax`, `SiLU`, `RoPE`, `SwiGLU`, `SDPA`, `Conv2d`, and stateful recurrences cleanly — running dense LLMs, hybrid SSMs (`Qwen3.5` GatedDeltaNet), ViTs, DiTs, and VLAs day one.
-- **Deterministic Banked SRAM & Double-Buffered DMA:** `8` independent on-chip SRAM banks, `4` async DMA slots, Belady MIN DRAM spilling, and compile-time static `0`-bank-conflict proofs deliver predictable latency without cache thrashing.
+- the compiler: graph IR, SRAM allocator, code generator, and a bank-conflict check
+- `TileSim`, the functional and cycle-level simulator, with three timing configs
+- a PyTorch frontend (`velta.compile`, built on `torch.export`)
+- `@velta.kernel`, a small Python DSL for writing kernels by hand
+- an LLM runner for SmolLM-135M and Qwen3.5-0.8B
+- a tensor-parallel compiler and simulator for 2 or 4 tiles
+- `libvelta`, a C/C++ host runtime, and safetensors/GGUF weight readers
+
+Commercial, not in this repo:
+
+- the accelerator RTL (Verilog)
+- FPGA bitstreams and build scripts
+- Verilator co-simulation binaries
+
+So `VerilatorAXIBackend`, `VerilatorMeshBackend`, `FPGAMmioBackend`,
+`NativeBackend(kind="verilator" | "mmio")` and `velta run --backend verilator | fpga`
+do not work with this repo alone. They need binaries or a bitstream from the commercial
+package. Everything else runs on a normal CPU. No Velta chip exists, so every
+performance number below comes from the simulator.
 
 ## Quickstart
 
-```bash
-pip install -e .             # Pure-NumPy core (no PyTorch required)
-pip install -e '.[torch]'    # Optional PyTorch frontend
-python3 test.py              # 31 end-to-end tests (pure-NumPy + optional PyTorch)
-```
-
-### Run a Model
+Needs Python 3.10 or newer and NumPy 1.24 or newer.
 
 ```bash
-velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 16 --fmt mx8
-velta run Qwen/Qwen3.5-0.8B --prompt "The capital of France is" --max-tokens 5 --fmt mx8
+git clone https://github.com/0xalkinun/velta && cd velta
+pip install -e .
+velta --version
+velta verify --target mlp
 ```
 
-### Compile PyTorch
+Expected output:
+
+```text
+velta 0.2.0 (ISA v0.2)
+verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
+```
+
+`verify mlp` builds a SwiGLU MLP (input 2x128, hidden 256) with MX8 weights, compiles it,
+runs it on `TileSim` with `RTL_EXACT_CFG` (250 MHz), and compares the result to a
+float32 NumPy reference. `cos` is the cosine similarity to that reference.
+`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the
+simulated cycle count, 32,334 cycles or about 129 µs at 250 MHz. The last digits of
+`cos` can vary between machines (see Known limitations).
+
+Two terms used everywhere:
+
+- **MX4 and MX8** are [OCP Microscaling](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
+  formats. Each block of 32 values shares one 8-bit power-of-two scale. MX4 is MXFP4
+  (4-bit floats, 4.25 bits per value). MX8 here is MXINT8 (8-bit integers, 8.25 bits
+  per value).
+- **Bank conflict.** On-chip SRAM is split into 8 banks. Here a bank conflict means the
+  DMA engine and a compute engine use the same bank at the same time. The compiler
+  checks that this cannot happen between `WAIT` instructions.
+
+## Run a real model
+
+Download SmolLM-135M (541 MB) into the Hugging Face cache. The `hf` command comes with
+`pip install huggingface_hub`.
+
+```bash
+hf download HuggingFaceTB/SmolLM-135M --include "*.json" --include "*.safetensors"
+```
+
+Run it with token IDs. This needs nothing beyond NumPy:
+
+```bash
+velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8
+```
+
+```text
+tokens: [504, 3575, 282, 4649, 314] -> [7042, 28, 260, 3575, 282, 4649, 314, 7042]
+cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s
+run HuggingFaceTB/SmolLM-135M [sim] (mx8, 30L): 13.16 tok/s simulated | 19,001,670 cyc/tok | 1.87 GB/s | bank_proof=True | bank_conflicts=0
+```
+
+To use a text prompt, also install `tokenizers` (`pip install tokenizers`):
+
+```bash
+velta run HuggingFaceTB/SmolLM-135M --prompt "The capital of France is" --max-tokens 8
+```
+
+```text
+The capital of France is Paris, the capital of France is Paris
+```
+
+It then prints the same `cfg:` and `run` lines as above.
+
+Each of the 30 layers and the output head is compiled to Velta instructions and run on
+`TileSim`. The embedding lookup and the argmax run on the host in NumPy. Tokens go
+through the model one at a time, prompt included. `tok/s` is the clock rate divided by
+the average simulated cycles per token. `Qwen/Qwen3.5-0.8B` (1.8 GB download, 18
+GatedDeltaNet and 6 attention layers) also works. These two are the only models tested.
+
+## Compile a PyTorch module
+
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer).
 
 ```python
 import torch
@@ -54,7 +120,11 @@ assert vm.bank_proof.verified and vm.last_result.bank_conflicts == 0
 assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), dim=0) > 0.999
 ```
 
-### Write a Custom Kernel
+The frontend handles common layers (linear, conv2d, norms, softmax, attention, and
+elementwise math) and raises `NotImplementedError` for ops it does not know. A few ops
+are lowered incorrectly without an error; see Known limitations.
+
+## Write a kernel by hand
 
 ```python
 import numpy as np
@@ -79,86 +149,129 @@ out, res = ck.run(velta.SimBackend(dram_mb=16, cfg=ck.cfg), x=np.ones((4, 64), n
 assert ck.bank_proof.verified and res.bank_conflicts == 0 and out["y"].shape == (4, 64)
 ```
 
-### Scale Across Tiles
+More examples (graph IR, stateful modules, multi-tile, C++ runtime) are in the
+[guide](docs/guide.md).
 
-```python
-import numpy as np
-import velta
+## Simulated performance
 
-g = velta.IRGraph("tp_swiglu")
-x = g.input("x", (1, 128), "bf16")
-wg, wu, wd = (g.weight(n, np.ones(s, np.float32) * 0.1, "mx4") for n, s in [("wg", (256, 128)), ("wu", (256, 128)), ("wd", (128, 256))])
-g.mark_output(g.swiglu(x, wg, wu, wd, fmt="mx4"))
-cm = velta.compile_mesh(g, n_tiles=4, shard={"wg": "col", "wu": "col", "wd": "row"})
-outs, res = cm.execute(velta.SimMeshBackend(n_tiles=4, dram_mb=32), {"x": np.ones((1, 128), np.float32)})
-assert cm.bank_proof_verified and cm.num_allreduces == 1 and res.bank_conflicts == 0
-```
+Tool: `TileSim`, simulated cycles. Workload: 5 prompt tokens, then 8 generated tokens,
+batch 1. No numbers here come from silicon or an FPGA.
 
-### CLI Verification
+| Config | Clock | DRAM bandwidth | Timing model | SmolLM-135M MX8 | SmolLM-135M MX4 | Qwen3.5-0.8B MX8 | Flag |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
+| `RTL_EXACT_CFG` | 250 MHz | 3.2 GB/s | fitted to the RTL | 13.16 tok/s | 18.65 tok/s | 1.37 tok/s | `--cfg rtl` |
+| `KINTEX7_480T_CFG` | 200 MHz | 12.8 GB/s | idealized | 75.10 tok/s | 113.72 tok/s | 9.44 tok/s | `--cfg kintex7` |
+| `EDGE_LPDDR5X_CFG`, hypothetical | 1 GHz | 68 GB/s | idealized | 354.62 tok/s | 456.67 tok/s | 60.95 tok/s | `--cfg edge` |
+
+Commands (swap `--fmt` and `--cfg` for the other cells):
 
 ```bash
-velta --version
-velta verify --target mlp           # Pure-NumPy SwiGLU MLP
-velta verify --target smollm        # Real SmolLM-135M Layer 0 (local HF cache)
-velta verify --target cnn           # PyTorch depthwise/pointwise Conv2d + GroupNorm
-velta verify --target transformer   # PyTorch RMSNorm + Causal SDPA + SwiGLU
-velta verify --target deltanet      # PyTorch stateful GatedDeltaNet recurrence
+velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314 --max-tokens 8 --fmt mx8 --cfg rtl
+velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 --fmt mx8 --cfg rtl
 ```
 
-## Verified Benchmarks (`[sim]`)
+How to read this table:
 
-> Provenance: `[sim]` cycle-accurate `TileSim`. Every compiled program passes static `bank_proof=True` and executes with `0` runtime bank conflicts.
+- `RTL_EXACT_CFG` is the only config whose cycle costs come from the real design. It
+  models the commercial RTL: 128-bit AXI memory bus, 8 vector lanes, 1 MB SRAM. Its
+  per-instruction cycle formulas were fitted to that RTL. You cannot check the fit with
+  this repo alone.
+- `KINTEX7_480T_CFG` and `EDGE_LPDDR5X_CFG` use an idealized cost model: a GEMM takes
+  8 + ceil(M·N·K / 128) cycles, and every vector instruction takes 4 + ceil(n / 32)
+  cycles whatever the operation. For example, an `exp2` over 1,024 values takes 7,168
+  cycles on `RTL_EXACT_CFG` and 36 on the idealized configs
+  ([how to check](docs/isa.md#4-timing-configs)).
+- `EDGE_LPDDR5X_CFG` describes a chip that does not exist: 1 GHz, LPDDR5X memory,
+  4 MB SRAM, 32 vector lanes. No RTL implements it. Treat its row as a what-if.
+- Accuracy: with MX8, SmolLM-135M picks the same top token as Hugging Face
+  `transformers` in float32 at 4 of the 5 prompt positions (`tests/test_runner.py`,
+  needs torch and transformers). MX4 makes the generated text differ from MX8 after the
+  first token, and no test checks MX4 accuracy on a full model.
 
-### Single-Block Workloads (`RTL_EXACT_CFG`: `250 MHz`, `3.2 GB/s`, `128` MAC/cyc, `1 MB` 8-bank SRAM)
+## Known limitations
 
-| Target | Workload | Format | Accuracy vs FP32 | Insts | Cycles | Utilization | Bank Conflicts |
-| :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: |
-| `mlp` | SwiGLU MLP (`2x128 -> 256 -> 128`) | `MX8` | `cos=0.999909` | `40` | `32,334` | `74.5%` comp, `25.4%` DMA | `0` |
-| `cnn` | DW-Conv2d + GroupNorm + ReLU + PW-Conv2d | `MX8` | `cos=0.999990` | `2,617` | `40,401` | `97.8%` comp, `2.1%` DMA | `0` |
-| `transformer` | RMSNorm + Causal SDPA + SwiGLU block | `MX8` | `cos=0.999991` | `136` | `31,902` | `87.8%` comp, `12.0%` DMA | `0` |
-| `deltanet` | Stateful GatedDeltaNet step (`FP32` state) | `MX8` | `cos=0.999974` | `222` | `6,103` | `85.6%` comp, `14.1%` DMA | `0` |
-| `smollm` | `SmolLM-135M` L0 RMSNorm + SwiGLU | `MX8` | `cos=0.999960` | `133` | `287,164` | `74.9%` DMA, `71.7%` comp, `133,627` ovl (`46.5%`) | `0` |
-| `smollm` | `SmolLM-135M` L0 RMSNorm + SwiGLU | `MX4` | `cos=0.991615` | `93` | `177,518` | `62.5%` DMA, `72.1%` comp, `61,455` ovl (`34.6%`), `1.62x` faster | `0` |
+- **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
+- **Numerics are close, not bit-exact.** The simulator computes GEMM with NumPy float32
+  matrix multiply on dequantized weights, and `REDUCE SUM` with `np.sum`. Summation order
+  depends on the BLAS library, so results can differ in the last bits between machines.
+  The commercial RTL co-simulation compares against the simulator within a small ULP
+  tolerance. `verify_cosim_bundle` only checks that the simulator reproduces its own
+  output on the same machine.
+- **The bank-conflict check is narrow.** It finds DMA and compute instructions that may
+  touch the same SRAM bank between `WAIT`s. It does not check two DMAs against each
+  other, and it does not check the order of DRAM reads and writes.
+- **The simulator does not catch missing `WAIT`s.** It applies each instruction's data
+  effect when the instruction issues. Timing is tracked separately.
+- **PyTorch frontend gaps.** These ops are lowered wrongly without an error:
+  `div` ignores `rounding_mode`; `gelu` always uses the tanh approximation (the
+  `nn.GELU()` default is exact erf); `rms_norm` with `eps=None` uses 1e-6 instead of
+  PyTorch's default; the extra mean and rstd outputs of `native_layer_norm`,
+  `native_group_norm`, and `_native_batch_norm_legit_no_training` are wrong; the indices
+  from `max_pool2d_with_indices` are wrong.
+- **Different defaults.** `SimBackend()`, `TileSim()`, `NativeBackend(kind="sim")`, and
+  `velta.load_model()` default to the hypothetical `EDGE_LPDDR5X_CFG`. `velta.compile`,
+  `compile_graph`, `@velta.kernel`, `compile_mesh`, and `velta run` default to
+  `RTL_EXACT_CFG`. Pass `cfg=` to be sure.
+- **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
+  all-reduce cost in `noc_cycles`, not in `cycles`.
+- **Energy figures are placeholders.** `energy_mj` uses per-byte and per-op constants
+  that are not calibrated to any hardware.
+- **GGUF reader is untested.** `velta.GGUFStore` has no tests, and `velta.load_model`
+  only reads safetensors.
+- **Skipped tests still print PASS.** See the table below.
 
-### Full-Model Autoregressive Decode (`EDGE_LPDDR5X_CFG`: `1.0 GHz`, `68.0 GB/s`, `4 MB` 8-bank SRAM)
+## Tests
 
-| Model | Layers | Format | Accuracy vs FP32 | Cycles / Token | Throughput & Bandwidth | Bank Conflicts |
-| :--- | ---: | :--- | :--- | ---: | :--- | ---: |
-| `SmolLM-135M` | `30L` | `MX8` | `cos=0.998693`, top-1 match | `2,819,939` | `354.62 tok/s`, `50.39 GB/s` | `0` |
-| `Qwen3.5-0.8B` | `24L` | `MX8` | `5/5` top-1 (`0.999459..0.999924`) | `16,406,496` | `60.95 tok/s`, `58.16 GB/s` | `0` |
+```bash
+python3 test.py
+```
 
-## Project Structure
+This runs 32 tests. Some tests return early, and still print `PASS`, when an optional
+piece is missing:
 
-The entire stack is ~5.2K LOC of pure-NumPy Python plus ~900 LOC of zero-dependency C++17 (`libvelta`).
-
-| Path | Role |
+| Needs | Tests |
 | :--- | :--- |
-| `velta/isa.py` | 8-opcode, fixed 128-bit ISA (`DMA`, `GEMM`, `ALU`, `SFU`, `REDUCE`, `WAIT`, `LOOP`, `HALT`) |
-| `velta/quant.py` | Native `G=32` `MX4` (`4.25b`), `MX8` (`8.25b`), and `BF16` packing & dequantization |
-| `velta/ir.py` | 10-op algebraic SSA IR + composable helpers (`rmsnorm`, `softmax`, `rope`, `swiglu`, `sdpa`, `conv2d`) |
-| `velta/compiler.py` | 3-pass compiler: algebraic lowering, 8-bank SRAM + Belady spilling, K/N streaming, zero-recompile KV stepping, static `0`-conflict proof |
-| `velta/sim.py` | Cycle-accurate `TileSim` (`KINTEX7_480T_CFG`, `EDGE_LPDDR5X_CFG`, `RTL_EXACT_CFG`) + co-sim bundles |
-| `velta/torch_frontend.py` | Zero-rewrite PyTorch `torch.export` & `torch.compile` frontend (`velta.compile`, `velta.torch_backend`) |
-| `velta/kernel.py` | `@velta.kernel` eDSL with compile-time bounds, alignment, and static `0`-bank-conflict verification |
-| `velta/runner.py` | Autoregressive LLM runner (`load_model`, `VeltaModel`) for `SmolLM` & `Qwen3.5` hybrid GatedDeltaNet + GQA |
-| `velta/mesh.py` | Declarative `2x`/`4x` tensor-parallel `compile_mesh`, `SimMeshBackend`, and `VerilatorMeshBackend` |
-| `velta/runtime.py` | Unified `VeltaBackend` (`SimBackend`, `VerilatorAXIBackend`, `FPGAMmioBackend`) & `ExecResult` telemetry |
-| `velta/native.py` | `ctypes` bridge (`NativeBackend`) and on-demand build for `libvelta.so` |
-| `velta/weights.py` | Zero-dependency Safetensors, GGUF (`Q4_0`/`Q8_0`), and local HF cache loader |
-| `velta/__main__.py` | `velta` CLI (`--version`, `verify --target ...`, `run <model>`) |
-| `velta/__init__.py` | Public package exports |
-| `velta/csrc/` | Zero-dependency C11/C++17 `libvelta` runtime (`velta.h`, `libvelta.cpp`, `Makefile`) |
-| `test.py` + `tests/` | End-to-end regression suite (`31` tests; runs with or without PyTorch) |
+| `torch` | `test_torch_5_real_architectures`, `test_torch_compile_backend`, `test_adversarial_torch_frontend_regressions` |
+| SmolLM-135M in the HF cache | `test_smollm_135m_layer_weights_compiled`, `test_smollm_135m_full_model_decode`, `test_cli_velta_run_smoke`, and parts of `test_quant_mx4_mx8_bf16_and_edge_cases`, `test_cli_velta_run_cfg_option`, `test_adversarial_war_and_validation` |
+| Qwen3.5-0.8B in the HF cache | `test_qwen35_08b_full_model_decode` |
+| `torch` and `transformers` | the comparison against Hugging Face inside the two full-model tests (Qwen3.5 also needs a `transformers` with `qwen3_5`) |
 
-## Documentation
+The mesh tests use SmolLM-135M weights when cached and random weights otherwise.
+`test_runtime_sim_and_native_backend_parity` needs a C++17 compiler (`g++` or
+`clang++`) and fails without one.
 
-- [ISA Specification](docs/isa.md)
-- [Developer Guide](docs/guide.md)
+## Layout
 
-## Licensing
+| Path | What it holds |
+| :--- | :--- |
+| `velta/isa.py` | Instruction set: encode and decode |
+| `velta/quant.py` | MX4, MX8, BF16 packing |
+| `velta/ir.py` | Graph IR (10 ops) and helpers such as `rmsnorm`, `sdpa`, `conv2d` |
+| `velta/compiler.py` | Compiler and bank-conflict check |
+| `velta/sim.py` | `TileSim` and the three timing configs |
+| `velta/torch_frontend.py` | PyTorch frontend |
+| `velta/kernel.py` | `@velta.kernel` DSL |
+| `velta/runner.py` | LLM runner |
+| `velta/mesh.py` | Multi-tile compiler and backends |
+| `velta/runtime.py`, `velta/native.py` | Backends and the `ctypes` bridge to `libvelta` |
+| `velta/weights.py` | safetensors and GGUF readers, HF cache lookup |
+| `velta/csrc/` | `libvelta` C/C++ runtime |
+| `velta/__main__.py` | `velta` command line |
 
-Velta is dual-licensed:
+## Docs
 
-- **Open Source (`AGPL-3.0`):** Free to use, study, modify, and contribute under the [GNU Affero General Public License v3.0](LICENSE) for open-source projects, research, and evaluation.
-- **Commercial & Hardware IP License:** For proprietary products, commercial silicon/FPGA deployments, or licensing the Velta RTL IP, contact [hello@veltacompute.com](mailto:hello@veltacompute.com).
-- **Contributing:** Contributions are accepted under the [Velta Contributor License Agreement](CLA.md).
+- [Guide](docs/guide.md): IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime
+- [ISA and memory model](docs/isa.md)
+
+## License
+
+Velta is dual licensed.
+
+- **AGPL-3.0-or-later** ([LICENSE](LICENSE)). You may use, change, and sell software
+  built on Velta, including for commercial work. If you distribute it, or run a modified
+  version that people use over a network, you must offer them the complete source code
+  under the AGPL.
+- **Commercial license.** For use without the AGPL terms, or to license the RTL, FPGA,
+  or Verilator models, write to [hello@veltacompute.com](mailto:hello@veltacompute.com).
+
+Contributions are accepted under the [Contributor License Agreement](CLA.md).
