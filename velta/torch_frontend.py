@@ -27,6 +27,8 @@ _ERF_COEFFS = (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592
 _HALF_ERF_COEFFS = tuple(0.5 * c for c in _ERF_COEFFS)
 # Velta has no fp16 or fp64 tensors.
 _NO_VELTA_DTYPE = (torch.float16, torch.float64)
+# Batch norm ops that torch.export emits for a module in training mode.
+_TRAIN_BATCH_NORM = ("aten._native_batch_norm_legit_functional", "aten._native_batch_norm_legit")
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -165,6 +167,10 @@ class _TorchLowerer:
         mutated = {o.target for o in sig.output_specs if o.kind == OutputKind.BUFFER_MUTATION}
         in_specs = {i.arg.name: i for i in sig.input_specs}
         for nd in self.ep.graph.nodes:
+            # Check before lowering: the num_batches_tracked update comes first.
+            if nd.op == "call_function" and _op_name(nd.target) in _TRAIN_BATCH_NORM:
+                raise NotImplementedError("batch_norm in training mode is not supported")
+        for nd in self.ep.graph.nodes:
             if nd.op != "placeholder":
                 continue
             sp = in_specs[nd.name]
@@ -255,6 +261,9 @@ class _TorchLowerer:
                 raise NotImplementedError("Dynamic conv weights are not supported")
             if op == "aten.convolution" and len(args) > 6 and bool(args[6]):
                 raise NotImplementedError("Transposed convolution (conv_transpose) is not supported")
+            padding = args[4] if len(args) > 4 else 0
+            if isinstance(padding, str):
+                raise NotImplementedError(f"{op[5:]} padding={padding!r} is not supported")
             w_arr, bias = self.static_np[wn.name], (args[2] if len(args) > 2 else None)
             groups = int(args[8] if op == "aten.convolution" and len(args) > 8 else (args[6] if len(args) > 6 else 1))
             if op == "aten.conv1d" or w_arr.ndim == 3:
@@ -334,8 +343,6 @@ class _TorchLowerer:
             self.env[nd.name] = y
             return
         if op in ("aten.batch_norm", "aten._native_batch_norm_legit_no_training"):
-            if op == "aten.batch_norm" and bool(args[5]):
-                raise NotImplementedError("batch_norm with training=True is not supported")
             x, w, b, rm, rv = args[0], args[1], args[2], args[3], args[4]
             eps, sx = float(args[6] if "legit" in op else args[7]), g.spec(x)
             bsh = (1, sx.shape[1]) + (1,) * (sx.ndim - 2)
@@ -416,6 +423,8 @@ class _TorchLowerer:
                 mode = kw["rounding_mode"]
                 raise NotImplementedError(f"div rounding_mode={mode!r} is not supported")
             a, b = args[0], args[1]
+            if isinstance(b, (int, float)) and float(b) == 0.0:
+                raise NotImplementedError("div by a literal 0 is not supported")
             dt = g.spec(a).dtype if isinstance(a, str) else g.spec(b).dtype
             rhs = g.scalar(1.0 / float(b), "fp32") if isinstance(b, (int, float)) else g.sfu("recip", self._as_ir(b, "fp32"), out_dtype="fp32")
             self.env[nd.name] = g.alu("mul", self._as_ir(a, dt), rhs, out_dtype=dt)
@@ -544,11 +553,16 @@ class _TorchLowerer:
             self.env[nd.name] = self._expand_to(args[0], tuple(ds if dt == -1 else dt for ds, dt in zip(pad, tgt)))
             return
         if op == "aten.repeat_interleave":
-            x, rep = args[0], int(args[1])
-            if len(args) < 3 or args[2] is None:
+            x, rep = args[0], args[1]
+            if not isinstance(rep, int):
+                what = "repeat_interleave with a tensor of repeats"
+                raise NotImplementedError(f"{what} is not supported")
+            dim = args[2] if len(args) > 2 else None
+            if dim is None:
                 x = g.view(x, (-1,))  # dim=None repeats the flattened tensor
+                dim = 0
             sx = g.spec(x)
-            ax = (int(args[2]) if len(args) > 2 and args[2] is not None else 0) % sx.ndim
+            ax = int(dim) % sx.ndim
             v = g.view(x, (*sx.shape[: ax + 1], 1, *sx.shape[ax + 1 :]))
             self.env[nd.name] = g.view(g.cat([v] * rep, axis=ax + 1), (*sx.shape[:ax], sx.shape[ax] * rep, *sx.shape[ax + 1 :]))
             return

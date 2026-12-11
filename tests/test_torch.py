@@ -376,6 +376,17 @@ IMAGE = (1, 4, 5, 5)
             lambda: nn.RMSNorm([5, 5]), lambda: torch.randn(IMAGE), id="rms-norm-2d",
         ),
         pytest.param(
+            lambda: nn.Conv2d(4, 4, 3, padding="same"), lambda: torch.randn(IMAGE),
+            id="conv-padding-same",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: x.repeat_interleave(torch.tensor([1, 2, 1, 2]), dim=0)),
+            lambda: torch.randn(4, 8), id="repeat-interleave-tensor-repeats",
+        ),
+        pytest.param(
+            lambda: Lambda(lambda x: x / 0), lambda: torch.randn(4, 8), id="div-by-literal-zero",
+        ),
+        pytest.param(
             lambda: Lambda(lambda x: x.double()), lambda: torch.randn(4, 8), id="cast-to-float64",
         ),
         pytest.param(
@@ -390,6 +401,11 @@ IMAGE = (1, 4, 5, 5)
 def test_unsupported_op_raises_not_implemented(make_module, make_inputs) -> None:
     with pytest.raises(NotImplementedError):
         velta.compile(make_module().eval(), make_inputs())
+
+
+def test_batch_norm_in_training_mode_raises_not_implemented() -> None:
+    with pytest.raises(NotImplementedError, match="training mode"):
+        velta.compile(nn.BatchNorm2d(4).train(), torch.randn(IMAGE))
 
 
 class GeluFP32(nn.Module):
