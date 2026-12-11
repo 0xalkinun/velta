@@ -47,6 +47,38 @@ def _unpack_arr(raw: bytes, shape: tuple[int, ...], dtype: str) -> np.ndarray:
     raise ValueError(f"Unsupported dtype {dtype!r}")
 
 
+def _float_or_bool(arr: np.ndarray) -> bool:
+    return np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_)
+
+
+def _pack_inputs(
+    graph_name: str, names: Sequence[str], specs: dict[str, TensorSpec],
+    gather_bounds: Sequence[tuple[str, int]], inputs: dict[str, np.ndarray],
+) -> dict[str, bytes]:
+    """Check each input's presence, shape, and gather bounds, then pack it for DRAM."""
+    for nm in names:
+        if nm not in inputs:
+            raise KeyError(f"Missing required input {nm!r} for graph {graph_name!r}")
+        want, got = specs[nm].shape, tuple(np.asarray(inputs[nm]).shape)
+        if got != want:
+            raise ValueError(f"Input {nm!r} shape mismatch: expected {want}, got {got}")
+    for idx_nm, v_rows in gather_bounds:
+        arr = np.asarray(inputs[idx_nm])
+        if _float_or_bool(arr):
+            raise TypeError(f"Gather index {idx_nm!r} must be integer, got {arr.dtype}")
+        if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= v_rows):
+            raise IndexError(
+                f"Gather index {idx_nm!r} OOB [0, {v_rows}): min={arr.min()}, max={arr.max()}"
+            )
+    packed: dict[str, bytes] = {}
+    for nm in names:
+        sp, arr = specs[nm], np.asarray(inputs[nm])
+        if sp.dtype == "u32" and (_float_or_bool(arr) or (arr.size and int(arr.min()) < 0)):
+            raise ValueError(f"u32 input {nm!r} must be non-negative integers")
+        packed[nm] = _pack_arr(arr, sp.dtype)
+    return packed
+
+
 # --- Static 0-Bank-Conflict Verifier ---
 
 @dataclass(frozen=True)
@@ -1119,26 +1151,9 @@ class CompiledGraph:
         self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *, dram_top: int | None = None, read_outputs: bool = True
     ) -> tuple[dict[str, np.ndarray], ExecResult]:
         qg = self.plan.qgraph
-        for inp_nm in qg.inputs:
-            if inp_nm not in inputs:
-                raise KeyError(f"Missing required input {inp_nm!r} for graph {self.name!r}")
-            sp, arr = qg.tensors[inp_nm], np.asarray(inputs[inp_nm])
-            if tuple(arr.shape) != sp.shape:
-                raise ValueError(f"Input {inp_nm!r} shape mismatch: expected {sp.shape}, got {tuple(arr.shape)}")
-        for idx_nm, v_rows in qg.gather_bounds:
-            arr = np.asarray(inputs[idx_nm])
-            if np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_):
-                raise TypeError(f"Gather index {idx_nm!r} must be integer, got {arr.dtype}")
-            if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= v_rows):
-                raise IndexError(f"Gather index {idx_nm!r} OOB [0, {v_rows}): min={arr.min()}, max={arr.max()}")
-        packed_inputs: list[tuple[str, bytes]] = []
-        for inp_nm in qg.inputs:
-            sp, arr = qg.tensors[inp_nm], np.asarray(inputs[inp_nm])
-            if sp.dtype == "u32" and (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_) or (arr.size and int(arr.min()) < 0)):
-                raise ValueError(f"u32 input {inp_nm!r} must be non-negative integers")
-            packed_inputs.append((inp_nm, _pack_arr(arr, sp.dtype)))
+        packed = _pack_inputs(self.name, qg.inputs, qg.tensors, qg.gather_bounds, inputs)
         self.load_into(backend)
-        for inp_nm, raw in packed_inputs:
+        for inp_nm, raw in packed.items():
             backend.write_dram(self.plan.dram_addrs[inp_nm], raw)
         _KNOWN_SEQ[backend] = backend._dram_write_seq
         exec_dram = max(self.dram_used, 0 if dram_top is None else int(dram_top))

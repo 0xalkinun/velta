@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 
-from velta.compiler import BankProof, CompiledGraph, _align, _pack_arr, _unpack_arr, compile_graph, verify_zero_bank_conflicts
+from velta.compiler import (
+    BankProof, CompiledGraph, _align, _pack_inputs, _unpack_arr, compile_graph,
+    verify_zero_bank_conflicts,
+)
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
 from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes
@@ -50,25 +53,6 @@ class CompiledMesh:
         return {"name": self.name, "n_tiles": self.n_tiles, "stages": len(self.stages), "num_allreduces": self.num_allreduces,
                 "dram_size": self.dram_size, "insts": sum(sum(len(i) for i in s.insts) for s in self.stages), "bank_proof_verified": self.bank_proof_verified}
 
-    def _pack_inputs(self, inputs: dict[str, np.ndarray]) -> dict[str, bytes]:
-        for nm in self.inputs:
-            if nm not in inputs: raise KeyError(f"Missing required input {nm!r} for mesh graph {self.name!r}")
-            sp, arr = self.specs[nm], np.asarray(inputs[nm])
-            if tuple(arr.shape) != sp.shape: raise ValueError(f"Input {nm!r} shape mismatch: expected {sp.shape}, got {tuple(arr.shape)}")
-        for idx_nm, v_rows in self.gather_bounds:
-            arr = np.asarray(inputs[idx_nm])
-            if np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_):
-                raise TypeError(f"Gather index {idx_nm!r} must be integer, got {arr.dtype}")
-            if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= v_rows):
-                raise IndexError(f"Gather index {idx_nm!r} OOB [0, {v_rows}): min={arr.min()}, max={arr.max()}")
-        packed: dict[str, bytes] = {}
-        for nm in self.inputs:
-            sp, arr = self.specs[nm], np.asarray(inputs[nm])
-            if sp.dtype == "u32" and (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_) or (arr.size and int(arr.min()) < 0)):
-                raise ValueError(f"u32 input {nm!r} must be non-negative integers")
-            packed[nm] = _pack_arr(arr, sp.dtype)
-        return packed
-
     def _unpack_outputs(self, reader: Any) -> dict[str, np.ndarray]:
         outs: dict[str, np.ndarray] = {}
         for nm in self.outputs:
@@ -90,7 +74,8 @@ class CompiledMesh:
             return self._single.execute(backend, inputs)
         if not isinstance(backend, (SimMeshBackend, VerilatorMeshBackend)): raise TypeError(f"Unsupported backend {type(backend).__name__}")
         if backend.n_tiles != self.n_tiles: raise ValueError(f"Backend n_tiles={backend.n_tiles} != compiled {self.n_tiles}")
-        return backend.run_compiled_mesh(self, self._pack_inputs(inputs))
+        packed = _pack_inputs(self.name, self.inputs, self.specs, self.gather_bounds, inputs)
+        return backend.run_compiled_mesh(self, packed)
 
 
 class SimMeshBackend:
