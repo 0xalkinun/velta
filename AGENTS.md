@@ -1,9 +1,19 @@
-# Velta Software Repo Rules
+# Rules for agents working in this repo
 
-1. **Minimal & Dependency-Light:** Keep code minimal, readable, and tidy (Python stdlib + NumPy; PyTorch/transformers optional for reference checks). Zero stray caches or temp files.
-2. **ISA Restraint:** The 8-opcode, fixed 128-bit ISA (`docs/isa.md`, `ISA_VERSION = "v0.2"`) is minimal by design. Never add an instruction or pass unless a real target model proves it improves DRAM bandwidth or latency.
-3. **Real Weights Only:** Validate changes on real HuggingFace/GGUF models (`SmolLM-135M`, `Qwen3.5-2B/4B`) — never toy GEMMs alone.
-4. **Always Green:** `python3 test.py` must pass on every commit.
-5. **Single Source of Truth:** Plans, milestones, and issues live in Linear (`Velta Compute` / `VEL` / `P-VEL-1`). Do not add roadmap or plan `.md` files to this repo.
-6. **Strict Metric Provenance:** Never mix `[analytical]`, `[published-ref]`, `[rtx3090]`, `[sim]`, `[verilator]`, `[verilator-axi4]`, `[verilator-axi4-ddr4]`, `[verilator-axi4-lpddr5x]`, `[eda]`, or `[fpga]` numbers.
-7. **Public Repo Hygiene (`AGPL-3.0` / Commercial):** Never commit proprietary RTL, FPGA scripts, or EDA files into this public repository.
+Velta is the open compiler, simulator, and runtime. The RTL, FPGA, and Verilator models
+are commercial and live elsewhere.
+
+1. Run `python3 test.py` before every commit. It must pass. Tests whose optional pieces
+   (torch, cached HF weights) are missing still print PASS; say which ones you ran.
+2. Every number in the docs names its tool, config, and clock, and comes with a command
+   that reproduces it. If you cannot reproduce a number, delete it.
+3. State known limitations plainly. Do not describe the simulator as bit-exact or
+   hardware-measured, and label `EDGE_LPDDR5X_CFG` as hypothetical.
+4. Write simply. Short sentences, no marketing words, no em dashes.
+5. No code golf: one idea per line, new lines under 100 characters.
+6. Prefer deleting code to adding it. Keep the core to Python and NumPy; PyTorch stays
+   optional.
+7. Keep the ISA small. Add an instruction only if a real model shows it helps.
+8. Never commit RTL, FPGA, or EDA files, bitstreams, binaries, or model weights.
+9. Commit subjects: conventional (`fix:`, `docs:`, `feat:`), at most 72 characters,
+   no ticket IDs or metrics.
