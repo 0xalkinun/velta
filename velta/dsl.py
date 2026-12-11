@@ -6,6 +6,7 @@ on the finished program.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -213,45 +214,6 @@ class KernelBuilder:
         flags = vec_flags(src0_fp32=_is_fp32(src0, src0_fp32), out_fp32=_is_fp32(dst, out_fp32))
         self.insts.append(reduce(sub, dst.addr, src0.addr, rows, cols, flags))
 
-    # One method per ALU and SFU op. Each takes the keywords of alu() or sfu().
-
-    def add(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.ADD, dst, src0, src1, **kw)
-
-    def sub(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.SUB, dst, src0, src1, **kw)
-
-    def mul(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.MUL, dst, src0, src1, **kw)
-
-    def max(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.MAX, dst, src0, src1, **kw)
-
-    def min(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.MIN, dst, src0, src1, **kw)
-
-    def neg(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.NEG, dst, src0, src1, **kw)
-
-    def abs(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.ABS, dst, src0, src1, **kw)
-
-    def copy(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        self.alu(AluOp.COPY, dst, src0, src1, **kw)
-
-    def cast(self, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, **kw: Any) -> None:
-        """Convert between fp32 and bf16, as the dtypes of src0 and dst say."""
-        self.alu(AluOp.CAST, dst, src0, src1, **kw)
-
-    def exp2(self, dst: SramBuf, src0: SramBuf, **kw: Any) -> None:
-        self.sfu(SfuOp.EXP2, dst, src0, **kw)
-
-    def recip(self, dst: SramBuf, src0: SramBuf, **kw: Any) -> None:
-        self.sfu(SfuOp.RECIP, dst, src0, **kw)
-
-    def rsqrt(self, dst: SramBuf, src0: SramBuf, **kw: Any) -> None:
-        self.sfu(SfuOp.RSQRT, dst, src0, **kw)
-
     # --- control ---
 
     def wait_dma(self, slot_mask: int = 0) -> None:
@@ -271,6 +233,13 @@ class KernelBuilder:
         if len(self.insts) == target_pc:
             raise ValueError("Empty loop body")
         self.insts.append(loop(target_pc, int(count)))
+
+
+# One shortcut per ALU and SFU op, such as k.add(dst, a, b) or k.exp2(dst, x), with the keywords of alu() or sfu().
+for _op in AluOp:
+    setattr(KernelBuilder, _op.name.lower(), functools.partialmethod(KernelBuilder.alu, _op))
+for _op in SfuOp:
+    setattr(KernelBuilder, _op.name.lower(), functools.partialmethod(KernelBuilder.sfu, _op))
 
 
 def _arg_bytes(value: Any, arg: DramArg) -> bytes:
