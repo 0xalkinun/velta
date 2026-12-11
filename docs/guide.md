@@ -66,11 +66,11 @@ Supported ops: `linear`, `matmul`/`bmm`/`addmm`, `conv1d`/`conv2d` (not transpos
 `scaled_dot_product_attention`, `avg_pool2d`, `max_pool2d`, `adaptive_avg_pool2d` to 1x1,
 common activations (`silu`, `gelu`, `sigmoid`, `tanh`, `relu`, `relu6`, `clamp`),
 elementwise math, reductions (`sum`, `mean`, `amax`), and shape ops (`view`, `permute`,
-`cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support
-dropout. Its boolean mask must be constant, while a float mask can be an input. The
-`_LOWERINGS` table at the top of `velta/torch_frontend.py` lists every op. `gelu` supports
-both forms. The exact form computes erf with the Abramowitz and Stegun 7.1.26
-polynomial.
+`cat`, `split`, `slice`, and others). `scaled_dot_product_attention` does not support dropout. Its boolean mask must be
+constant, while a float mask can be an input. The `_LOWERINGS` table at the top of
+`velta/torch_frontend.py` lists every op, and `gelu` supports both forms.
+
+### Known limitations
 
 Unknown ops raise `NotImplementedError` at compile time. So do these arguments and
 outputs:
@@ -86,13 +86,12 @@ outputs:
   `_native_batch_norm_legit_no_training`, if the graph uses them.
 - The indices from `max_pool2d_with_indices`, if the graph uses them.
 
-### Known limitations
-
 These compile without an error but differ from PyTorch:
 
 - Float user inputs are rounded to bf16, whatever their dtype (fp32, fp16, or float64).
 - `dtype=torch.float64` in `sum`, `mean`, or `softmax` computes in fp32.
 - `sqrt(x)` and `pow(x, 0.5)` of a negative `x` give a large negative number, not NaN.
+- Exact `gelu` computes erf with the Abramowitz and Stegun 7.1.26 polynomial.
 
 ## 2. Graph IR (`velta.IRGraph`, `velta.compile_graph`)
 
@@ -518,9 +517,10 @@ pip install -e '.[dev]'
 pytest
 ```
 
-Pytest skips a test that needs a missing optional piece. It never passes it. The
-summary lists each skipped test, the reason, and the command to fix it. Markers show what
-a test needs:
+With torch and both models, `pytest` takes about 5 minutes on a 20-core desktop and
+`pytest -m "not slow"` about 50 seconds. Pytest skips a test that needs a missing optional
+piece; it never passes it. The summary lists each skipped test, the reason, and the
+command to fix it. Markers show what a test needs:
 
 | Marker | Needs | How to get it |
 | :--- | :--- | :--- |

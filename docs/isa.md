@@ -118,10 +118,10 @@ kintex7 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
 `TileConfig.numerics` picks one of two arithmetic models:
 
 - **`numerics="rtl"` (`RTL_EXACT_CFG`).** Bit-exact to the commercial RTL
-  (`velta/numerics.py`). The same program and DRAM contents give the same bytes on every
-  machine. Commercial co-simulation compares every output with the RTL at 0 ULP. You
-  cannot run that check with this repo alone. `pytest tests/test_numerics.py` checks
-  rules where the RTL differs from IEEE-754.
+  (`velta/numerics.py`), though slower than NumPy float32. The same program and DRAM
+  contents give the same bytes on every machine. Commercial co-simulation compares every
+  output with the RTL at 0 ULP. You cannot run that check with this repo alone.
+  `pytest tests/test_numerics.py` checks rules where the RTL differs from IEEE-754.
 - **`numerics="fast"` (`KINTEX7_480T_CFG`).** NumPy float32. `GEMM` is a matrix
   multiply on dequantized weights and `REDUCE SUM` uses `np.sum`. BLAS sets the summation
   order, so the last bits can differ across machines and from the RTL.

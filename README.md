@@ -241,51 +241,27 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8 \
     --fmt mx8 --cfg rtl
 ```
 
-How to read this table:
-
-- `RTL_EXACT_CFG` is the only config with compute cycle formulas fitted to the RTL. It
-  models the commercial RTL: 128-bit AXI memory bus, 8 vector lanes, and 1 MB SRAM. DMA
-  uses the same bandwidth formula as the other config. No fit error is published. You
-  cannot check the fit with this repo alone.
-- `KINTEX7_480T_CFG` uses an idealized cost model. A GEMM takes 8 + ceil(M·N·K / 128)
-  cycles. Every vector instruction takes 4 + ceil(n / 32) cycles whatever the op. For
-  example, `exp2` over 1,024 values takes 7,168 cycles on `RTL_EXACT_CFG` and 36 on
-  `KINTEX7_480T_CFG` ([how to check](docs/isa.md#4-timing-configs)).
-- `KINTEX7_480T_CFG` is also a what-if. It has 32 vector lanes and the idealized timing
-  model, while the RTL has 8. It does not predict the RTL on a Kintex-7 board.
+`RTL_EXACT_CFG` is the only config with compute cycles fitted to the commercial RTL, and
+you cannot check that fit with this repo alone. `KINTEX7_480T_CFG` is an idealized
+what-if (32 vector lanes vs 8 in the RTL) that does not predict the RTL on a Kintex-7
+board ([isa.md section 4](docs/isa.md#4-timing-configs)).
 
 ## Known limitations
 
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
-- **MX4 costs accuracy.** On SmolLM-135M, MX4 layers with an MX8 head raise perplexity
-  from 9.99 to 12.94. The top token matches float32 at 77.1% of positions. On
-  Qwen3.5-0.8B, they raise it from 9.88 to 11.61, with 80.1% top-1 match. Both use one
-  text ([Accuracy](#accuracy) has the commands). Velta rounds each weight to the nearest
-  FP4 value at its block's scale. It has no GPTQ or other calibration.
-- **Bit-exact to the RTL only with `numerics="rtl"`.** Commercial co-simulation checks
-  every output at 0 ULP. You cannot run that check with this repo alone. The RTL
-  arithmetic is not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds
-  GEMM products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)).
-  This model is slower than NumPy float32. `KINTEX7_480T_CFG` uses NumPy float32
-  (`numerics="fast"`), whose last bits can differ across machines. `verify_cosim_bundle`
-  checks only that the simulator reproduces its own output.
-- **The bank-conflict check is narrow.** It catches DMA and compute instructions that may
-  touch the same SRAM bank between `WAIT`s. It does not check two DMAs against each
-  other, or check the order of DRAM reads and writes.
-- **The simulator does not catch missing `WAIT`s.** It applies each instruction's data
-  effect on issue and tracks timing separately.
-- **PyTorch frontend gaps.** These raise `NotImplementedError` at compile time: `div`
-  with a `rounding_mode` or by a literal 0, `addmm` with `beta` or `alpha` other than 1,
-  `layer_norm` or `rms_norm` over more than the last dim, conv with a string `padding`
-  such as `"same"`, `repeat_interleave` with a tensor of repeats, `batch_norm` in
-  training mode, casts to fp16 or float64, and `dtype=torch.float16` in `sum`, `mean`,
-  or `softmax`. The mean and rstd outputs of the native norm ops and the indices from
-  `max_pool2d_with_indices` also raise, but only if the graph uses them.
-- **PyTorch frontend differences that do not raise.** Float user inputs are rounded to
-  bf16, whatever their dtype (fp32, fp16, or float64). `dtype=torch.float64` in `sum`,
-  `mean`, or `softmax` computes in fp32. `sqrt(x)` and `pow(x, 0.5)` of a negative `x`
-  give a large negative number, not NaN. Exact `gelu` computes erf with the Abramowitz
-  and Stegun 7.1.26 polynomial.
+- **MX4 costs accuracy.** Velta rounds each weight to the nearest FP4 value at its block's
+  scale, with no GPTQ or other calibration ([Accuracy](#accuracy)).
+- **Bit-exact to the RTL only with `numerics="rtl"`.** You cannot verify that claim with
+  this repo alone. `numerics="rtl"` models the non-IEEE-754 RTL math and runs slower than
+  `KINTEX7_480T_CFG`'s NumPy float32 (`numerics="fast"`). See
+  [isa.md section 5](docs/isa.md#5-simulator-semantics).
+- **The bank-conflict check is narrow.** It checks DMA against compute between `WAIT`s,
+  not two DMAs or DRAM ordering ([isa.md section 1](docs/isa.md#1-tile)).
+- **The simulator does not catch missing `WAIT`s.** It updates data on issue and tracks
+  timing separately ([isa.md section 5](docs/isa.md#5-simulator-semantics)).
+- **PyTorch frontend gaps.** Some ops and arguments raise `NotImplementedError`, and a
+  few cases compile with different numerics from PyTorch (for example, float inputs round
+  to bf16). See [guide section 1](docs/guide.md#known-limitations) for the full list.
 - **Multi-tile cycle counts leave out the all-reduce.** `SimMeshBackend` reports
   all-reduce cost in `noc_cycles`, not in `cycles`.
 
@@ -298,10 +274,8 @@ pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
 ruff check .          # lint; the rules are in pyproject.toml
 ```
 
-With torch and both models, `pytest` takes about 5 minutes on a 20-core desktop and
-`pytest -m "not slow"` about 50 seconds. Pytest skips tests that need PyTorch, cached model
-weights, or a C++ compiler when those are missing, and lists them with what to install.
-See [guide section 8](docs/guide.md#8-tests).
+Pytest skips tests whose optional pieces are missing and lists what to install. See
+[guide section 8](docs/guide.md#8-tests) for markers, runtimes, and CI.
 
 ## Layout
 
