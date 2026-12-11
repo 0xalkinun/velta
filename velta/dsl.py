@@ -18,8 +18,8 @@ from velta.compiler import BankProof, verify_zero_bank_conflicts
 from velta.helpers import align, check_shape
 from velta.ir import DTYPES
 from velta.isa import (
-    AluOp, Bcast, GemmFmt, Inst, ReduceOp, SfuOp, alu, dma_gather, dma_load, dma_load_2d, dma_store, dma_store_2d,
-    encode_program, gemm, gemm_flags, halt, loop, reduce, sfu, vec_flags, wait_all, wait_comp, wait_dma,
+    AluOp, Bcast, GemmFmt, Inst, ReduceOp, SfuOp, alu, dma_gather, dma_load, dma_store, encode_program,
+    gemm, gemm_flags, halt, loop, reduce, sfu, vec_flags, wait_all, wait_comp, wait_dma,
 )
 from velta.quant import FORMATS, QuantTensor, pack_array, pack_blocks, tensor_nbytes, unpack_array
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
@@ -62,6 +62,10 @@ class SramBuf:
         return SramBuf(self.addr + nbytes, self.size - nbytes, self.bank, self.dtype, self.shape)
 
 
+def _dram_addr(t: DramArg | int) -> int:
+    return t.dram_addr if isinstance(t, DramArg) else int(t)
+
+
 def _is_fp32(buf: SramBuf | None, override: bool | None) -> bool:
     """An operand's FP32 flag: `override` if given, else whether `buf` holds fp32."""
     if override is not None:
@@ -75,7 +79,6 @@ class KernelBuilder:
     def __init__(self, cfg: TileConfig = RTL_EXACT_CFG, *, dram_base: int = 0) -> None:
         self.cfg = cfg
         self._bsz = cfg.sram_bank_bytes
-        self._sram_total = cfg.sram_kb * 1024
         self._bank_cursor = [0] * cfg.sram_banks  # next free byte in each bank
         self._dram_cursor = align(dram_base)  # next free DRAM byte
         self.args: dict[str, DramArg] = {}
@@ -99,9 +102,7 @@ class KernelBuilder:
         self.args[name] = arg
         return arg
 
-    def sram(
-        self, size_or_shape: int | tuple[int, ...], *, bank: int, dtype: str = "bf16", offset: int | None = None
-    ) -> SramBuf:
+    def sram(self, size_or_shape: int | tuple[int, ...], *, bank: int, dtype: str = "bf16") -> SramBuf:
         """Reserve a buffer in `bank`: a byte size, or a shape of `dtype` elements."""
         if not (0 <= bank < self.cfg.sram_banks):
             raise ValueError(f"SRAM bank {bank} out of range 0..{self.cfg.sram_banks - 1}")
@@ -115,75 +116,36 @@ class KernelBuilder:
         else:
             shape = check_shape(size_or_shape, "SRAM buffer")  # type: ignore[arg-type]
             nbytes = int(math.prod(shape)) * (2 if dtype == "bf16" else 4)
-        off = self._bank_cursor[bank] if offset is None else int(offset)
-        addr = bank * self._bsz + off
-        if off < 0 or addr + nbytes > self._sram_total or off + nbytes > self._bsz:
+        off = self._bank_cursor[bank]
+        if off + nbytes > self._bsz:
             raise MemoryError(f"SRAM allocation ({nbytes}B at bank {bank} off {off}) exceeds bank ({self._bsz}B)")
-        if offset is None:
-            self._bank_cursor[bank] = align(off + nbytes)
-        return SramBuf(addr, nbytes, bank, dtype, shape)
-
-    def _daddr(self, t: DramArg | int, off: int) -> int:
-        return (t.dram_addr if isinstance(t, DramArg) else int(t)) + off
-
-    def _saddr(self, b: SramBuf | int, off: int) -> int:
-        return (b.addr if isinstance(b, SramBuf) else int(b)) + off
+        self._bank_cursor[bank] = align(off + nbytes)
+        return SramBuf(bank * self._bsz + off, nbytes, bank, dtype, shape)
 
     # --- DMA ---
 
-    def load(
-        self, dst: SramBuf, src: DramArg | int, size: int | None = None, *, slot: int = 0,
-        dram_offset: int = 0, sram_offset: int = 0,
-    ) -> None:
+    def load(self, dst: SramBuf, src: DramArg | int, size: int | None = None, *, slot: int = 0) -> None:
         nbytes = dst.size if size is None else int(size)
-        sram_addr = self._saddr(dst, sram_offset)
-        self.insts.append(dma_load(sram_addr, self._daddr(src, dram_offset), nbytes, slot=slot))
+        self.insts.append(dma_load(dst.addr, _dram_addr(src), nbytes, slot=slot))
 
-    def store(
-        self, src: SramBuf, dst: DramArg | int, size: int | None = None, *, slot: int = 0,
-        dram_offset: int = 0, sram_offset: int = 0,
-    ) -> None:
+    def store(self, src: SramBuf, dst: DramArg | int, size: int | None = None, *, slot: int = 0) -> None:
         nbytes = src.size if size is None else int(size)
-        sram_addr = self._saddr(src, sram_offset)
-        self.insts.append(dma_store(sram_addr, self._daddr(dst, dram_offset), nbytes, slot=slot))
-
-    def load_2d(
-        self, dst: SramBuf, src: DramArg | int, rows: int, row_bytes: int, stride: int, *,
-        slot: int = 0, dram_offset: int = 0, sram_offset: int = 0,
-    ) -> None:
-        sram_addr = self._saddr(dst, sram_offset)
-        dram_addr = self._daddr(src, dram_offset)
-        self.insts.append(dma_load_2d(sram_addr, dram_addr, rows, row_bytes, stride, slot=slot))
-
-    def store_2d(
-        self, src: SramBuf, dst: DramArg | int, rows: int, row_bytes: int, stride: int, *,
-        slot: int = 0, dram_offset: int = 0, sram_offset: int = 0,
-    ) -> None:
-        sram_addr = self._saddr(src, sram_offset)
-        dram_addr = self._daddr(dst, dram_offset)
-        self.insts.append(dma_store_2d(sram_addr, dram_addr, rows, row_bytes, stride, slot=slot))
+        self.insts.append(dma_store(src.addr, _dram_addr(dst), nbytes, slot=slot))
 
     def gather(
-        self, dst: SramBuf, table: DramArg | int, idx: SramBuf, n_idx: int, row_bytes: int, *,
-        slot: int = 0, dram_offset: int = 0, sram_offset: int = 0,
+        self, dst: SramBuf, table: DramArg | int, idx: SramBuf, n_idx: int, row_bytes: int, *, slot: int = 0
     ) -> None:
-        sram_addr = self._saddr(dst, sram_offset)
-        dram_addr = self._daddr(table, dram_offset)
-        self.insts.append(dma_gather(sram_addr, dram_addr, n_idx, row_bytes, idx.addr, slot=slot))
+        self.insts.append(dma_gather(dst.addr, _dram_addr(table), n_idx, row_bytes, idx.addr, slot=slot))
 
     # --- compute ---
 
     def gemm(
         self, dst: SramBuf, a: SramBuf, b: SramBuf, m: int, n: int, k: int, *, fmt: str | GemmFmt,
         accumulate: bool = False, out_fp32: bool = False, transpose_b: bool = False, src1_fp32: bool = False,
-        dst_offset: int = 0, a_offset: int = 0, b_offset: int = 0,
     ) -> None:
         gemm_fmt = fmt if isinstance(fmt, GemmFmt) else _FMTS[fmt]
         flags = gemm_flags(accumulate, out_fp32, transpose_b, src1_fp32)
-        dst_addr = self._saddr(dst, dst_offset)
-        a_addr = self._saddr(a, a_offset)
-        b_addr = self._saddr(b, b_offset)
-        self.insts.append(gemm(dst_addr, a_addr, b_addr, m, n, k, gemm_fmt, flags))
+        self.insts.append(gemm(dst.addr, a.addr, b.addr, m, n, k, gemm_fmt, flags))
 
     def alu(
         self, op: str | AluOp, dst: SramBuf, src0: SramBuf, src1: SramBuf | None = None, *, rows: int = 1,
@@ -287,10 +249,10 @@ class CompiledKernel:
 
 
 
-def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG, verify: bool = True) -> Any:
+def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_CFG) -> Any:
     """Decorator compiling a Python kernel function into a verified Velta CompiledKernel.
 
-    Use it as @velta.kernel or @velta.kernel(cfg=..., verify=...). The decorated fn(k, *args) becomes a function of
+    Use it as @velta.kernel or @velta.kernel(cfg=...). The decorated fn(k, *args) becomes a function of
     *args (and an optional cfg=) that runs fn on a fresh KernelBuilder, appends HALT, and runs the bank-conflict check.
     """
 
@@ -300,7 +262,7 @@ def kernel(fn: Callable[..., Any] | None = None, *, cfg: TileConfig = RTL_EXACT_
             f(kb, *args, **kwargs)
             kb.insts.append(halt())
             proof = verify_zero_bank_conflicts(kb.insts, cfg)
-            if verify and not proof.verified:
+            if not proof.verified:
                 raise RuntimeError(f"@velta.kernel {f.__name__!r} failed static bank verification: {proof.detail}")
             return CompiledKernel(
                 name=f.__name__, cfg=cfg, program=encode_program(kb.insts), insts=kb.insts,
