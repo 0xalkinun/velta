@@ -52,7 +52,7 @@ verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 `verify mlp` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
 weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` (250 MHz) and compares the
 output to a float32 NumPy reference. `cos` is the cosine similarity to that reference.
-`bank_proof=True` means the bank-conflict check passed. `cycles` is the simulated cycle
+`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the simulated cycle
 count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos` can vary
 across machines (see Known limitations).
 
@@ -63,8 +63,8 @@ Two terms used everywhere:
   bits per value. MX8 stores 8-bit integers in [-127, 127], 8.25 bits per value. The byte
   layout is Velta's own. Do not expect it to match other MX implementations
   ([details](docs/isa.md#2-number-formats)).
-- **Bank conflict.** On-chip SRAM has 8 banks. A bank conflict happens when the DMA
-  engine and a compute engine use the same bank at once. The compiler checks that this
+- **Bank conflict.** On-chip SRAM has 8 banks. Here a bank conflict means the DMA engine
+  and a compute engine use the same bank at once. The compiler checks that this
   cannot happen between `WAIT` instructions.
 
 [ocp-mx]: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

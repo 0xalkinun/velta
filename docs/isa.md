@@ -1,7 +1,7 @@
 # Velta ISA and memory model
 
-This page describes `ISA_VERSION = "v0.2"` (`velta/isa.py`): 8 opcodes, all 128 bits
-wide. `velta/isa.py` and `velta/sim.py` are the reference. If this page and the code
+This page describes `ISA_VERSION = "v0.2"` (`velta/isa.py`): 8 opcodes, every instruction
+128 bits wide. `velta/isa.py` and `velta/sim.py` are the reference. If this page and the code
 disagree, the code wins.
 
 ## 1. Tile
@@ -22,8 +22,8 @@ contiguous banks. Its size depends on the config: 1 MB in `RTL_EXACT_CFG` and
 A **bank conflict** happens when the DMA engine and a compute engine use the same SRAM
 bank at once. `TileSim` counts conflicts and stalls the DMA. `verify_zero_bank_conflicts`
 in `velta/compiler.py` walks the program and flags any compute instruction that touches a
-bank used by a pending DMA, and the reverse. It does not compare DMAs with each other or
-check the order of DRAM reads and writes. It unrolls each `LOOP` at most twice.
+bank used by a DMA that has not been waited on, and the reverse. It does not compare DMAs
+with each other or check the order of DRAM reads and writes. It unrolls each `LOOP` at most twice.
 
 ## 2. Number formats
 

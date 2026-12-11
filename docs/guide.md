@@ -325,7 +325,7 @@ mx4 2 of 5
 tiles. Mark each weight `"col"` (split output features) or `"row"` (split input
 features), as in Megatron-LM. After each row-split projection, the compiler inserts a sum
 all-reduce across tiles. It runs the bank-conflict check on every tile's program.
-Multi-tile compilation does not support stateful graphs.
+Graphs with state are not supported on more than one tile.
 
 `SimMeshBackend` runs each tile on its own `TileSim`. NumPy computes the all-reduce, and
 its modeled cost goes into `res.noc_cycles`. `res.cycles` omits it, so compare
@@ -428,7 +428,7 @@ pip install -e '.[dev]'
 pytest
 ```
 
-Pytest skips any test with a missing optional dependency instead of passing it. The
+Pytest skips a test that needs a missing optional piece. It never passes it. The
 summary lists each skipped test, the reason, and the command to fix it. Markers show what
 a test needs:
 
@@ -456,6 +456,6 @@ pytest tests/test_mesh.py -k swiglu
 `tests/test_docs.py` runs every Python example in the README and this guide. When a
 `text` block follows an example, the example's output must match it exactly.
 
-CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14 with NumPy only,
-with CPU PyTorch, and from the sdist. CI has no model weights, so it skips the `hf`
+CI (`.github/workflows/ci.yml`) runs the tests on Python 3.10 and 3.14, with NumPy only
+and with CPU PyTorch, and once more from the sdist. CI has no model weights, so it skips the `hf`
 tests.
