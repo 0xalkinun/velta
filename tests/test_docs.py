@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS = ["README.md", "docs/guide.md"]
 
 # Snippets that take more than about 5 seconds, by id. Each id must still exist.
-SLOW = {"guide.md#check-accuracy-against-transformers"}
+SLOW: set[str] = set()
 
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```\n", re.DOTALL | re.MULTILINE)
 HEADING = re.compile(r"^#+ (.+)$", re.MULTILINE)

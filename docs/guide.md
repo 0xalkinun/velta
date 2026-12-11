@@ -313,31 +313,35 @@ command to fetch it and exits with status 2.
 
 ### Check accuracy against transformers
 
-This compares the top token at each prompt position against float32 Hugging Face
-`transformers`. It needs torch, transformers (`pip install -e '.[torch,hf]'`), and cached
-SmolLM-135M weights.
+`velta accuracy` runs float32 Hugging Face `transformers` twice on a JSON file of token
+IDs. The first run uses the original weights. The second sets each linear weight to the
+value Velta stores after quantizing it, as `load_model` would. It unties the output head
+from the embedding first. It then prints the perplexity, the share of positions whose top
+token matches float32, the mean KL divergence from float32, and the bits per weight. It
+needs torch and transformers (`pip install -e '.[torch,hf]'`). Only SmolLM-135M is
+tested.
 
-```python
-import numpy as np
-import torch
-from transformers import AutoModelForCausalLM
-import velta
-
-pids = [504, 3575, 282, 4649, 314]  # "The capital of France is"
-ref = None
-for fmt in ("mx8", "mx4"):
-    model = velta.load_model("HuggingFaceTB/SmolLM-135M", fmt=fmt, cfg=velta.RTL_EXACT_CFG)
-    top = [int(np.argmax(model.step(t)[0])) for t in pids]
-    if ref is None:
-        hf = AutoModelForCausalLM.from_pretrained(str(model.model_dir), dtype=torch.float32)
-        with torch.no_grad():
-            ref = hf(torch.tensor([pids])).logits[0].argmax(-1).tolist()
-    print(fmt, sum(a == b for a, b in zip(top, ref)), "of 5")
+```bash
+velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx8
 ```
 
 ```text
-mx8 4 of 5
-mx4 2 of 5
+fp32, 519 tokens: perplexity 9.99
+mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | KL 0.0059
+```
+
+The [README](../README.md#accuracy) has the MX4 rows. With `fmt="mx4"`, `load_model` and
+`velta run` keep the output head at MX8, unless you pass `head_fmt` (`--head-fmt`).
+
+This path leaves out `TileSim`, so it does not round activations to bf16. A test runs the
+first 64 tokens of the text on `TileSim` with MX8 and compares the logits with this path.
+It needs a mean cosine similarity of at least 0.999 and the same top token at 90% of
+positions or more. Other tests in `tests/test_runner.py` hold the accuracy bounds: MX8
+perplexity at most 1.02 times float32 and a top-1 match of at least 95%, and regression
+bounds just past the measured MX4 numbers.
+
+```bash
+pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
 ```
 
 ## 5. Multiple tiles (`velta.compile_mesh`)

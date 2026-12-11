@@ -17,6 +17,7 @@ import numpy as np
 from velta.compiler import CompiledGraph, compile_graph
 from velta.helpers import align
 from velta.ir import IRGraph
+from velta.quant import BITS_PER_ELEM, dequantize, quantize
 from velta.runtime import ExecResult, SimBackend, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
@@ -269,6 +270,42 @@ def default_head_fmt(fmt: str, head_fmt: str | None = None) -> str:
     An MX4 head costs SmolLM-135M much more accuracy than MX4 in the layers (see `velta accuracy`).
     """
     return head_fmt or ("mx8" if fmt == "mx4" else fmt)
+
+
+def hf_logits(
+    model_dir: Path, ids: Sequence[int], fmt: str | None = None, head_fmt: str | None = None
+) -> tuple[np.ndarray, float]:
+    """Teacher-forced logits from fp32 Hugging Face transformers, and the mean bits per linear weight.
+
+    With fmt, each linear weight takes its value after Velta quantizes it, as in load_model: fmt in the layers and
+    default_head_fmt(fmt, head_fmt) in the untied output head. Needs torch and transformers. Tested on SmolLM-135M.
+    """
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    hf = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=torch.float32, local_files_only=True).eval()
+    head = hf.get_output_embeddings()
+    fmts = {m: fmt for m in hf.modules() if isinstance(m, torch.nn.Linear) and m is not head}
+    fmts[head] = None if fmt is None else default_head_fmt(fmt, head_fmt)
+    bits = numel = 0
+    with torch.no_grad():
+        head.weight = torch.nn.Parameter(head.weight.clone())  # untie it from the embedding
+        for mod, f in fmts.items():
+            numel += mod.weight.numel()
+            bits += mod.weight.numel() * (32 if f is None else BITS_PER_ELEM[f])
+            if f is not None:
+                mod.weight.copy_(torch.from_numpy(dequantize(quantize(mod.weight.detach().numpy(), f))))
+        return hf(torch.tensor([list(ids)])).logits[0].numpy(), bits / numel
+
+
+def accuracy_stats(ref: np.ndarray, logits: np.ndarray, ids: Sequence[int]) -> dict[str, float]:
+    """Perplexity of ids under logits, then top-1 agreement and mean KL(ref || logits) over all positions."""
+    lp, lq = (z - z.max(-1, keepdims=True) for z in (ref.astype(np.float64), logits.astype(np.float64)))
+    lp -= np.log(np.exp(lp).sum(-1, keepdims=True))
+    lq -= np.log(np.exp(lq).sum(-1, keepdims=True))
+    nll = -lq[np.arange(len(ids) - 1), np.asarray(ids[1:])].mean()
+    kl = (np.exp(lp) * (lp - lq)).sum(-1).mean()
+    return {"ppl": float(np.exp(nll)), "top1": float((ref.argmax(-1) == logits.argmax(-1)).mean()), "kl": float(kl)}
 
 
 def _agg_exec(results: list[ExecResult], cfg: TileConfig) -> ExecResult:

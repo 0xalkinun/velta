@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,9 +12,10 @@ import pytest
 from helpers import QWEN35, SMOLLM, align64, cosine
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
-from velta.runner import default_head_fmt, load_model
+from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import SimBackend
 from velta.sim import EDGE_LPDDR5X_CFG, RTL_EXACT_CFG
+from velta.weights import resolve_model_path
 
 
 def test_softplus_is_stable_from_minus_50_to_50() -> None:
@@ -302,6 +305,55 @@ def test_smollm_mx8_matches_transformers(smollm_mx8) -> None:
     assert cosine(logits[-1], hf_logits[-1]) > 0.99
     top1_matches = sum(int(np.argmax(v)) == int(np.argmax(h)) for v, h in zip(logits, hf_logits))
     assert top1_matches >= 4
+
+
+# ---------------------------------------------------------------------------
+# Accuracy on a 519-token text (tests/accuracy_text.json), against fp32 transformers
+# ---------------------------------------------------------------------------
+
+TEXT_IDS = json.loads((Path(__file__).parent / "accuracy_text.json").read_text(encoding="utf-8"))["ids"]
+
+
+@pytest.fixture(scope="module")
+def fp32_text_logits() -> np.ndarray:
+    pytest.importorskip("transformers")
+    return hf_logits(resolve_model_path(SMOLLM), TEXT_IDS)[0]
+
+
+@pytest.mark.slow
+@pytest.mark.torch
+@pytest.mark.hf(SMOLLM)
+@pytest.mark.parametrize(
+    ("fmt", "head_fmt", "bits", "max_ppl_ratio", "min_top1", "max_kl"),
+    [
+        ("mx8", None, 8.25, 1.02, 0.95, 0.01),
+        # MX4 bounds sit just past the measured values: ppl 1.30x and 1.85x, top-1 77.1% and 52.0%.
+        ("mx4", None, 5.09, 1.32, 0.76, 0.24),
+        ("mx4", "mx4", 4.25, 1.88, 0.51, 0.66),
+    ],
+)
+def test_smollm_accuracy_on_text(fp32_text_logits, fmt, head_fmt, bits, max_ppl_ratio, min_top1, max_kl) -> None:
+    ref = fp32_text_logits
+    logits, bits_per_weight = hf_logits(resolve_model_path(SMOLLM), TEXT_IDS, fmt, head_fmt)
+    stats = accuracy_stats(ref, logits, TEXT_IDS)
+    assert bits_per_weight == pytest.approx(bits, abs=0.005)
+    assert stats["ppl"] <= max_ppl_ratio * accuracy_stats(ref, ref, TEXT_IDS)["ppl"]
+    assert stats["top1"] >= min_top1
+    assert stats["kl"] <= max_kl
+
+
+@pytest.mark.slow
+@pytest.mark.torch
+@pytest.mark.hf(SMOLLM)
+def test_smollm_simulator_matches_transformers_with_the_same_weights() -> None:
+    """TileSim against fp32 transformers with Velta's MX8 weights, on the first 64 tokens of the text."""
+    pytest.importorskip("transformers")
+    ids = TEXT_IDS[:64]
+    model = load_model(SMOLLM, fmt="mx8", max_ctx=64)
+    sim = np.stack([model.step(t)[0] for t in ids])
+    fast, _ = hf_logits(model.model_dir, ids, "mx8")
+    assert np.mean([cosine(a, b) for a, b in zip(sim, fast)]) >= 0.999
+    assert np.mean(sim.argmax(-1) == fast.argmax(-1)) >= 0.9
 
 
 @pytest.fixture(scope="module")

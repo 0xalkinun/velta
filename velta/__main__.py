@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -14,7 +16,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
 from velta.quant import FORMATS
-from velta.runner import load_model
+from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
@@ -252,6 +254,28 @@ def _run_model(ns: argparse.Namespace) -> int:
             be.close()
 
 
+def _accuracy(ns: argparse.Namespace) -> int:
+    if not (_has_mod("torch") and _has_mod("transformers")):
+        print("velta: accuracy needs torch and transformers: pip install -e '.[torch,hf]'", file=sys.stderr)
+        return 2
+    try:
+        model_dir = resolve_model_path(ns.model)
+    except FileNotFoundError as exc:
+        print(f"velta: {exc}", file=sys.stderr)
+        return 2
+    ids = json.loads(Path(ns.tokens).read_text(encoding="utf-8"))["ids"]
+    head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
+    ref, _ = hf_logits(model_dir, ids)
+    logits, bits = hf_logits(model_dir, ids, ns.fmt, head_fmt)
+    st = accuracy_stats(ref, logits, ids)
+    print(f"fp32, {len(ids)} tokens: perplexity {accuracy_stats(ref, ref, ids)['ppl']:.2f}")
+    print(
+        f"{ns.fmt} layers, {head_fmt} head, {bits:.2f} bits/weight: perplexity {st['ppl']:.2f} | "
+        f"top-1 match {100 * st['top1']:.1f}% | KL {st['kl']:.4f}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
@@ -266,10 +290,6 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
     rp.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
     rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
-    rp.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
-    rp.add_argument(
-        "--head-fmt", choices=FORMATS, default=None, help="output head format (default: --fmt, but mx8 for mx4)",
-    )
     rp.add_argument(
         "--backend", choices=("sim", "verilator", "fpga"), default="sim", help="where to run (default: sim)"
     )
@@ -283,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--dram-mb", type=int, default=None, help="device DRAM size in MB")
     rp.add_argument("--ctrl-path", default=None, help="FPGA register device (needed for fpga)")
     rp.add_argument("--dram-path", default=None, help="FPGA DRAM device (needed for fpga)")
+    ap_acc = sub.add_parser("accuracy", help="Compare a weight format to fp32, in Hugging Face transformers")
+    ap_acc.add_argument("model", help="HF repo id in the local cache, or a local model directory")
+    ap_acc.add_argument("tokens", help="JSON file with the token ids under 'ids', such as tests/accuracy_text.json")
+    for p in (rp, ap_acc):
+        p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
+        p.add_argument("--head-fmt", choices=FORMATS, help="output head format (default: --fmt, but mx8 for mx4)")
     ns = ap.parse_args(argv)
     if ns.version:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
@@ -299,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         if ns.backend == "fpga" and (ns.ctrl_path is None or ns.dram_path is None):
             rp.error("--backend fpga needs --ctrl-path and --dram-path")
         return _run_model(ns)
+    if ns.cmd == "accuracy":
+        return _accuracy(ns)
     ap.print_help(sys.stderr)
     return 2
 

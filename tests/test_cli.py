@@ -178,3 +178,25 @@ def test_run_smollm_with_token_ids() -> None:
     assert "bank_conflicts=0" in out
     assert "7042" in out  # " Paris"
     assert "cfg: RTL_EXACT_CFG 250 MHz 3.2 GB/s" in out
+
+
+TEXT = str(Path(__file__).parent / "accuracy_text.json")
+
+
+def test_accuracy_needs_torch_and_transformers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "_has_mod", lambda name: False)
+    assert main(["accuracy", SMOLLM, TEXT]) == 2
+    assert "needs torch and transformers" in capsys.readouterr().err
+
+
+@pytest.mark.slow
+@pytest.mark.torch
+@pytest.mark.hf(SMOLLM)
+def test_accuracy_mx4_keeps_an_mx8_head(capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("transformers")
+    assert main(["accuracy", SMOLLM, TEXT, "--fmt", "mx4"]) == 0
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.startswith("fp32, 519 tokens: perplexity ")
+    assert second.startswith("mx4 layers, mx8 head, 5.09 bits/weight: perplexity ")

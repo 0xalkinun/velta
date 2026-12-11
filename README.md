@@ -118,11 +118,45 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8
 
 These two are the only models tested.
 
-Accuracy on `TileSim` with `RTL_EXACT_CFG`: on the prompt above, SmolLM-135M with MX8
-picks the same top token as float32 Hugging Face `transformers` at 4 of 5 prompt
-positions. MX4 matches at 2 of 5, and its generated text differs from MX8 after the first
-token. `tests/test_runner.py` checks MX8 only.
-[This code](docs/guide.md#check-accuracy-against-transformers) reproduces both numbers.
+### Accuracy
+
+This table is for SmolLM-135M on a 519-token English text, `tests/accuracy_text.json`.
+Tool: float32 Hugging Face `transformers` on a CPU, with each linear weight set to the
+value Velta stores after quantizing it. Top-1 match is the share of positions where the
+top token equals the float32 top token. KL is the mean KL divergence from the float32
+next-token distribution, in nats. Bits per weight count the layers and the output head.
+The embedding lookup runs on the host in float32.
+
+| Weights | Bits per weight | Perplexity | Top-1 match | KL |
+| :--- | ---: | ---: | ---: | ---: |
+| float32 | 32 | 9.99 | 100% | 0 |
+| MX8 | 8.25 | 10.02 | 95.6% | 0.0059 |
+| MX4 layers, MX8 head (the default for MX4) | 5.09 | 12.94 | 77.1% | 0.2275 |
+| MX4 layers, MX4 head | 4.25 | 18.44 | 52.0% | 0.6394 |
+
+MX4 costs real accuracy. The output head (49,152 x 576, shared with the embedding) is
+the most sensitive weight. With bf16 layers and an MX4 head, perplexity is 14.02. That is
+worse than MX4 in all 30 layers with an MX8 head. (The checkpoint is bf16, so bf16 layers
+lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So with `--fmt mx4`,
+`velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
+(`head_fmt="mx4"`) to quantize the head to MX4 too.
+
+This command prints one row. It needs `pip install -e '.[torch,hf]'`. Use `--fmt mx8`, or
+add `--head-fmt mx4`, for the other rows:
+
+```bash
+velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
+```
+
+```text
+fp32, 519 tokens: perplexity 9.99
+mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | KL 0.2275
+```
+
+The table comes from `transformers` because it runs the whole text in seconds. `TileSim`
+agrees with it. On the first 64 tokens of the text, with MX8 and `RTL_EXACT_CFG`, the mean
+cosine similarity of the logits is 0.9998, and the top token matches at 63 of 64
+positions. `pytest tests/test_runner.py -k simulator_matches_transformers` checks this.
 
 ## Compile a PyTorch module
 
