@@ -250,10 +250,13 @@ def main(argv: list[str] | None = None) -> int:
             rp.error("--cfg applies only to --backend sim")
         if ns.backend == "fpga" and (ns.ctrl_path is None or ns.dram_path is None):
             rp.error("--backend fpga needs --ctrl-path and --dram-path")
+        missing = [p for p in (ns.ctrl_path, ns.dram_path) if ns.backend == "fpga" and not os.path.exists(p)]
+        if missing:
+            rp.error(f"--backend fpga: no such device or file: {missing[0]!r}")
         vbin = ns.verilator_bin or os.environ.get("VELTA_VERILATOR_BIN")
-        if ns.backend == "verilator" and not (vbin and os.path.isfile(vbin)):
+        if ns.backend == "verilator" and not (vbin and os.path.isfile(vbin) and os.access(vbin, os.X_OK)):
             rp.error(
-                f"--backend verilator needs the commercial Verilator binary, got {vbin!r}: "
+                f"--backend verilator needs the commercial Verilator binary (an executable file), got {vbin!r}: "
                 "pass --verilator-bin or set VELTA_VERILATOR_BIN"
             )
     try:

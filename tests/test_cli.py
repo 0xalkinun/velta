@@ -175,8 +175,20 @@ def test_run_verilator_without_binary(
 def test_run_verilator_binary_not_executable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     vbin = tmp_path / "vbin"
     vbin.write_text("")
-    argv = ["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator", "--verilator-bin", str(vbin)]
-    assert "not executable" in _one_line_error(capsys, argv)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator", "--verilator-bin", str(vbin)])
+    assert exc_info.value.code == 2
+    assert "an executable file" in capsys.readouterr().err
+
+
+def test_run_fpga_missing_device(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing = str(tmp_path / "uio0")
+    argv = ["run", str(tmp_path), "--token-ids", "1", "--backend", "fpga"]
+    argv += ["--ctrl-path", missing, "--dram-path", missing]
+    with pytest.raises(SystemExit) as exc_info:
+        main(argv)
+    assert exc_info.value.code == 2
+    assert missing in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
