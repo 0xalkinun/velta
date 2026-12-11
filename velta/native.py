@@ -185,7 +185,7 @@ class NativeBackend(VeltaBackend):
         self, kind: str = "sim", *, ctrl_path: str | Path | None = None, dram_path: str | Path | None = None,
         verilator_bin: str | Path | None = None, dram_mode: str = "fixed", clk_mhz: float = 250.0,
         ctrl_size: int = 4096, dram_size: int | None = None, dram_mb: int = 128, dram_offset: int = 0,
-        timeout_ms: int = 0, cfg: TileConfig | None = RTL_EXACT_CFG,
+        timeout_ms: float = 0, cfg: TileConfig | None = RTL_EXACT_CFG,
     ) -> None:
         self._ctx: ctypes.c_void_p | None = None
         self._lib: ctypes.CDLL | None = None
@@ -205,8 +205,10 @@ class NativeBackend(VeltaBackend):
         _check_u64(dram_size, "dram_size", positive=True, overflow_exc=ValueError)
         _check_u64(ctrl_size, "ctrl_size", overflow_exc=ValueError)
         _check_u64(dram_offset, "dram_offset", overflow_exc=ValueError)
-        if timeout_ms < 0 or timeout_ms > 0xFFFFFFFF:
-            raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
+        # Whole ms, rounded up. 0 means no timeout on Verilator, but libvelta reads it as 30 s on MMIO.
+        least = 1 if kind == "mmio" else 0
+        if not (math.isfinite(timeout_ms) and least <= math.ceil(timeout_ms) <= 0xFFFFFFFF):
+            raise ValueError(f"timeout_ms must be in [{least}, 2^32-1] (got {timeout_ms})")
         clk_val = float(clk_mhz)
         if not math.isfinite(clk_val) or clk_val < 0.0:
             raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
@@ -224,7 +226,7 @@ class NativeBackend(VeltaBackend):
             dram_path=os.fsencode(dram_path) if dram_path is not None else None,
             verilator_bin=os.fsencode(verilator_bin) if verilator_bin is not None else None,
             dram_mode=dram_mode.encode("utf-8"), clk_mhz=clk_val, ctrl_size=int(ctrl_size), dram_size=int(dram_size),
-            dram_offset=int(dram_offset), timeout_ms=int(timeout_ms),
+            dram_offset=int(dram_offset), timeout_ms=math.ceil(timeout_ms),
         )
 
         if kind == "sim":

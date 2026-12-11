@@ -152,7 +152,7 @@ def VerilatorAXIBackend(
 
 def FPGAMmioBackend(
     ctrl_path: str | Path, dram_path: str | Path, *, ctrl_size: int = 4096, dram_size: int = 64 * 1024 * 1024,
-    dram_offset: int = 0, timeout_ms: int = 30_000, cfg: TileConfig = RTL_EXACT_CFG,
+    dram_offset: int = 0, timeout_ms: float = 30_000, cfg: TileConfig = RTL_EXACT_CFG,
 ) -> NativeBackend:
     """Linux MMIO driver for Velta AXI4-Lite + DDR4/HBM bitstreams via C++17 libvelta [fpga].
 
