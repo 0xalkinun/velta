@@ -121,10 +121,11 @@ edge 1x576x576 MX8 GEMV: 2600 cycles; exp2 x1024: 36 cycles
 
 `TileConfig.numerics` picks one of two arithmetic models:
 
-- **`numerics="rtl"` (`RTL_EXACT_CFG`).** Bit-exact to the commercial RTL, and the same
-  on every machine (`velta/numerics.py`). Commercial co-simulation compares every output
-  with the RTL at 0 ULP. You cannot run that check with this repo alone.
-  `pytest tests/test_numerics.py` checks rules where the RTL differs from IEEE-754.
+- **`numerics="rtl"` (`RTL_EXACT_CFG`).** Bit-exact to the commercial RTL
+  (`velta/numerics.py`). The same program and DRAM contents give the same bytes on every
+  machine. Commercial co-simulation compares every output with the RTL at 0 ULP. You
+  cannot run that check with this repo alone. `pytest tests/test_numerics.py` checks
+  rules where the RTL differs from IEEE-754.
 - **`numerics="fast"` (the idealized configs).** NumPy float32. `GEMM` is a matrix
   multiply on dequantized weights and `REDUCE SUM` uses `np.sum`. BLAS sets the summation
   order, so the last bits can differ across machines and from the RTL.
@@ -143,9 +144,9 @@ The RTL arithmetic is not IEEE-754:
   to the block's largest exponent, keeping 12 guard bits and rounding toward minus
   infinity. It drops products 29 or more exponent steps below the largest, sums the rest
   exactly, and rounds once to FP32 (+0 below the normal range). Then it adds the blocks
-  into the FP32 result in K order. BF16 Inf and NaN inputs count as large finite numbers here. An MX block with
-  scale byte 0 counts as zero. With `SRC1_FP32`, GEMM does one FP32 multiply and add per
-  K value, in order.
+  into the FP32 result in K order. BF16 Inf and NaN inputs count as large finite numbers
+  here. An MX block with scale byte 0 counts as zero. With `SRC1_FP32`, GEMM does one FP32
+  multiply and add per K value, in order.
 - **`ALU MAX` and `MIN`** compare sign and magnitude bits. -0 equals +0, a NaN sorts
   past Inf, and equal inputs return `src1`.
 - **`REDUCE`** gives lane i the columns i, i + 8, i + 16, and so on (steps of 4 for FP32

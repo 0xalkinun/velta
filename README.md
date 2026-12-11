@@ -53,8 +53,10 @@ verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` (250 MHz) and compares the
 output to a float32 NumPy reference. `cos` is the cosine similarity to that reference.
 `bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the simulated cycle
-count: 32,334 cycles, or about 129 µs at 250 MHz. `TileSim` output is the same on every
-machine, but the last digits of `cos` can vary, because the NumPy reference uses BLAS.
+count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos` can vary
+across machines. With `numerics="rtl"`, `TileSim` gives the same bytes on every machine for
+the same program and DRAM contents, but the host quantizes the weights and computes the
+reference with NumPy and BLAS.
 
 Two terms used everywhere:
 
@@ -262,9 +264,9 @@ How to read this table:
 - **MX4 costs accuracy.** On SmolLM-135M, MX4 layers with an MX8 head raise perplexity
   from 9.99 to 12.94. The top token matches float32 at 77.1% of positions
   ([Accuracy](#accuracy) has the command).
-- **Bit-exact to the RTL only with `RTL_EXACT_CFG`.** Its `numerics="rtl"` reproduces the
-  commercial RTL's arithmetic bit for bit, and commercial co-simulation checks every
-  output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
+- **Bit-exact to the RTL only with `numerics="rtl"`.** `RTL_EXACT_CFG` uses it. It
+  reproduces the commercial RTL's arithmetic bit for bit, and commercial co-simulation
+  checks every output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
   not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds GEMM
   products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)). This
   model is slower than NumPy float32. `KINTEX7_480T_CFG` and `EDGE_LPDDR5X_CFG` use
