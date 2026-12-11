@@ -1,4 +1,4 @@
-"""Velta command-line interface (pure-NumPy core; optional PyTorch targets)."""
+"""Velta command-line interface."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from velta.quant import FORMATS
 from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
-from velta.weights import SafetensorsStore, resolve_model_path
+from velta.weights import resolve_model_path
 
 # Timing configs selectable with `velta run --cfg`. Only RTL_EXACT_CFG is calibrated to RTL.
 RUN_CFGS: dict[str, tuple[str, TileConfig]] = {
@@ -71,111 +71,6 @@ def _verify_mlp() -> int:
         f"conflicts={res.bank_conflicts} cycles={res.cycles}"
     )
     return 0 if (c > 0.999 and cg.bank_proof.verified and res.bank_conflicts == 0) else 1
-
-
-def _verify_smollm() -> int:
-    try:
-        path = resolve_model_path("HuggingFaceTB/SmolLM-135M")
-    except FileNotFoundError as exc:
-        print(f"velta: {exc}", file=sys.stderr)
-        return 2
-    st, p = SafetensorsStore.open(path), "model.layers.0."
-    wn = st.load(p + "post_attention_layernorm.weight")
-    wg = st.load(p + "mlp.gate_proj.weight")
-    wu = st.load(p + "mlp.up_proj.weight")
-    wd = st.load(p + "mlp.down_proj.weight")
-    xin = np.random.default_rng(1).standard_normal((1, wn.shape[0])).astype(np.float32)
-    g = IRGraph("smollm_mlp")
-    x = g.input("x", xin.shape, "bf16")
-    h = g.rmsnorm(x, g.const("norm", wn, "fp32"), eps=1e-5, out_dtype="bf16")
-    weights = [g.weight(name, w, "mx8") for name, w in (("wg", wg), ("wu", wu), ("wd", wd))]
-    y = g.swiglu(h, *weights, fmt="mx8")
-    g.mark_output(y)
-    cg = compile_graph(g, cfg=RTL_EXACT_CFG)
-    outs, res = cg.execute(SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG), {"x": xin})
-    xn = xin / np.sqrt(np.mean(xin * xin, axis=-1, keepdims=True) + 1e-5) * wn
-    c = _cos(outs[y], _swiglu_ref(xn, wg, wu, wd))
-    print(
-        f"verify smollm [sim]: cos={c:.6f} bank_proof={cg.bank_proof.verified} "
-        f"conflicts={res.bank_conflicts} cycles={res.cycles} overlap={res.overlap_cycles}"
-    )
-    return 0 if (c > 0.995 and cg.bank_proof.verified and res.bank_conflicts == 0) else 1
-
-
-def _verify_torch(target: str) -> int:
-    if not _has_mod("torch"):
-        hint = "pip install -e '.[torch]'"
-        print(f"Target {target!r} requires optional PyTorch (`{hint}`)", file=sys.stderr)
-        return 2
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-
-    from velta.torch_frontend import compile as vcompile
-
-    class Block(nn.Module):
-        """RMSNorm, causal attention with 2 heads, and a SwiGLU MLP."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.n1 = nn.RMSNorm(64)
-            self.n2 = nn.RMSNorm(64)
-            self.qkv = nn.Linear(64, 192, bias=False)
-            self.o = nn.Linear(64, 64, bias=False)
-            self.wg = nn.Linear(64, 128, bias=False)
-            self.wu = nn.Linear(64, 128, bias=False)
-            self.wd = nn.Linear(128, 64, bias=False)
-
-        def forward(self, t: torch.Tensor) -> torch.Tensor:
-            qkv = self.qkv(self.n1(t)).view(1, 4, 3, 2, 32)
-            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-            attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            t = t + self.o(attn.transpose(1, 2).reshape(1, 4, 64))
-            h = self.n2(t)
-            return t + self.wd(F.silu(self.wg(h)) * self.wu(h))
-
-    class DeltaStep(nn.Module):
-        """One delta-rule update of a [2, 16, 16] state, with a sigmoid decay."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.qkv = nn.Linear(32, 96, bias=False)
-            self.gate = nn.Linear(32, 2, bias=False)
-            self.register_buffer("state", torch.zeros(1, 2, 16, 16))
-
-        def forward(self, t: torch.Tensor) -> torch.Tensor:
-            q, k, v = self.qkv(t).view(1, 3, 2, 16).unbind(1)
-            k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-5)
-            decayed = torch.sigmoid(self.gate(t)).view(1, 2, 1, 1) * self.state
-            k_col = k.unsqueeze(-1)
-            recalled = (self.state @ k.unsqueeze(-1)).squeeze(-1)
-            s_new = decayed + k_col * (v - recalled).unsqueeze(-2)
-            self.state.copy_(s_new)
-            return (s_new @ q.unsqueeze(-1)).squeeze(-1)
-
-    torch.manual_seed(0)
-    # Build each model before drawing its input: both use the torch RNG.
-    if target == "cnn":
-        m = nn.Sequential(
-            nn.Conv2d(8, 8, 3, padding=1, groups=8), nn.GroupNorm(4, 8), nn.ReLU(), nn.Conv2d(8, 16, 1)
-        ).eval()
-        x = torch.randn(1, 8, 8, 8)
-    elif target == "transformer":
-        m = Block().eval()
-        x = torch.randn(1, 4, 64)
-    else:
-        m = DeltaStep().eval()
-        x = torch.randn(1, 32)
-    vm = vcompile(m, x, linear_fmt="mx8")
-    with torch.no_grad():
-        c = _cos(vm(x).numpy(), m(x).numpy())
-    res = vm.last_result
-    assert res is not None
-    print(
-        f"verify {target} [sim]: cos={c:.6f} bank_proof={vm.bank_proof.verified} "
-        f"conflicts={res.bank_conflicts} cycles={res.cycles}"
-    )
-    return 0 if (c > 0.99 and vm.bank_proof.verified and res.bank_conflicts == 0) else 1
 
 
 def _load_tokenizer(model_dir: object) -> tuple[object, object] | str:
@@ -288,11 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
     ap.add_argument("--version", action="store_true", help="Print Velta and ISA version")
     sub = ap.add_subparsers(dest="cmd")
-    vp = sub.add_parser("verify", help="Compile and verify a target workload on TileSim")
-    vp.add_argument(
-        "--target", choices=("mlp", "cnn", "transformer", "deltanet", "smollm"), default="mlp",
-        help="workload to verify (default: mlp)",
-    )
+    sub.add_parser("verify", help="Compile a small MLP, run it on TileSim, and check it against NumPy")
     rp = sub.add_parser("run", help="Run autoregressive inference on a cached HuggingFace model")
     rp.add_argument("model", help="HF repo id in the local cache, or a local model directory")
     rp.add_argument("--prompt", default=None, help="text prompt (needs tokenizers)")
@@ -323,11 +214,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
         return 0
     if ns.cmd == "verify":
-        if ns.target == "mlp":
-            return _verify_mlp()
-        if ns.target == "smollm":
-            return _verify_smollm()
-        return _verify_torch(ns.target)
+        return _verify_mlp()
     if ns.cmd == "run":
         if ns.cfg is not None and ns.backend != "sim":
             rp.error("--cfg applies only to --backend sim")

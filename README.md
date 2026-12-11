@@ -39,7 +39,7 @@ git clone https://github.com/0xalkinun/velta && cd velta
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 velta --version
-velta verify --target mlp
+velta verify
 ```
 
 Expected output:
@@ -49,7 +49,7 @@ velta 0.2.0 (ISA v0.2)
 verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 
-`verify mlp` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
+`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
 weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` (250 MHz) and compares the
 output to a float32 NumPy reference. `cos` is the cosine similarity to that reference.
 `bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the simulated cycle

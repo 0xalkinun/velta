@@ -136,7 +136,7 @@ A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
 `CompiledKernel.execute`, and `CompiledMesh.execute` raise a `ValueError` if the backend
 uses a config with other values. `load_model(cfg=, backend=)` and
 `velta.compile(backend=)` raise the same error. This example runs the
-`velta verify --target mlp` graph on a matching backend, then on an `EDGE_LPDDR5X_CFG`
+`velta verify` graph on a matching backend, then on an `EDGE_LPDDR5X_CFG`
 backend:
 
 ```python
@@ -460,23 +460,14 @@ assert np.allclose(out["y"], -x_arr, atol=2e-2)
 
 ## 7. `velta verify`
 
-Each target builds and compiles a small workload, runs it on `TileSim` with
-`RTL_EXACT_CFG` (250 MHz), and compares the output to a float32 NumPy or PyTorch
-reference. It exits non-zero if cosine similarity is too low or if it finds a bank
-conflict.
-
-| Command | Workload | Needs | Output (`RTL_EXACT_CFG`, 250 MHz) |
-| :--- | :--- | :--- | :--- |
-| `velta verify --target mlp` | SwiGLU MLP, MX8 | NumPy | `cos=0.999909 ... cycles=32334` |
-| `velta verify --target smollm` | SmolLM-135M layer 0 RMSNorm + SwiGLU, MX8 | cached SmolLM-135M | `cos=0.999960 ... cycles=287164` |
-| `velta verify --target cnn` | depthwise conv, GroupNorm, ReLU, pointwise conv | torch | `cos=0.999990 ... cycles=40401` |
-| `velta verify --target transformer` | RMSNorm, causal attention, SwiGLU | torch | `cos=0.999991 ... cycles=31902` |
-| `velta verify --target deltanet` | one GatedDeltaNet-style state update | torch | `cos=0.999974 ... cycles=6103` |
+`velta verify` builds and compiles a SwiGLU MLP with MX8 weights, runs it on `TileSim`
+with `RTL_EXACT_CFG` (250 MHz), and compares the output to a float32 NumPy reference. It
+needs only NumPy and prints `cos=0.999909 ... cycles=32334`. It exits non-zero if cosine
+similarity is too low or if it finds a bank conflict.
 
 The last digits of `cos` can differ across machines. With `numerics="rtl"`, `TileSim`
 gives the same bytes on every machine for the same program and DRAM contents. But the
-host builds those contents with NumPy or PyTorch, and BLAS sets the summation order of
-the reference.
+host builds those contents with NumPy, and BLAS sets the summation order of the reference.
 
 ## 8. Tests
 

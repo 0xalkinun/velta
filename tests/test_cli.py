@@ -31,7 +31,7 @@ def test_version(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_verify_mlp_matches_readme(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["verify", "--target", "mlp"]) == 0
+    assert main(["verify"]) == 0
     out = capsys.readouterr().out
     # The README quotes this line. The cos digits vary with the BLAS library.
     assert out.startswith("verify mlp [sim]: cos=0.9999")
