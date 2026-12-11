@@ -527,7 +527,8 @@ class TileSim:
             acc0 = self.sram_read_fp32(inst.dst, (m, n)) if acc else np.zeros((m, n), np.float32)
             out = numerics.gemm(a, w, src1_f32, acc0)
         else:
-            out = (a @ (w if fmt_e == GemmFmt.BF16 else dequantize(w)).T).astype(np.float32)
+            w = w if fmt_e == GemmFmt.BF16 else dequantize(w)
+            out = (a @ w.T).astype(np.float32)
             if acc:
                 out = (out + self.sram_read_fp32(inst.dst, (m, n))).astype(np.float32)
         out_b = _write_arr(self.sram, inst.dst, out, out_f32, "GEMM dst SRAM")
