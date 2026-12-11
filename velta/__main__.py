@@ -92,12 +92,14 @@ def _load_tokenizer(model_dir: object) -> tuple[object, object] | str:
 
 
 def _model_dir(name: str) -> Path:
-    if "/" not in name and resolve_model_path(name, missing_ok=True) is None:
-        raise CliError(f"{name} is not a model directory or an org/name repo id. Tested models: {TESTED_MODELS}")
-    return resolve_model_path(name)
+    try:
+        return resolve_model_path(name)
+    except FileNotFoundError as exc:
+        bare = f"{name} is not a model directory or an org/name repo id. Tested models: {TESTED_MODELS}"
+        raise CliError(str(exc) if "/" in name else bare) from None
 
 
-def _check_ids(ids: list[int], model_dir: Path) -> None:
+def _check_ids(ids: list[int], model_dir: Path, what: str) -> None:
     """Raise CliError if a token id is outside the vocabulary. Skip a directory without config.json."""
     cfg_file = model_dir / "config.json"
     if not cfg_file.is_file():
@@ -106,17 +108,19 @@ def _check_ids(ids: list[int], model_dir: Path) -> None:
     vocab = int(raw.get("text_config", raw)["vocab_size"])
     bad = [i for i in ids if not 0 <= i < vocab]
     if bad:
-        raise CliError(f"token id {bad[0]} is outside the model's vocabulary, 0 to {vocab - 1}")
+        raise CliError(f"{what} has token id {bad[0]}, outside the model's vocabulary of 0 to {vocab - 1}")
 
 
 def _run_model(ns: argparse.Namespace) -> int:
     model_dir = _model_dir(ns.model)
     if ns.token_ids is not None:
-        parts = [t.strip() for t in ns.token_ids.split(",") if t.strip()]
-        if not parts or not all(t.isdigit() for t in parts):
-            raise CliError(f"--token-ids needs comma-separated non-negative integers, got {ns.token_ids!r}")
-        pids = [int(t) for t in parts]
-        _check_ids(pids, model_dir)
+        try:
+            pids = [int(t) for t in ns.token_ids.split(",") if t.strip()]
+        except ValueError:
+            pids = []
+        if not pids:
+            raise CliError(f"--token-ids needs comma-separated integers, got {ns.token_ids!r}")
+        _check_ids(pids, model_dir, "--token-ids")
     else:
         tokenizer = _load_tokenizer(model_dir)
         if isinstance(tokenizer, str):
@@ -133,10 +137,13 @@ def _run_model(ns: argparse.Namespace) -> int:
         be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
     try:
         cfg = RUN_CFGS[ns.cfg or "rtl"][1]
-        model = load_model(
-            ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers, dram_mb=ns.dram_mb,
-            head_fmt=ns.head_fmt,
-        )
+        try:
+            model = load_model(
+                ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers,
+                dram_mb=ns.dram_mb, head_fmt=ns.head_fmt,
+            )
+        except FileNotFoundError as exc:
+            raise CliError(str(exc)) from None
         gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
         if ns.token_ids is not None:
             print(f"tokens: {pids} -> {gen_ids}")
@@ -166,18 +173,16 @@ def _accuracy(ns: argparse.Namespace) -> int:
     model_dir = _model_dir(ns.model)
     try:
         data = json.loads(Path(ns.tokens).read_text(encoding="utf-8"))
-        ids = [int(i) for i in data["ids"]]
     except OSError as exc:
         raise CliError(f"cannot read {ns.tokens}: {exc.strerror}") from None
-    except (ValueError, TypeError, KeyError):
-        raise CliError(f'{ns.tokens} is not a JSON file with a list of token ids under "ids"') from None
+    except ValueError:
+        data = None
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or not ids or not all(type(i) is int for i in ids):
+        raise CliError(f'{ns.tokens} is not a JSON file with a list of integer token ids under "ids"')
     tok = data.get("tokenizer")
-    if tok and tok != ns.model and resolve_model_path(tok, missing_ok=True) != model_dir:
-        raise CliError(f"{ns.tokens} holds token ids for {tok}, not for {ns.model}")
-    _check_ids(ids, model_dir)
+    _check_ids(ids, model_dir, ns.tokens if tok is None else f"{ns.tokens} (ids for {tok})")
     import transformers
-
-    # Keep stderr clean: no weight-loading progress bars or fallback warnings.
     transformers.logging.set_verbosity_error()
     transformers.logging.disable_progress_bar()
     head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
@@ -212,26 +217,20 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
         p.add_argument("--head-fmt", choices=FORMATS, help="output head format (default: --fmt, but mx8 for mx4)")
     prompt = rp.add_mutually_exclusive_group()
-    prompt.add_argument("--prompt", default=None, help=f"text prompt, needs tokenizers (default: {DEFAULT_PROMPT!r})")
-    prompt.add_argument("--token-ids", default=None, help="comma-separated prompt token ids")
+    prompt.add_argument("--prompt", help=f"text prompt, needs tokenizers (default: {DEFAULT_PROMPT!r})")
+    prompt.add_argument("--token-ids", help="comma-separated prompt token ids")
     rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
     rp.add_argument(
         "--backend", choices=("sim", "verilator", "fpga"), default="sim",
         help="where to run (default: sim); verilator and fpga need commercial files",
     )
     rp.add_argument("--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)")
-    rp.add_argument(
-        "--cfg", choices=tuple(RUN_CFGS), default=None,
-        help="timing config for --backend sim (default: rtl = RTL_EXACT_CFG)",
-    )
-    rp.add_argument("--layers", type=int, default=None, help="run only the first N layers")
-    rp.add_argument("--verilator-bin", default=None, help="Verilator AXI model binary (default: $VELTA_VERILATOR_BIN)")
-    rp.add_argument(
-        "--dram-mb", type=int, default=None,
-        help="device DRAM size in MB (default: what the model needs on sim, 256 on verilator and fpga)",
-    )
-    rp.add_argument("--ctrl-path", default=None, help="FPGA register device (needed for fpga)")
-    rp.add_argument("--dram-path", default=None, help="FPGA DRAM device (needed for fpga)")
+    rp.add_argument("--cfg", choices=tuple(RUN_CFGS), help="timing config for --backend sim (default: rtl)")
+    rp.add_argument("--layers", type=int, help="run only the first N layers")
+    rp.add_argument("--verilator-bin", help="Verilator AXI model binary (default: $VELTA_VERILATOR_BIN)")
+    rp.add_argument("--dram-mb", type=int, help="device DRAM in MB (default: what the model needs on sim, else 256)")
+    rp.add_argument("--ctrl-path", help="FPGA register device (needed for fpga)")
+    rp.add_argument("--dram-path", help="FPGA DRAM device (needed for fpga)")
     ap_acc.add_argument("tokens", help="JSON file with the token ids under 'ids', such as tests/accuracy_text.json")
     ap_acc.add_argument("--check-sim", type=int, default=0, metavar="N", help="also run the first N tokens on TileSim")
     ns = ap.parse_args(argv)
@@ -256,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     try:
         return _run_model(ns) if ns.cmd == "run" else _accuracy(ns)
-    except (CliError, FileNotFoundError) as exc:
+    except CliError as exc:
         print(f"velta: {exc}", file=sys.stderr)
         return 2
 

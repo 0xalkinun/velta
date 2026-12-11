@@ -127,15 +127,16 @@ def _one_line_error(capsys: pytest.CaptureFixture[str], argv: list[str]) -> str:
     return err
 
 
-@pytest.mark.parametrize("ids", ["1, 2,x", ",", "-1"])
+@pytest.mark.parametrize("ids", ["1, 2,x", ",", "1.5"])
 def test_run_rejects_bad_token_ids(ids: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert "--token-ids needs comma-separated" in _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", ids])
 
 
 def test_run_checks_token_ids_against_the_vocab(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "config.json").write_text('{"vocab_size": 10}')
-    err = _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", "1,10"])
-    assert "token id 10 is outside the model's vocabulary, 0 to 9" in err
+    for ids, bad in (("1,10", "10"), ("-1", "-1")):
+        err = _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", ids])
+        assert f"--token-ids has token id {bad}, outside the model's vocabulary of 0 to 9" in err
 
 
 def test_run_prompt_and_token_ids_exclude_each_other(capsys: pytest.CaptureFixture[str]) -> None:
@@ -175,17 +176,18 @@ def test_run_verilator_without_binary(
     ("content", "message"),
     [
         (None, "cannot read"),
-        ("not json", 'is not a JSON file with a list of token ids under "ids"'),
-        ('{"tokenizer": "org/other", "ids": [1]}', "holds token ids for org/other"),
+        ("not json", 'is not a JSON file with a list of integer token ids under "ids"'),
+        ('{"ids": [1, "2"]}', "list of integer token ids"),
+        ('{"tokenizer": "org/other", "ids": [10]}', "(ids for org/other) has token id 10, outside"),
     ],
-    ids=["missing", "not-json", "other-tokenizer"],
+    ids=["missing", "not-json", "string-id", "other-vocab"],
 )
 def test_accuracy_checks_the_token_file(
     content: str | None, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "_has_mod", lambda name: True)
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    (tmp_path / "config.json").write_text('{"vocab_size": 10}')
     tokens = tmp_path / "ids.json"
     if content is not None:
         tokens.write_text(content)
