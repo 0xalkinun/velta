@@ -1,6 +1,6 @@
 """Zero-dependency safetensors weight loader for Velta.
 
-Reads HuggingFace `.safetensors` (single or sharded, including native BF16) using only Python stdlib + NumPy,
+Reads Hugging Face `.safetensors` (single or sharded, including native BF16) using only Python stdlib + NumPy,
 with lazy per-tensor loading so inspecting a single layer of a 4B+ model takes ms.
 """
 
@@ -26,7 +26,7 @@ def resolve_model_path(path_or_repo: str | Path, *, missing_ok: Literal[True]) -
 
 
 def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) -> Path | None:
-    """Resolve a local model path or cached HuggingFace Hub snapshot directory."""
+    """Resolve a local model path or cached Hugging Face Hub snapshot directory."""
     raw = str(path_or_repo)
     p = Path(raw).expanduser()
     if p.exists():
@@ -42,7 +42,7 @@ def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) ->
     if snap is not None or missing_ok:
         return snap
     fix = f'hf download {raw} --include "*.json" --include "*.safetensors"'
-    raise FileNotFoundError(f"{raw} is not a local path or in the HF cache. Run: {fix}")
+    raise FileNotFoundError(f"{raw} is not a local path or in the Hugging Face cache. Run: {fix}")
 
 
 def _cached_snapshot(repo_dir: Path) -> Path | None:
@@ -75,7 +75,7 @@ _ST_DTYPE = {
 
 
 class SafetensorsStore:
-    """Lazy reader over one or more HuggingFace `.safetensors` files."""
+    """Lazy reader over one or more Hugging Face `.safetensors` files."""
 
     def __init__(self, root: Path, config: dict[str, Any], index: dict[str, tuple[Path, dict[str, Any], int]]):
         self.root = root

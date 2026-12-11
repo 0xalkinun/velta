@@ -1,9 +1,10 @@
 # Velta guide
 
 This guide covers the PyTorch frontend, graph IR, hand-written kernels, the LLM runner,
-multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU with this
-repo. See the [README](../README.md) for what is open versus commercial, and
-[isa.md](isa.md) for the instruction set and timing configs.
+multi-tile execution, the C/C++ runtime, and tests. Every example runs on a CPU. Section 1
+needs PyTorch, section 4 the SmolLM-135M weights (541 MB), and section 6 `g++` or `clang++`.
+See the [README](../README.md) for what is open versus commercial, and [isa.md](isa.md)
+for the instruction set and timing configs.
 
 All cycle counts come from `TileSim`. Unless stated otherwise, they use `RTL_EXACT_CFG`
 (250 MHz, 3.2 GB/s).
@@ -100,7 +101,7 @@ The IR has 10 ops: `linear`, `gemm`, `alu`, `sfu`, `reduce`, `gather`, `view`, `
 
 Where you can leave out a weight format, it defaults to MX8: `g.weight`, `velta.compile`,
 `velta.torch_backend`, `load_model`, and `velta run`. `g.conv2d` defaults to BF16. `k.gemm`
-in kernels and `velta.isa.gemm` read weights that are already packed, so they need `fmt`.
+in kernels (section 3) and `velta.isa.gemm` read packed weights, so they need `fmt`.
 
 The compiler runs three passes. Pass 1 quantizes weights and removes dead nodes. Pass 2
 places tensors in the 8 SRAM banks. When SRAM fills up, it spills to DRAM the tensor
@@ -135,9 +136,8 @@ assert cg.bank_proof.verified and res.bank_conflicts == 0 and outs[y].shape == (
 A program is compiled for one `TileConfig`. `CompiledGraph.execute`,
 `CompiledKernel.execute`, and `CompiledMesh.execute` raise a `ValueError` if the backend
 uses a config with other values. `load_model(cfg=, backend=)` and
-`velta.compile(backend=)` raise the same error. This example runs the
-`velta verify` graph on a matching backend, then on a `KINTEX7_480T_CFG`
-backend:
+`velta.compile(backend=)` raise the same error. This example runs the `velta verify` graph
+on a matching backend, then on a `KINTEX7_480T_CFG` backend:
 
 ```python
 import numpy as np
@@ -293,7 +293,7 @@ Positions 0 to 15 run the 16-slot program, 16 to 31 the 32-slot one, and so on. 
 slots on, attention no longer fits in SRAM, so each slot costs more.
 
 Tested models: `HuggingFaceTB/SmolLM-135M` (30 Llama-style layers) and
-`Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet and 6 attention layers). Batch size is 1.
+`Qwen/Qwen3.5-0.8B` (18 GatedDeltaNet linear-attention and 6 attention layers). Batch size is 1.
 
 `load_model` defaults to `RTL_EXACT_CFG`. Pass `cfg=` to pick another config:
 

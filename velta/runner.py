@@ -464,7 +464,7 @@ def load_model(
     max_ctx: int = 128, n_layers: int | None = None, compute_logits: bool = True, dram_mb: int | None = None,
     head_fmt: str | None = None,
 ) -> VeltaModel:
-    """Load a cached HF safetensors model and compile all layers onto a single VeltaBackend.
+    """Load a cached Hugging Face safetensors model and compile all layers onto a single VeltaBackend.
 
     head_fmt is the output head's weight format. By default it is fmt, except mx8 when fmt is mx4.
     """

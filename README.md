@@ -1,9 +1,9 @@
 # Velta
 
-Velta is a compiler, simulator, and small runtime for a simple AI accelerator.
+Velta is a compiler, simulator, and runtime for a simulated AI chip design. No chip exists, and the RTL is commercial.
 It compiles PyTorch modules, NumPy graphs, and hand-written kernels into programs for an
-8-instruction, 128-bit instruction set. A cycle-level simulator in Python and NumPy runs
-those programs.
+instruction set with 8 opcodes and 128-bit instructions. A cycle-level simulator in Python
+and NumPy runs those programs.
 
 ## What is in this repo, and what is not
 
@@ -14,7 +14,7 @@ Open source, in this repo (AGPL-3.0-or-later):
 - a PyTorch frontend (`velta.compile`, built on `torch.export`)
 - `@velta.kernel`, a small Python DSL for writing kernels by hand
 - an LLM runner for SmolLM-135M and Qwen3.5-0.8B
-- a tensor-parallel compiler and simulator for 2 or 4 tiles
+- a tensor-parallel compiler and simulator for 2 or 4 tiles (a tile is one accelerator core)
 - `libvelta`, a C/C++ host runtime, and a safetensors weight reader
 
 Commercial, not in this repo:
@@ -27,12 +27,13 @@ These backends need commercial binaries or a bitstream, so they do not work with
 repo alone: `VerilatorAXIBackend`, `VerilatorMeshBackend`, `FPGAMmioBackend`,
 `NativeBackend(kind="verilator")`, `NativeBackend(kind="mmio")`, and
 `velta run --backend verilator` or `--backend fpga`. Everything else runs on a CPU.
-`NativeBackend(kind="sim")` also needs a C++17 compiler (`g++` or `clang++`). No Velta
-chip exists. Every performance number below comes from the simulator.
+`NativeBackend(kind="sim")` also needs a C++17 compiler (`g++` or `clang++`). Every
+performance number below comes from the simulator.
 
 ## Quickstart
 
-Needs Python 3.10 or newer and NumPy 1.24 or newer.
+Needs Python 3.10 or newer and NumPy 1.24 or newer. Velta is not on PyPI, so install it
+from source:
 
 ```bash
 git clone https://github.com/0xalkinun/velta && cd velta
@@ -49,16 +50,7 @@ velta 0.2.0 (ISA v0.2)
 verify mlp [sim]: cos=0.999909 bank_proof=True conflicts=0 cycles=32334
 ```
 
-`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
-weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` (250 MHz) and compares the
-output to a float32 NumPy reference. `cos` is the cosine similarity to that reference.
-`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the simulated cycle
-count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos` can vary
-across machines. With `numerics="rtl"`, `TileSim` gives the same bytes on every machine for
-the same program and DRAM contents, but the host quantizes the weights and computes the
-reference with NumPy and BLAS.
-
-Two terms used everywhere:
+Terms used everywhere:
 
 - **MX4 and MX8** follow the idea of [OCP Microscaling (MX)][ocp-mx]: each block of 32
   values shares one 8-bit power-of-two scale. MX4 stores 4-bit floats (FP4 E2M1), 4.25
@@ -66,10 +58,20 @@ Two terms used everywhere:
   layout is Velta's own. Do not expect it to match other MX implementations
   ([details](docs/isa.md#2-number-formats)).
 - **Bank conflict.** On-chip SRAM has 8 banks. Here a bank conflict means the DMA engine
-  and a compute engine use the same bank at once. The compiler checks that this
-  cannot happen between `WAIT` instructions.
+  and a compute engine use the same bank at once. The compiler checks that this cannot
+  happen between `WAIT` instructions. A `WAIT` stalls until earlier DMA or compute work ends.
+- **`RTL_EXACT_CFG`** is the timing config fitted to the commercial RTL (250 MHz). Its
+  numerics, `numerics="rtl"`, model the RTL arithmetic bit for bit.
 
 [ocp-mx]: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
+
+`velta verify` builds and compiles a SwiGLU MLP (input 2x128, hidden 256) with MX8
+weights. It runs the program on `TileSim` with `RTL_EXACT_CFG` and compares the output to
+a float32 NumPy reference. `cos` is the cosine similarity to that reference.
+`bank_proof=True` means the compiler's bank-conflict check passed. `cycles` is the
+simulated cycle count: 32,334 cycles, or about 129 µs at 250 MHz. The last digits of `cos`
+can vary across machines, since the host quantizes the weights and computes the reference
+with NumPy and BLAS.
 
 ## Run a real model
 
@@ -107,17 +109,17 @@ It then prints the same `cfg:` and `run` lines as above.
 Velta compiles each of the 30 layers and the output head into its own program. Each
 token runs these 31 programs on `TileSim`. The host runs the embedding lookup and argmax
 in NumPy. Tokens pass through the model one at a time, including the prompt. `tok/s` is
-the clock rate divided by the average simulated cycles per token. `avg DRAM` is the bytes
-read from and written to DRAM, divided by the simulated time.
+the clock rate divided by the average simulated cycles per token. `avg DRAM` is the DRAM
+bytes read and written per second of simulated time.
 
 An attention layer has one program per cache length: 16, 32, 64, and so on up to
 `--max-ctx` slots. All of them use the layer's weights and KV cache in the same DRAM.
 Each token runs the shortest one that holds its position, so attention reads only the
 slots up to the position, rounded up to a power of two, or to `--max-ctx`.
 
-Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers and 6 attention layers, so each
-token runs 25 programs. The download is about 1.8 GB. A run takes about 70 seconds on a
-desktop CPU:
+Qwen3.5-0.8B also works. It has 18 GatedDeltaNet layers (linear attention with a
+fixed-size state) and 6 attention layers, so each token runs 25 programs. The download is
+about 1.8 GB. A run takes about 70 seconds on a desktop CPU:
 
 ```bash
 hf download Qwen/Qwen3.5-0.8B --include "*.json" --include "*.safetensors"
@@ -151,10 +153,13 @@ so bf16 layers lose nothing. Reproduce with `--fmt bf16 --head-fmt mx4`.) So wit
 `--fmt mx4`, `velta run` and `load_model` keep the head at MX8. Pass `--head-fmt mx4`
 (`head_fmt="mx4"`) to quantize the head to MX4 too.
 
-This command prints one row. It needs `pip install -e '.[torch,hf]'`. Use `--fmt mx8`, or
-add `--head-fmt mx4`, for the other rows:
+This command prints the float32 line and the MX4 row. Use `--fmt mx8`, or add
+`--head-fmt mx4`, for the other rows. It needs torch and transformers. On Linux, the
+default torch wheel includes CUDA and is several GB. For CPU-only torch, install it first:
 
 ```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e '.[torch,hf]'
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
 ```
 
@@ -166,8 +171,8 @@ mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | K
 The table comes from `transformers` because it runs the whole text in seconds. `TileSim`
 agrees with it. On the first 64 tokens of the text, with MX8 and `RTL_EXACT_CFG`, the mean
 cosine similarity of the logits is 0.9999, and the top token matches at 64 of 64
-positions. `--check-sim 64` runs those tokens on `TileSim` and prints the last line. It
-takes about 40 seconds on a desktop CPU.
+positions. `--check-sim 64` runs those tokens on `TileSim` and adds the `TileSim` line
+below. It takes about 40 seconds on a desktop CPU.
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
@@ -219,9 +224,9 @@ mx4 layers, mx8 head, 5.61 bits/weight: perplexity 11.61 | top-1 match 80.1% | K
 TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 positions
 ```
 
-This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers` and an installed velta
-(`pip install -e .`). Given
-`HuggingFaceTB/SmolLM-135M`, it rebuilds `tests/accuracy_text.json` byte for byte.
+This command made `tests/accuracy_text_qwen.json`. It needs `tokenizers` and an installed
+velta (`pip install -e .`). Given `HuggingFaceTB/SmolLM-135M`, it rebuilds
+`tests/accuracy_text.json` byte for byte.
 
 ```bash
 python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
@@ -229,13 +234,7 @@ python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > test
 
 ## Compile a PyTorch module
 
-Needs `pip install -e '.[torch]'` (torch 2.9 or newer). On Linux, the default torch wheel
-includes CUDA and is several GB. For CPU-only torch, install it first:
-
-```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e '.[torch]'
-```
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer). For CPU-only torch, see [Accuracy](#accuracy).
 
 ```python
 import torch
@@ -253,9 +252,9 @@ assert torch.nn.functional.cosine_similarity(y.flatten(), model(x).flatten(), di
 ```
 
 The frontend handles common layers (linear, conv2d, norms, softmax, attention, and
-elementwise math). Unknown ops raise `NotImplementedError` at compile time. So do the
-unsupported arguments listed in Known limitations. Some cases compile without an error
-but give results that differ from PyTorch. Known limitations lists the ones we know of.
+elementwise math). Unknown ops, and the unsupported arguments in Known limitations, raise
+`NotImplementedError` at compile time. Known limitations also lists the cases we know of
+that compile but differ from PyTorch.
 
 For hand-written kernels with `@velta.kernel`, see
 [guide section 3](docs/guide.md#3-hand-written-kernels-veltakernel). The
@@ -309,14 +308,13 @@ How to read this table:
   Qwen3.5-0.8B, they raise it from 9.88 to 11.61, with 80.1% top-1 match. Both use one
   text ([Accuracy](#accuracy) has the commands). Velta rounds each weight to the nearest
   FP4 value at its block's scale. It has no GPTQ or other calibration.
-- **Bit-exact to the RTL only with `numerics="rtl"`.** `RTL_EXACT_CFG` uses it. It
-  reproduces the commercial RTL's arithmetic bit for bit, and commercial co-simulation
-  checks every output at 0 ULP. You cannot run that check with this repo alone. The RTL arithmetic is
-  not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds GEMM
-  products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)). This
-  model is slower than NumPy float32. `KINTEX7_480T_CFG` uses NumPy float32
-  (`numerics="fast"`), whose last bits can differ across machines.
-  `verify_cosim_bundle` checks only that the simulator reproduces its own output.
+- **Bit-exact to the RTL only with `numerics="rtl"`.** Commercial co-simulation checks
+  every output at 0 ULP. You cannot run that check with this repo alone. The RTL
+  arithmetic is not IEEE-754: it flushes subnormals, mostly treats NaN as Inf, and rounds
+  GEMM products down as it aligns them ([details](docs/isa.md#5-simulator-semantics)).
+  This model is slower than NumPy float32. `KINTEX7_480T_CFG` uses NumPy float32
+  (`numerics="fast"`), whose last bits can differ across machines. `verify_cosim_bundle`
+  checks only that the simulator reproduces its own output.
 - **The bank-conflict check is narrow.** It catches DMA and compute instructions that may
   touch the same SRAM bank between `WAIT`s. It does not check two DMAs against each
   other, or check the order of DRAM reads and writes.
@@ -346,9 +344,10 @@ pytest -m "not slow"  # skip the tests that take more than about 5 seconds each
 ruff check .          # lint; the rules are in pyproject.toml
 ```
 
-Pytest skips tests that need PyTorch, cached model weights, or a C++ compiler when those
-are missing. The summary lists each skipped test and what to install or download. See
-[guide section 8](docs/guide.md#8-tests).
+With torch and both models, `pytest` takes about 5 minutes on a desktop CPU and
+`pytest -m "not slow"` about 50 seconds. Pytest skips tests that need PyTorch, cached model
+weights, or a C++ compiler when those are missing, and lists them with what to install.
+See [guide section 8](docs/guide.md#8-tests).
 
 ## Layout
 
@@ -365,16 +364,16 @@ are missing. The summary lists each skipped test and what to install or download
 | `velta/runner.py` | LLM runner |
 | `velta/mesh.py` | Multi-tile compiler and backends |
 | `velta/runtime.py`, `velta/native.py` | Backends and the `ctypes` bridge to `libvelta` |
-| `velta/weights.py` | safetensors reader, HF cache lookup |
+| `velta/weights.py` | safetensors reader, Hugging Face cache lookup |
 | `velta/helpers.py` | Small helpers shared by the modules above |
 | `velta/csrc/` | `libvelta` C/C++ runtime |
 | `velta/__main__.py` | `velta` command line |
 | `scripts/sz.py` | Prints the line count of each module; CI fails over a set ceiling |
-
-## Docs
-
-- [Guide](docs/guide.md): IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime, tests
-- [ISA and memory model](docs/isa.md)
+| `scripts/accuracy_ids.py` | Builds the token id files for `velta accuracy` |
+| `tests/` | pytest tests and the accuracy token id files |
+| [`docs/guide.md`](docs/guide.md) | Guide: IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime, tests |
+| [`docs/isa.md`](docs/isa.md) | ISA and memory model |
+| `.github/workflows/ci.yml` | CI: lint, line count, and tests |
 
 ## License
 
