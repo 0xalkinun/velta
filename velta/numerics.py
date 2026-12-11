@@ -8,13 +8,13 @@ from __future__ import annotations
 import numpy as np
 
 from velta.isa import AluOp, ReduceOp, SfuOp
-from velta.quant import QuantTensor
+from velta.quant import FP4_E2M1_LUT, QuantTensor
 
 _MIN_NORMAL = np.float32(2.0**-126)
 _ROUND_UP_MIN = 2.0**-126 - 2.0**-151  # smaller magnitudes round to zero, larger ones to a normal number
 _INF = np.float32(np.inf)
 # FP4 E2M1 values times 2, as the RTL's dot unit reads them. Byte b of MX4 data holds two, low nibble first.
-_FP4_X2 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
+_FP4_X2 = 2 * FP4_E2M1_LUT
 _FP4_X2_PAIRS = np.stack([np.tile(_FP4_X2, 16), np.repeat(_FP4_X2, 16)], -1)
 # Seed tables: the 7 fraction bits after 0.1 (binary) of 1/x and 1/sqrt(x) at the middle of each input
 # interval, rounded. RECIP covers x in [1, 2) in 64 steps; RSQRT covers [1, 2), then [2, 4), in 32 steps each.
