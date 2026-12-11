@@ -5,8 +5,8 @@ are commercial and live elsewhere.
 
 1. Run `python3 test.py` before every commit. It must pass. Tests whose optional pieces
    (torch, cached HF weights) are missing still print PASS; say which ones you ran.
-2. Every number in the docs names its tool, config, and clock, and comes with a command
-   that reproduces it. If you cannot reproduce a number, delete it.
+2. Every performance or accuracy number in the docs names its tool, config, and clock,
+   and comes with a command that reproduces it. If you cannot reproduce a number, delete it.
 3. State known limitations plainly. Do not describe the simulator as bit-exact or
    hardware-measured, and label `EDGE_LPDDR5X_CFG` as hypothetical.
 4. Write simply. Short sentences, no marketing words, no em dashes.
