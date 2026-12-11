@@ -4,8 +4,27 @@ from __future__ import annotations
 
 import numpy as np
 
+from velta.isa import VecFlag
+
 SMOLLM = "HuggingFaceTB/SmolLM-135M"
 QWEN35 = "Qwen/Qwen3.5-0.8B"
+
+TORCH_HINT = "PyTorch not installed; run: pip install -e '.[torch]'"
+
+# Vector flags: all operands FP32, or src0 and the output FP32.
+ALL_FP32 = VecFlag.SRC0_FP32 | VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
+FP32_IN_OUT = VecFlag.SRC0_FP32 | VecFlag.OUT_FP32
+
+
+def align64(n: int) -> int:
+    """Round n up to a multiple of 64 bytes."""
+    return (n + 63) // 64 * 64
+
+
+def swiglu(x: np.ndarray, wg: np.ndarray, wu: np.ndarray, wd: np.ndarray) -> np.ndarray:
+    """NumPy reference for a SwiGLU MLP: (silu(x @ wg.T) * (x @ wu.T)) @ wd.T."""
+    gate = x @ wg.T
+    return ((gate / (1.0 + np.exp(-gate))) * (x @ wu.T)) @ wd.T
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:

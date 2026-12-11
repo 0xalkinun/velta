@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from helpers import SMOLLM, cosine
+from helpers import SMOLLM, cosine, swiglu
 from velta import (
     EDGE_LPDDR5X_CFG,
     RTL_EXACT_CFG,
@@ -145,11 +145,12 @@ def test_swiglu_one_tile_mesh_matches_single_backend(block_weights, swiglu_input
 
 
 @pytest.mark.parametrize("n_tiles", [2, 4])
-@pytest.mark.parametrize(("fmt", "min_fp32_cos"), [("mx8", 0.999), ("mx4", 0.97)])
+@pytest.mark.parametrize(
+    ("fmt", "min_fp32_cos"), [("mx8", 0.999), ("mx4", 0.97)], ids=["mx8", "mx4"]
+)
 def test_swiglu_tensor_parallel(block_weights, swiglu_input, fmt, min_fp32_cos, n_tiles) -> None:
     w, x_in = block_weights, swiglu_input
-    gate = x_in @ w["wg"].T
-    y_fp32 = ((gate / (1.0 + np.exp(-gate))) * (x_in @ w["wu"].T)) @ w["wd"].T
+    y_fp32 = swiglu(x_in, w["wg"], w["wu"], w["wd"])
     g, y, shard = build_swiglu_graph(w, fmt)
     one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
     o1, r1 = one.execute(SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG), {"x": x_in})
@@ -320,16 +321,15 @@ def gather_mesh(two_layer_weights):
     ],
 )
 def test_mesh_gather_checks_indices(gather_mesh, idx, exc) -> None:
-    _, two, _ = gather_mesh
-    with pytest.raises(exc):
-        two.execute(SimMeshBackend(2, dram_mb=8, cfg=RTL_EXACT_CFG), {"idx": idx})
-
-
-def test_mesh_gather_matches_one_tile(gather_mesh) -> None:
     one, two, y = gather_mesh
-    idx = np.array([[3, 11]], np.int64)
-    o1, _ = one.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"idx": idx})
-    o2, _ = two.execute(SimMeshBackend(2, dram_mb=8, cfg=RTL_EXACT_CFG), {"idx": idx})
+    mesh_be = SimMeshBackend(2, dram_mb=8, cfg=RTL_EXACT_CFG)
+    with pytest.raises(exc):
+        two.execute(mesh_be, {"idx": idx})
+    # The rejected call must leave the backend usable: a valid run on it still
+    # matches the one-tile result.
+    good = np.array([[3, 11]], np.int64)
+    o1, _ = one.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"idx": good})
+    o2, _ = two.execute(mesh_be, {"idx": good})
     assert cosine(o1[y], o2[y]) > 0.9999
 
 
@@ -464,31 +464,65 @@ ZEROS_64 = np.zeros((64, 64), np.float32)
 
 
 @pytest.mark.parametrize(
-    ("build", "n_tiles", "shard"),
+    ("build", "n_tiles", "shard", "match"),
     [
-        pytest.param(_single_linear_graph, 3, {"w": "col"}, id="three-tiles"),
-        pytest.param(_single_linear_graph, 2, {"missing": "col"}, id="unknown-weight"),
-        pytest.param(_single_linear_graph, 2, {"w": "diag"}, id="unknown-mode"),
         pytest.param(
-            lambda: _single_linear_graph(w=ZEROS_62), 4, {"w": "col"}, id="62-rows-on-4-tiles"
+            _single_linear_graph, 3, {"w": "col"}, r"n_tiles=3, outputs=1, states=0",
+            id="three-tiles",
+        ),
+        pytest.param(
+            _single_linear_graph, 2, {"missing": "col"}, r"shard spec \('missing'",
+            id="unknown-weight",
+        ),
+        pytest.param(
+            _single_linear_graph, 2, {"w": "diag"}, r"shard spec \('w': 'diag'\)",
+            id="unknown-mode",
+        ),
+        pytest.param(
+            lambda: _single_linear_graph(w=ZEROS_62), 4, {"w": "col"},
+            r"shape \(62, 64\) invalid for 'col' shard on 4 tiles",
+            id="62-rows-on-4-tiles",
         ),
         pytest.param(
             lambda: _two_linears_graph(fmt="mx4", w=ZEROS_64), 4, {"w1": "col", "w2": "row"},
+            r"row-sharded linear 'w2' \(sx=1, fmt=mx4, K_shard=16\)",
             id="mx4-row-shard-k-16",
         ),
-        pytest.param(_reduce_after_linear, 2, {"w": "col"}, id="reduce-over-sharded-axis"),
-        pytest.param(_slice_after_linear, 2, {"w": "col"}, id="slice-over-sharded-axis"),
-        pytest.param(_cat_after_linear, 2, {"w": "col"}, id="cat-over-sharded-axis"),
-        pytest.param(_view_merging_rows, 2, {"w": "col"}, id="view-merges-sharded-axis"),
-        pytest.param(_single_linear_graph, 2, {"w": "row"}, id="row-shard-unsharded-input"),
+        pytest.param(
+            _reduce_after_linear, 2, {"w": "col"}, r"Cannot reduce\('sum'\) across sharded axis",
+            id="reduce-over-sharded-axis",
+        ),
+        pytest.param(
+            _slice_after_linear, 2, {"w": "col"}, r"Cannot slice along sharded axis",
+            id="slice-over-sharded-axis",
+        ),
+        pytest.param(
+            _cat_after_linear, 2, {"w": "col"}, r"Invalid cat along axis 1",
+            id="cat-over-sharded-axis",
+        ),
+        pytest.param(
+            _view_merging_rows, 2, {"w": "col"}, r"breaks sharding on axis 1",
+            id="view-merges-sharded-axis",
+        ),
+        pytest.param(
+            _single_linear_graph, 2, {"w": "row"}, r"row-sharded linear 'w' \(sx=None",
+            id="row-shard-unsharded-input",
+        ),
         pytest.param(
             lambda: _two_linears_graph(out_dtype="fp32"), 2, {"w1": "col", "w2": "row"},
+            r"AllReduce tensor .* incompatible with BF16 Ring NoC",
             id="row-shard-fp32-output",
         ),
-        pytest.param(_two_linears_graph, 2, {"w1": "col", "w2": "col"}, id="col-after-col"),
-        pytest.param(_stateful, 2, {}, id="stateful-graph"),
+        pytest.param(
+            _two_linears_graph, 2, {"w1": "col", "w2": "col"}, r"requires replicated input",
+            id="col-after-col",
+        ),
+        pytest.param(
+            _stateful, 2, {}, r"n_tiles=2, outputs=1, states=1", id="stateful-graph",
+        ),
     ],
 )
-def test_compile_mesh_rejects_unsplittable_graph(build, n_tiles, shard) -> None:
-    with pytest.raises(ValueError):
-        compile_mesh(build(), n_tiles, shard)
+def test_compile_mesh_rejects_unsplittable_graph(build, n_tiles, shard, match) -> None:
+    graph = build()
+    with pytest.raises(ValueError, match=match):
+        compile_mesh(graph, n_tiles, shard)

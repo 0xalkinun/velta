@@ -7,16 +7,12 @@ import math
 import numpy as np
 import pytest
 
-from helpers import QWEN35, SMOLLM, cosine
+from helpers import QWEN35, SMOLLM, align64, cosine
 from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.runner import load_model
 from velta.runtime import SimBackend
 from velta.sim import RTL_EXACT_CFG
-
-
-def _align64(n: int) -> int:
-    return ((n + 63) // 64) * 64
 
 
 def test_softplus_is_stable_from_minus_50_to_50() -> None:
@@ -66,7 +62,7 @@ def kv_programs():
     scale = g2.const("w", np.full((1, HEAD_DIM), 2.5, dtype=np.float32), "fp32")
     py = g2.alu("mul", px, scale, out_dtype="fp32")
     g2.mark_output(py)
-    peer = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=_align64(kv.dram_used))
+    peer = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align64(kv.dram_used))
     return kv, attn, peer, py
 
 
@@ -79,7 +75,7 @@ def test_kv_program_has_a_patch_per_cache_row_write(kv_programs) -> None:
 def test_kv_cache_steps_without_reload_or_recompile(kv_programs) -> None:
     kv, attn, peer, py = kv_programs
     rng = np.random.default_rng(7)
-    dram_top = _align64(peer.dram_used)
+    dram_top = align64(peer.dram_used)
     backend = SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG)
     assert kv.load_into(backend) is True
     assert peer.load_into(backend) is True

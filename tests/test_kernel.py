@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from helpers import cosine
+from helpers import cosine, swiglu
 from velta.compiler import verify_zero_bank_conflicts
 from velta.isa import GemmFmt, dma_load, gemm, halt
 from velta.kernel import KernelBuilder, kernel
@@ -73,11 +73,6 @@ def loop_add_kernel(k):
     k.wait_dma(1 << 0)
 
 
-def _swiglu(x, wg, wu, wd):
-    gate = x @ wg.T
-    return ((gate / (1.0 + np.exp(-gate))) * (x @ wu.T)) @ wd.T
-
-
 def test_double_buffered_swiglu_kernel() -> None:
     ck = mx4_swiglu_kernel()
     assert ck.bank_proof.verified
@@ -94,9 +89,9 @@ def test_double_buffered_swiglu_kernel() -> None:
     outs, res = ck.run(backend, x=x, wg=q_wg, wu=q_wu, wd=q_wd, consts=consts)
     assert res.bank_conflicts == 0
     assert res.overlap_cycles > 0
-    quantized_ref = _swiglu(x, dequantize(q_wg), dequantize(q_wu), dequantize(q_wd))
+    quantized_ref = swiglu(x, dequantize(q_wg), dequantize(q_wu), dequantize(q_wd))
     assert cosine(outs["y"], quantized_ref) > 0.999
-    assert cosine(outs["y"], _swiglu(x, wg, wu, wd)) > 0.98
+    assert cosine(outs["y"], swiglu(x, wg, wu, wd)) > 0.98
 
 
 def test_loop_kernel_repeats_body() -> None:

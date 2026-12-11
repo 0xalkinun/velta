@@ -16,16 +16,18 @@ import importlib.util
 import os
 import shutil
 
-# Keep Hugging Face progress bars and advisories out of test output. This must run
-# before anything imports huggingface_hub or transformers.
+# Never touch the network, and keep Hugging Face progress bars and advisories out of
+# test output. This must run before anything imports huggingface_hub or transformers.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
 import pytest
 
+from helpers import TORCH_HINT
 from velta.weights import resolve_model_path
 
-TORCH_HINT = "PyTorch not installed; run: pip install -e '.[torch]'"
 NATIVE_HINT = "no C++17 compiler found; install g++ or clang++, or set CXX"
 
 
@@ -70,5 +72,10 @@ def _missing_requirement(item: pytest.Item) -> str | None:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     for item in items:
         reason = _missing_requirement(item)
-        if reason is not None:
-            item.add_marker(pytest.mark.skip(reason=reason))
+        if reason is None:
+            continue
+        # All doc snippets share one test function, so name the snippet in the reason.
+        callspec = getattr(item, "callspec", None)
+        if callspec is not None and "snippet" in callspec.params:
+            reason = f"{callspec.params['snippet'].id}: {reason}"
+        item.add_marker(pytest.mark.skip(reason=reason))

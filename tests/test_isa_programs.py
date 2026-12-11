@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from helpers import cosine
+from helpers import ALL_FP32, FP32_IN_OUT, align64, cosine, swiglu
 from velta.isa import (
     AluOp,
     Bcast,
@@ -28,8 +28,6 @@ from velta.isa import (
 from velta.quant import bf16_round, dequantize, quantize
 from velta.sim import EDGE_LPDDR5X_CFG, TileSim
 
-ALL_FP32 = VecFlag.SRC0_FP32 | VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
-SRC0_OUT_FP32 = VecFlag.SRC0_FP32 | VecFlag.OUT_FP32
 SRC1_OUT_FP32 = VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
 LOG2E = float(np.log2(np.e))
 ROWS, COLS = 4, 64
@@ -51,10 +49,10 @@ def test_rmsnorm_in_seven_instructions(sim: TileSim) -> None:
     sim.sram_write_fp32(0x1404, np.array([eps], dtype=np.float32))
     sim.run([
         alu(AluOp.MUL, 0x2000, 0x0000, 0x0000, ROWS, COLS, Bcast.ELEM, VecFlag.OUT_FP32),
-        reduce(ReduceOp.SUM, 0x3000, 0x2000, ROWS, COLS, SRC0_OUT_FP32),
+        reduce(ReduceOp.SUM, 0x3000, 0x2000, ROWS, COLS, FP32_IN_OUT),
         alu(AluOp.MUL, 0x3000, 0x3000, 0x1400, ROWS, 1, Bcast.SCALAR, ALL_FP32),
         alu(AluOp.ADD, 0x3000, 0x3000, 0x1404, ROWS, 1, Bcast.SCALAR, ALL_FP32),
-        sfu(SfuOp.RSQRT, 0x3100, 0x3000, ROWS, 1, SRC0_OUT_FP32),
+        sfu(SfuOp.RSQRT, 0x3100, 0x3000, ROWS, 1, FP32_IN_OUT),
         alu(AluOp.MUL, 0x2000, 0x0000, 0x3100, ROWS, COLS, Bcast.ROW, SRC1_OUT_FP32),
         alu(AluOp.MUL, 0x4000, 0x2000, 0x1000, ROWS, COLS, Bcast.COL, VecFlag.SRC0_FP32),
         halt(),
@@ -72,9 +70,9 @@ def test_softmax_in_seven_instructions(sim: TileSim) -> None:
         reduce(ReduceOp.MAX, 0x3000, 0x0000, ROWS, COLS, VecFlag.OUT_FP32),
         alu(AluOp.SUB, 0x2000, 0x0000, 0x3000, ROWS, COLS, Bcast.ROW, SRC1_OUT_FP32),
         alu(AluOp.MUL, 0x2000, 0x2000, 0x1400, ROWS, COLS, Bcast.SCALAR, ALL_FP32),
-        sfu(SfuOp.EXP2, 0x2000, 0x2000, ROWS, COLS, SRC0_OUT_FP32),
-        reduce(ReduceOp.SUM, 0x3100, 0x2000, ROWS, COLS, SRC0_OUT_FP32),
-        sfu(SfuOp.RECIP, 0x3100, 0x3100, ROWS, 1, SRC0_OUT_FP32),
+        sfu(SfuOp.EXP2, 0x2000, 0x2000, ROWS, COLS, FP32_IN_OUT),
+        reduce(ReduceOp.SUM, 0x3100, 0x2000, ROWS, COLS, FP32_IN_OUT),
+        sfu(SfuOp.RECIP, 0x3100, 0x3100, ROWS, 1, FP32_IN_OUT),
         alu(
             AluOp.MUL, 0x4000, 0x2000, 0x3100, ROWS, COLS, Bcast.ROW,
             VecFlag.SRC0_FP32 | VecFlag.SRC1_FP32,
@@ -95,9 +93,9 @@ def test_silu_in_five_instructions(sim: TileSim) -> None:
     sim.sram_write_fp32(0x1404, np.array([1.0], dtype=np.float32))
     sim.run([
         alu(AluOp.MUL, 0x2000, 0x0000, 0x1400, ROWS, COLS, Bcast.SCALAR, SRC1_OUT_FP32),
-        sfu(SfuOp.EXP2, 0x2000, 0x2000, ROWS, COLS, SRC0_OUT_FP32),
+        sfu(SfuOp.EXP2, 0x2000, 0x2000, ROWS, COLS, FP32_IN_OUT),
         alu(AluOp.ADD, 0x2000, 0x2000, 0x1404, ROWS, COLS, Bcast.SCALAR, ALL_FP32),
-        sfu(SfuOp.RECIP, 0x2000, 0x2000, ROWS, COLS, SRC0_OUT_FP32),
+        sfu(SfuOp.RECIP, 0x2000, 0x2000, ROWS, COLS, FP32_IN_OUT),
         alu(AluOp.MUL, 0x4000, 0x0000, 0x2000, ROWS, COLS, Bcast.ELEM, VecFlag.SRC1_FP32),
         halt(),
     ])
@@ -132,10 +130,6 @@ def test_rope_split_half_in_six_instructions(sim: TileSim) -> None:
     assert cosine(y1, x0 * sin_v + x1 * cos_v) > 0.9999
 
 
-def _align64(n: int) -> int:
-    return (n + 63) & ~63
-
-
 def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
     rng = np.random.default_rng(2030)
     m, d_in, d_mid = 8, 128, 256
@@ -146,9 +140,9 @@ def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
 
     # DRAM layout.
     d_x, d_const, d_wg = 0x0000, 0x1000, 0x2000
-    d_wu = d_wg + _align64(w_gate.nbytes)
-    d_wd = d_wu + _align64(w_up.nbytes)
-    d_out = d_wd + _align64(w_down.nbytes)
+    d_wu = d_wg + align64(w_gate.nbytes)
+    d_wd = d_wu + align64(w_up.nbytes)
+    d_out = d_wd + align64(w_down.nbytes)
     sim.dram_write_bf16(d_x, x)
     sim.dram_write_fp32(d_const, np.array([-LOG2E, 1.0], dtype=np.float32))
     sim.dram_write_quant(d_wg, w_gate)
@@ -177,9 +171,9 @@ def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
         dma_load(s_ping, d_wd, w_down.nbytes, slot=0),
         gemm(s_up, s_x, s_pong, m, d_mid, d_in, fmt=GemmFmt.MX4),
         alu(AluOp.MUL, s_tmp, s_gate, s_neg_log2e, m, d_mid, Bcast.SCALAR, SRC1_OUT_FP32),
-        sfu(SfuOp.EXP2, s_tmp, s_tmp, m, d_mid, SRC0_OUT_FP32),
+        sfu(SfuOp.EXP2, s_tmp, s_tmp, m, d_mid, FP32_IN_OUT),
         alu(AluOp.ADD, s_tmp, s_tmp, s_one, m, d_mid, Bcast.SCALAR, ALL_FP32),
-        sfu(SfuOp.RECIP, s_tmp, s_tmp, m, d_mid, SRC0_OUT_FP32),
+        sfu(SfuOp.RECIP, s_tmp, s_tmp, m, d_mid, FP32_IN_OUT),
         alu(AluOp.MUL, s_tmp, s_gate, s_tmp, m, d_mid, Bcast.ELEM, SRC1_OUT_FP32),
         alu(AluOp.MUL, s_hidden, s_tmp, s_up, m, d_mid, Bcast.ELEM, VecFlag.SRC0_FP32),
         wait_dma(1 << 0),
@@ -195,7 +189,5 @@ def test_double_buffered_mx4_swiglu_mlp(sim: TileSim) -> None:
 
     got = sim.dram_read_bf16(d_out, (m, d_in))
     x_bf16 = bf16_round(x)
-    gate = x_bf16 @ dequantize(w_gate).T
-    up = x_bf16 @ dequantize(w_up).T
-    ref = ((gate / (1.0 + np.exp(-gate))) * up) @ dequantize(w_down).T
+    ref = swiglu(x_bf16, dequantize(w_gate), dequantize(w_up), dequantize(w_down))
     assert cosine(got, ref) > 0.9999

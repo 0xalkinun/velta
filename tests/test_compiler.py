@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from helpers import SMOLLM, cosine
+from helpers import SMOLLM, align64, cosine, swiglu
 from velta.compiler import compile_graph, verify_zero_bank_conflicts
 from velta.ir import CANONICAL_OPS, IRGraph
 from velta.isa import dma_load, halt, loop
@@ -475,9 +475,15 @@ def gather_state_graph():
     "bad_idx", [[0, 1, 32, 3], [-1, 1, 2, 3]], ids=["past-table-end", "negative"]
 )
 def test_gather_index_checked_before_execution(gather_state_graph, bad_idx) -> None:
-    _, cg, _, _ = gather_state_graph
+    g, cg, old_view, nxt = gather_state_graph
+    backend = _backend()
     with pytest.raises(IndexError):
-        cg.execute(_backend(), {"idx": np.array(bad_idx, dtype=np.int64)})
+        cg.execute(backend, {"idx": np.array(bad_idx, dtype=np.int64)})
+    # The rejected call must not have touched the state.
+    i0 = np.array([1, 5, 9, 13], dtype=np.uint32)
+    o0, _ = cg.execute(backend, {"idx": i0})
+    assert np.allclose(o0[old_view], 0.0, atol=1e-6)
+    assert cosine(o0[nxt], g.weights["emb"][i0]) > 0.9999
 
 
 def test_stateful_gather_accumulates_and_keeps_old_view(gather_state_graph) -> None:
@@ -504,7 +510,7 @@ def test_programs_at_disjoint_dram_stay_resident(gather_state_graph) -> None:
     g2 = IRGraph("peer")
     px = g2.input("x", (1, 16), "bf16")
     g2.mark_output(g2.alu("neg", px))
-    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=((cg.dram_used + 63) // 64) * 64)
+    cg2 = compile_graph(g2, cfg=RTL_EXACT_CFG, dram_base=align64(cg.dram_used))
     assert cg2.load_into(backend) is True
     assert cg.load_into(backend) is False  # still resident
     assert cg2.load_into(backend) is False
@@ -605,8 +611,7 @@ def smollm_layer0() -> dict:
     attn = (_softmax(scores) @ v).transpose(0, 2, 1, 3).reshape(1, seq, hidden) @ w["wo"].T
     res1 = x + attn
     h2 = rms(res1, w["n2"])
-    gate = h2 @ w["wg"].T
-    ref = res1 + ((gate / (1.0 + np.exp(-gate))) * (h2 @ w["wu"].T)) @ w["wd"].T
+    ref = res1 + swiglu(h2, w["wg"], w["wu"], w["wd"])
     return {"w": w, "x": x, "ref": ref, "dims": (hidden, n_q, n_kv, head_dim, seq)}
 
 

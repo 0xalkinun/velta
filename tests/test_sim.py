@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from helpers import ALL_FP32, FP32_IN_OUT
 from velta.isa import (
     AluOp,
     Bcast,
@@ -42,9 +43,6 @@ from velta.sim import (
     export_cosim_bundle,
     verify_cosim_bundle,
 )
-
-ALL_FP32 = VecFlag.SRC0_FP32 | VecFlag.SRC1_FP32 | VecFlag.OUT_FP32
-FP32_IN_OUT = VecFlag.SRC0_FP32 | VecFlag.OUT_FP32
 
 
 @pytest.fixture

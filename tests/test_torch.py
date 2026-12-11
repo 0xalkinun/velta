@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from helpers import cosine
+from helpers import TORCH_HINT, cosine
 
-TORCH_HINT = "PyTorch not installed; run: pip install -e '.[torch]'"
 torch = pytest.importorskip("torch", reason=TORCH_HINT)
 
 import torch.nn as nn  # noqa: E402
