@@ -1,3 +1,7 @@
-include LICENSE CLA.md README.md test.py tests/__init__.py
+# The sdist carries what is needed to build, test, and read about Velta.
+# The wheel carries only the velta package (see pyproject.toml).
+include LICENSE CLA.md README.md AGENTS.md
+graft docs
+graft tests
 include velta/csrc/velta.h velta/csrc/libvelta.cpp velta/csrc/Makefile
-global-exclude *.so *.pyc *.pyo __pycache__
+global-exclude *.so *.py[cod]

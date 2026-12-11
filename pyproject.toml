@@ -9,9 +9,11 @@ description = "Compiler, simulator, and runtime for the Velta AI accelerator"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "AGPL-3.0-or-later"
-license-files = ["LICENSE", "CLA.md"]
+license-files = ["LICENSE"]
 authors = [{name = "alkinun"}]
-keywords = ["ai-accelerator", "compiler", "isa", "quantization", "mx4", "mx8", "pytorch", "inference"]
+keywords = [
+    "ai-accelerator", "compiler", "isa", "quantization", "mx4", "mx8", "pytorch", "inference",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -19,13 +21,20 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Compilers",
 ]
 dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
-torch = ["torch>=2.9", "transformers>=4.40"]
+# PyTorch frontend (velta.compile, velta.torch_backend).
+torch = ["torch>=2.9"]
+# Text prompts for `velta run`, the `hf download` command, and accuracy checks
+# against transformers (those also need the torch extra).
+hf = ["transformers>=4.40", "tokenizers", "huggingface_hub>=0.34"]
+# Tests and packaging.
 dev = ["pytest>=8", "build"]
 
 [project.urls]

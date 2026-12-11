@@ -13,4 +13,11 @@ build/
 *.npz
 .DS_Store
 *.so
-velta/csrc/test_c_api
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.idea/
+.vscode/

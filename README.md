@@ -72,7 +72,7 @@ Two terms used everywhere:
 ## Run a real model
 
 Download SmolLM-135M (541 MB) into the Hugging Face cache. The `hf` command comes with
-`pip install huggingface_hub`.
+`pip install huggingface_hub`, or with `pip install -e '.[hf]'`.
 
 ```bash
 hf download HuggingFaceTB/SmolLM-135M --include "*.json" --include "*.safetensors"

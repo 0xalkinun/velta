@@ -294,7 +294,8 @@ and `--backend fpga` need commercial binaries or a bitstream.
 ### Check accuracy against transformers
 
 This compares the top token at each prompt position with Hugging Face `transformers` in
-float32. It needs torch, transformers, and the cached SmolLM-135M weights.
+float32. It needs torch, transformers (`pip install -e '.[torch,hf]'`), and the cached
+SmolLM-135M weights.
 
 ```python
 import numpy as np
@@ -441,8 +442,8 @@ say what a test needs:
 | `slow` | nothing; the test takes more than about 5 seconds | |
 
 The `hf` tests use `HuggingFaceTB/SmolLM-135M` and `Qwen/Qwen3.5-0.8B`. The tests that
-compare against Hugging Face `transformers` also need `transformers`, and the Qwen3.5
-comparison needs a `transformers` version that has `qwen3_5`. The multi-tile tests run
+compare against Hugging Face `transformers` also need `pip install -e '.[torch,hf]'`, and
+the Qwen3.5 comparison needs a `transformers` version that has `qwen3_5`. The multi-tile tests run
 once with random weights and once more with SmolLM-135M weights when they are cached.
 
 Pick tests with `-m` and `-k`:
