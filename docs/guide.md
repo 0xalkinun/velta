@@ -381,11 +381,11 @@ pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
 
 ## 5. Multiple tiles (`velta.compile_mesh`)
 
-`velta.compile_mesh(graph, n_tiles, shard, cfg=...)` splits a graph across 1, 2, or 4
+`velta.compile_mesh(graph, n_tiles, shard, cfg=...)` splits a graph across 2 or 4
 tiles. Mark each weight `"col"` (split output features) or `"row"` (split input
 features), as in Megatron-LM. After each row-split projection, the compiler inserts a sum
 all-reduce across tiles. It runs the bank-conflict check on every tile's program.
-Graphs with state are not supported on more than one tile.
+Graphs with state are not supported. For one tile, use `velta.compile_graph`.
 
 `SimMeshBackend` runs each tile on its own `TileSim`. NumPy computes the all-reduce, and
 its modeled cost goes into `res.noc_cycles`. `res.cycles` omits it, so compare

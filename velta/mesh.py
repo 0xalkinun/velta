@@ -1,4 +1,4 @@
-"""Tensor-parallel compilation across 1, 2, or 4 tiles, and the multi-tile backends.
+"""Tensor-parallel compilation across 2 or 4 tiles, and the multi-tile backends.
 
 compile_mesh splits weights by column or by row, as in Megatron-LM. A row-split linear
 ends a stage: each tile loads its partial sum into SRAM, the backend adds the tiles'
@@ -27,7 +27,7 @@ from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import Inst, Op, dma_load, dma_store, encode_program, halt, loop, wait_dma
 from velta.numerics import fold_add
 from velta.quant import GROUP_SIZE, bf16_bytes_to_f32, f32_to_bf16_bytes, unpack_array
-from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
+from velta.runtime import ExecResult, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
 
 # The weight axis that each shard mode splits: output features (col) or input features (row).
@@ -120,7 +120,6 @@ class CompiledMesh:
     static_writes: tuple[list[tuple[int, bytes]], ...]  # per tile: (DRAM address, bytes)
     dram_size: int
     gather_bounds: tuple[tuple[str, int], ...] = ()
-    _single: CompiledGraph | None = None
 
     @property
     def bank_proof_verified(self) -> bool:
@@ -148,13 +147,9 @@ class CompiledMesh:
         return outs
 
     def execute(self, backend: Any, inputs: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], ExecResult]:
-        if isinstance(backend, (VeltaBackend, SimMeshBackend, VerilatorMeshBackend)):
-            check_backend_cfg(self.cfg, backend)
-        if self.n_tiles == 1 and isinstance(backend, VeltaBackend):
-            assert self._single is not None
-            return self._single.execute(backend, inputs)
         if not isinstance(backend, (SimMeshBackend, VerilatorMeshBackend)):
             raise TypeError(f"Unsupported backend {type(backend).__name__}")
+        check_backend_cfg(self.cfg, backend)
         if backend.n_tiles != self.n_tiles:
             raise ValueError(f"Backend n_tiles={backend.n_tiles} != compiled {self.n_tiles}")
         packed = pack_inputs(self.name, self.inputs, self.specs, self.gather_bounds, inputs)
@@ -169,12 +164,12 @@ class SimMeshBackend:
     """
 
     def __init__(self, n_tiles: int = 2, dram_mb: int = 64, cfg: TileConfig = RTL_EXACT_CFG) -> None:
-        bad_tiles = not is_int(n_tiles) or n_tiles not in (1, 2, 4)
+        bad_tiles = not is_int(n_tiles) or n_tiles not in (2, 4)
         if bad_tiles or not is_int(dram_mb) or dram_mb <= 0:
             raise ValueError(f"Invalid SimMeshBackend({n_tiles!r}, {dram_mb!r})")
         self.n_tiles = n_tiles
         self.cfg = cfg
-        self.tag = "[sim]" if n_tiles == 1 else f"[sim-mesh-{n_tiles}x]"
+        self.tag = f"[sim-mesh-{n_tiles}x]"
         self.tiles = [TileSim(dram_mb=dram_mb, cfg=cfg) for _ in range(n_tiles)]
 
     def run_compiled_mesh(self, cm: CompiledMesh, packed: dict[str, bytes]) -> tuple[dict[str, np.ndarray], ExecResult]:
@@ -588,8 +583,8 @@ def _stage_program(cg: CompiledGraph, prologue: list[Inst], reduced: str | None,
 
 
 def _check_mesh_args(graph: IRGraph, n_tiles: int, shard: dict[str, str]) -> None:
-    bad_tiles = not is_int(n_tiles) or n_tiles not in (1, 2, 4)
-    if bad_tiles or not graph.outputs or (n_tiles > 1 and graph.states):
+    bad_tiles = not is_int(n_tiles) or n_tiles not in (2, 4)
+    if bad_tiles or not graph.outputs or graph.states:
         raise ValueError(
             f"Invalid compile_mesh(n_tiles={n_tiles}, outputs={len(graph.outputs)}, states={len(graph.states)})"
         )
@@ -597,37 +592,20 @@ def _check_mesh_args(graph: IRGraph, n_tiles: int, shard: dict[str, str]) -> Non
         if wn not in graph.weights or mode not in ("col", "row"):
             raise ValueError(f"Invalid shard spec ({wn!r}: {mode!r})")
         ws = graph.spec(wn)
-        if ws.ndim != 2 or (n_tiles > 1 and ws.shape[_SPLIT_AXIS[mode]] % n_tiles != 0):
+        if ws.ndim != 2 or ws.shape[_SPLIT_AXIS[mode]] % n_tiles != 0:
             raise ValueError(f"Weight {wn!r} shape {ws.shape} invalid for {mode!r} shard on {n_tiles} tiles")
-
-
-def _compile_one_tile(graph: IRGraph, cfg: TileConfig, fmt_overrides: dict[str, str] | None) -> CompiledMesh:
-    cg = compile_graph(graph, cfg=cfg, fmt_overrides=fmt_overrides)
-    plan = cg.plan
-    blobs = (*plan.qgraph.static_blobs.items(), *plan.qgraph.init_state_blobs.items())
-    return CompiledMesh(
-        name=graph.name, n_tiles=1, cfg=cfg, stages=[MeshStage((cg.program,), (cg.insts,), (cg.bank_proof,))],
-        inputs=list(graph.inputs), outputs=list(graph.outputs), specs=dict(graph.tensors),
-        input_addrs={nm: ([plan.dram_addrs[nm]],) for nm in graph.inputs},
-        output_addrs={nm: plan.output_addrs[nm] for nm in graph.outputs},
-        output_shard_axes={nm: None for nm in graph.outputs},
-        static_writes=([(plan.dram_addrs[nm], blob) for nm, blob in blobs],), dram_size=max(64, cg.dram_used),
-        gather_bounds=tuple(plan.qgraph.gather_bounds), _single=cg,
-    )
 
 
 def compile_mesh(
     graph: IRGraph, n_tiles: int, shard: dict[str, str], cfg: TileConfig = RTL_EXACT_CFG,
     fmt_overrides: dict[str, str] | None = None,
 ) -> CompiledMesh:
-    """Split an IRGraph across 1, 2, or 4 tiles, with an all-reduce after each row split.
+    """Split an IRGraph across 2 or 4 tiles, with an all-reduce after each row split.
 
     `shard` maps weight names to "col" (split output features) or "row" (split input
     features). Other weights are copied to every tile.
     """
     _check_mesh_args(graph, n_tiles, shard)
-    if n_tiles == 1:
-        return _compile_one_tile(graph, cfg, fmt_overrides)
     live = live_tensors(graph)
     nodes = [nd for nd in graph.nodes if nd.output in live]
     produced = {nd.output for nd in nodes}

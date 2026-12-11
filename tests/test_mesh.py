@@ -8,7 +8,7 @@ import pytest
 from helpers import SMOLLM, cosine, swiglu
 from velta import (
     EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, IRGraph, SimBackend, SimMeshBackend, TileConfig,
-    VerilatorMeshBackend, compile_mesh,
+    VerilatorMeshBackend, compile_graph, compile_mesh,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
 
@@ -109,7 +109,7 @@ def build_transformer_block(w: dict[str, np.ndarray], seq: int, fmt: str):
 
 
 # ---------------------------------------------------------------------------
-# SwiGLU MLP on 1, 2, and 4 tiles
+# SwiGLU MLP on 2 and 4 tiles
 # ---------------------------------------------------------------------------
 
 
@@ -118,27 +118,13 @@ def swiglu_input() -> np.ndarray:
     return (np.random.default_rng(7).standard_normal((1, HIDDEN)) * 0.5).astype(np.float32)
 
 
-@pytest.mark.parametrize("fmt", ["mx8", "mx4"])
-def test_swiglu_one_tile_mesh_matches_single_backend(block_weights, swiglu_input, fmt) -> None:
-    g, y, shard = build_swiglu_graph(block_weights, fmt)
-    cm = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
-    assert cm.bank_proof_verified
-    assert cm.num_allreduces == 0
-    single, single_res = cm.execute(SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG), {"x": swiglu_input})
-    mesh_be = SimMeshBackend(1, dram_mb=16, cfg=RTL_EXACT_CFG)
-    mesh, mesh_res = cm.execute(mesh_be, {"x": swiglu_input})
-    assert np.array_equal(single[y].view(np.uint32), mesh[y].view(np.uint32))
-    assert single_res.bank_conflicts == 0
-    assert mesh_res.bank_conflicts == 0
-
-
 @pytest.mark.parametrize("n_tiles", [2, 4])
 @pytest.mark.parametrize(("fmt", "min_fp32_cos"), [("mx8", 0.999), ("mx4", 0.97)], ids=["mx8", "mx4"])
 def test_swiglu_tensor_parallel(block_weights, swiglu_input, fmt, min_fp32_cos, n_tiles) -> None:
     w, x_in = block_weights, swiglu_input
     y_fp32 = swiglu(x_in, w["wg"], w["wu"], w["wd"])
     g, y, shard = build_swiglu_graph(w, fmt)
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
+    one = compile_graph(g, cfg=RTL_EXACT_CFG)
     o1, r1 = one.execute(SimBackend(dram_mb=16, cfg=RTL_EXACT_CFG), {"x": x_in})
 
     cm = compile_mesh(g, n_tiles, shard, cfg=RTL_EXACT_CFG)
@@ -164,9 +150,8 @@ def test_transformer_block_tensor_parallel(block_weights, n_tiles) -> None:
     seq = 4
     x_in = (np.random.default_rng(19).standard_normal((seq, HIDDEN)) * 0.4).astype(np.float32)
     g, y, shard = build_transformer_block(block_weights, seq=seq, fmt="mx4")
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
-    assert one.bank_proof_verified
-    assert one.num_allreduces == 0
+    one = compile_graph(g, cfg=RTL_EXACT_CFG)
+    assert one.bank_proof.verified
     o1, r1 = one.execute(SimBackend(dram_mb=32, cfg=RTL_EXACT_CFG), {"x": x_in})
     assert r1.bank_conflicts == 0
 
@@ -206,7 +191,7 @@ def test_row_sharded_bias_with_fmt_override(n_tiles: int) -> None:
     shard = {"w1": "col", "w2": "row"}
     overrides = {"w2": "bf16"}
 
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
+    one = compile_graph(g, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
     o1, _ = one.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"x": x_in})
     cm = compile_mesh(g, n_tiles, shard, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
     assert cm.bank_proof_verified
@@ -242,7 +227,7 @@ def test_fused_bias_fmt_overrides_match_across_tiles(two_layer_weights) -> None:
     g.mark_output(y)
     overrides = {"lin_w2": "mx4", "w2": "bf16", "bias_out": "bf16"}
     shard = {"w1": "col", "w2": "row"}
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
+    one = compile_graph(g, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
     two = compile_mesh(g, 2, shard, cfg=RTL_EXACT_CFG, fmt_overrides=overrides)
 
     bf16_size = 64 * 64 * 2
@@ -271,7 +256,7 @@ def test_1d_input_with_2d_bias_on_two_tiles(two_layer_weights) -> None:
     y = g.linear(h, g.weight("w2", w2_a, "bf16"), bias=bias, fmt="bf16", out_dtype="bf16")
     g.mark_output(y)
     shard = {"w1": "col", "w2": "row"}
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
+    one = compile_graph(g, cfg=RTL_EXACT_CFG)
     two = compile_mesh(g, 2, shard, cfg=RTL_EXACT_CFG)
     x_in = (np.random.default_rng(2).standard_normal((64,)) * 0.5).astype(np.float32)
     o1, _ = one.execute(SimBackend(dram_mb=8, cfg=RTL_EXACT_CFG), {"x": x_in})
@@ -292,7 +277,7 @@ def gather_mesh(two_layer_weights):
     y = g.linear(h, g.weight("w2", w2_a, "bf16"), fmt="bf16")
     g.mark_output(y)
     shard = {"w1": "col", "w2": "row"}
-    one = compile_mesh(g, 1, shard, cfg=RTL_EXACT_CFG)
+    one = compile_graph(g, cfg=RTL_EXACT_CFG)
     two = compile_mesh(g, 2, shard, cfg=RTL_EXACT_CFG)
     return one, two, y
 
@@ -337,24 +322,15 @@ def two_linear_graph(two_layer_weights) -> IRGraph:
 
 
 @pytest.mark.parametrize(
-    ("n_tiles", "make_backend"),
+    "make_backend",
     [
-        pytest.param(
-            2, lambda: SimMeshBackend(2, dram_mb=8, cfg=EDGE_LPDDR5X_CFG), id="2x-sram-size"
-        ),
-        pytest.param(
-            2, lambda: SimMeshBackend(2, dram_mb=8, cfg=FOUR_BANK_CFG), id="2x-bank-count"
-        ),
-        pytest.param(1, lambda: SimBackend(dram_mb=8, cfg=EDGE_LPDDR5X_CFG), id="1x-sram-size"),
-        pytest.param(
-            2, lambda: SimMeshBackend(2, dram_mb=8, cfg=KINTEX7_480T_CFG), id="2x-timing"
-        ),
-        pytest.param(1, lambda: SimBackend(dram_mb=8, cfg=KINTEX7_480T_CFG), id="1x-timing"),
+        pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=EDGE_LPDDR5X_CFG), id="sram-size"),
+        pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=FOUR_BANK_CFG), id="bank-count"),
+        pytest.param(lambda: SimMeshBackend(2, dram_mb=8, cfg=KINTEX7_480T_CFG), id="timing"),
     ],
 )
-def test_execute_rejects_backend_with_other_cfg(two_linear_graph, n_tiles, make_backend):
-    shard = {"w1": "col", "w2": "row"} if n_tiles > 1 else {}
-    cm = compile_mesh(two_linear_graph, n_tiles, shard, cfg=RTL_EXACT_CFG)
+def test_execute_rejects_backend_with_other_cfg(two_linear_graph, make_backend):
+    cm = compile_mesh(two_linear_graph, 2, {"w1": "col", "w2": "row"}, cfg=RTL_EXACT_CFG)
     with pytest.raises(ValueError):
         cm.execute(make_backend(), {"x": np.zeros((1, 64), np.float32)})
 
@@ -456,6 +432,10 @@ ZEROS_64 = np.zeros((64, 64), np.float32)
 @pytest.mark.parametrize(
     ("build", "n_tiles", "shard", "match"),
     [
+        pytest.param(
+            _single_linear_graph, 1, {"w": "col"}, r"n_tiles=1, outputs=1, states=0",
+            id="one-tile",
+        ),
         pytest.param(
             _single_linear_graph, 3, {"w": "col"}, r"n_tiles=3, outputs=1, states=0",
             id="three-tiles",
