@@ -163,9 +163,12 @@ def test_run_name_without_slash_lists_tested_models(
 def test_run_verilator_without_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("VELTA_VERILATOR_BIN", raising=False)
-    err = _one_line_error(capsys, ["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator"])
-    assert "--verilator-bin" in err and "VELTA_VERILATOR_BIN" in err
+    monkeypatch.setenv("VELTA_VERILATOR_BIN", str(tmp_path / "missing"))
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", str(tmp_path), "--token-ids", "1", "--backend", "verilator"])
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert str(tmp_path / "missing") in err and "--verilator-bin" in err
 
 
 @pytest.mark.parametrize(

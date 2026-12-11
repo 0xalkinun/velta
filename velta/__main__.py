@@ -127,11 +127,7 @@ def _run_model(ns: argparse.Namespace) -> int:
         pids = enc(prompt)
     be: VeltaBackend | None = None
     if ns.backend == "verilator":
-        try:
-            be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
-        except FileNotFoundError:
-            bin_help = "pass --verilator-bin or set VELTA_VERILATOR_BIN"
-            raise CliError(f"--backend verilator needs the commercial Verilator binary: {bin_help}") from None
+        be = VerilatorAXIBackend(axi_bin=ns.verilator_bin, dram_mb=ns.dram_mb or 256, cfg=RTL_EXACT_CFG)
     elif ns.backend == "fpga":
         dram_size = (ns.dram_mb or 256) * 1024 * 1024
         be = FPGAMmioBackend(ns.ctrl_path, ns.dram_path, dram_size=dram_size, cfg=RTL_EXACT_CFG)
@@ -252,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
             rp.error("--cfg applies only to --backend sim")
         if ns.backend == "fpga" and (ns.ctrl_path is None or ns.dram_path is None):
             rp.error("--backend fpga needs --ctrl-path and --dram-path")
+        vbin = ns.verilator_bin or os.environ.get("VELTA_VERILATOR_BIN")
+        if ns.backend == "verilator" and not (vbin and os.path.isfile(vbin)):
+            rp.error(
+                f"--backend verilator needs the commercial Verilator binary, got {vbin!r}: "
+                "pass --verilator-bin or set VELTA_VERILATOR_BIN"
+            )
     try:
         return _run_model(ns) if ns.cmd == "run" else _accuracy(ns)
     except (CliError, FileNotFoundError) as exc:
