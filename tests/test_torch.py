@@ -404,6 +404,15 @@ def test_gelu_matches_pytorch_for_each_approximation(approximate: str) -> None:
         assert torch.allclose(vm(x), model(x), atol=1e-5)
 
 
+def test_exact_gelu_is_accurate_for_large_negative_inputs() -> None:
+    # 0.5 * x * (1 + erf) would cancel here; max(x, 0) - |x| * tail does not.
+    x = torch.linspace(-1e4, 0, 256).view(4, 64).bfloat16().float()
+    model = GeluFP32("none").eval()
+    vm = velta.compile(model, x)
+    with torch.no_grad():
+        assert torch.allclose(vm(x), model(x), atol=1e-6)
+
+
 def test_rms_norm_default_eps_matches_pytorch() -> None:
     # With eps=None, PyTorch uses float32 epsilon. A small input makes eps matter.
     torch.manual_seed(99)

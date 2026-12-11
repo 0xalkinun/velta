@@ -20,9 +20,11 @@ from velta.sim import RTL_EXACT_CFG, TileConfig
 _INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool)
 _BIN_OPS = {"aten.add": "add", "aten.sub": "sub", "aten.mul": "mul", "aten.maximum": "max", "aten.minimum": "min"}
 # erf(z) = 1 - t * poly(t) * exp(-z * z), t = 1 / (1 + p * z), z >= 0.
-# Abramowitz and Stegun 7.1.26, absolute error below 1.5e-7. Highest power first.
+# Abramowitz and Stegun 7.1.26. Highest power first.
 _ERF_P = 0.3275911
 _ERF_COEFFS = (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592)
+# The same coefficients halved, for GELU.
+_HALF_ERF_COEFFS = tuple(0.5 * c for c in _ERF_COEFFS)
 
 
 def _to_np(t: torch.Tensor) -> tuple[np.ndarray, str]:
@@ -123,19 +125,26 @@ class _TorchLowerer:
         return acc if sx.dtype == "fp32" else g.alu("cast", acc, out_dtype=sx.dtype)
 
     def _gelu_erf(self, x: str) -> str:
-        """Exact GELU: 0.5 * x + 0.5 * |x| * erf(|x| / sqrt(2)). The second term is even in x."""
+        """Exact GELU, written without cancellation for large negative x.
+
+        gelu(x) = 0.5 * x * (1 + erf(z)), z = |x| / sqrt(2). With erf(z) = 1 - t * poly(t) *
+        exp(-z * z), this is max(x, 0) - |x| * 0.5 * t * poly(t) * exp(-z * z).
+        """
         g, f32 = self.g, "fp32"
-        z = g.alu("mul", g.alu("abs", x, out_dtype=f32), g.scalar(math.sqrt(0.5), f32))
-        pz = g.alu("mul", z, g.scalar(_ERF_P, f32))
+        a = g.alu("abs", x, out_dtype=f32)
+        pz = g.alu("mul", a, g.scalar(_ERF_P * math.sqrt(0.5), f32))
         t = g.sfu("recip", g.alu("add", pz, g.scalar(1.0, f32)))
-        poly = g.scalar(_ERF_COEFFS[0], f32)
-        for c in _ERF_COEFFS[1:]:
-            poly = g.alu("add", g.alu("mul", poly, t), g.scalar(c, f32))
-        tail = g.alu("mul", g.alu("mul", poly, t), g.exp(g.alu("neg", g.alu("mul", z, z))))
-        erf = g.alu("sub", g.scalar(1.0, f32), tail)
-        half_x = g.alu("mul", x, g.scalar(0.5, f32), out_dtype=f32)
-        odd = g.alu("mul", g.alu("mul", z, erf), g.scalar(math.sqrt(0.5), f32))
-        return g.alu("add", half_x, odd, out_dtype=g.spec(x).dtype)
+        poly = g.scalar(_HALF_ERF_COEFFS[0], f32)
+        for c in _HALF_ERF_COEFFS[1:]:
+            poly = g.alu("mul", poly, t)
+            poly = g.alu("add", poly, g.scalar(c, f32))
+        neg_half_a = g.alu("mul", a, g.scalar(-0.5, f32))
+        gauss = g.exp(g.alu("mul", a, neg_half_a))
+        tail = g.alu("mul", poly, t)
+        tail = g.alu("mul", tail, gauss)
+        tail = g.alu("mul", tail, a)
+        relu = g.alu("max", x, g.scalar(0.0, f32), out_dtype=f32)
+        return g.alu("sub", relu, tail, out_dtype=g.spec(x).dtype)
 
     def convert(self) -> tuple[IRGraph, list[tuple[str, torch.dtype]], dict[str, str], list[str]]:
         sig = self.ep.graph_signature
