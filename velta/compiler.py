@@ -1,21 +1,30 @@
-"""Velta 3-pass compiler and a static check for DMA versus compute SRAM bank conflicts."""
+"""The Velta compiler: IRGraph to instructions in three passes, then a bank-conflict check.
+
+Pass 1, pass_quantize: check the graph, drop dead nodes, quantize and pack the weights.
+Pass 2, pass_allocate_sram: lay out DRAM and give tensors SRAM space. When SRAM is full,
+spill the tensor whose next use is furthest away (Belady's rule).
+Pass 3, _Lowerer: emit instructions, tiling work to fit the 12- and 16-bit fields and the
+scratch bank. verify_zero_bank_conflicts then checks the program.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
 import itertools
 import math
-from typing import Any
 import weakref
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 
 from velta.helpers import align
 from velta.ir import IRGraph, IRNode, TensorSpec
 from velta.isa import (
-    AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag,
-    WaitFlag, alu, decode_program, dma_gather, dma_load, dma_load_2d, dma_store,
-    dma_store_2d, encode_program, gemm, halt, reduce, sfu, wait_all, wait_comp, wait_dma,
+    ALU_UNARY, AluOp, Bcast, DmaOp, GemmFlag, GemmFmt, Inst, Op, ReduceOp, SfuOp, VecFlag,
+    WaitFlag, alu, decode_program, dma_gather, dma_load, dma_load_2d, dma_store, dma_store_2d,
+    encode_program, gemm, gemm_flags, halt, reduce, sfu, vec_flags, wait_all, wait_comp,
+    wait_dma,
 )
 from velta.quant import (
     GROUP_SIZE, pack_array, pack_blocks, quantize, row_bytes, tensor_nbytes, unpack_array,
@@ -23,50 +32,102 @@ from velta.quant import (
 from velta.runtime import ExecResult, VeltaBackend, check_backend_cfg
 from velta.sim import RTL_EXACT_CFG, TileConfig
 
-_ALIGN = 64
-_ALU_MAP = {op.name.lower(): op for op in AluOp}
-_SFU_MAP = {op.name.lower(): op for op in SfuOp}
-_RED_MAP = {op.name.lower(): op for op in ReduceOp}
-_FMT_MAP = {"mx4": GemmFmt.MX4, "mx8": GemmFmt.MX8, "bf16": GemmFmt.BF16}
+_DIM_MAX = 4095  # 12-bit fields: GEMM N and K, vector cols, 2-D DMA rows and row bytes
+_ROWS_MAX = 65535  # 16-bit dim0: GEMM M and vector rows
 _COMMUTATIVE = {"add", "mul", "max", "min"}
 
+Loc = tuple[str, int]  # ("sram" or "dram", byte address)
+_Operand = tuple[Loc, int, bool]  # (location, byte offset, holds fp32)
 
-def _float_or_bool(arr: np.ndarray) -> bool:
+
+def _is_linear_weight(nd: IRNode, k: int) -> bool:
+    """Whether input k of `nd` is a linear's weight, which DMA streams from DRAM."""
+    return nd.op == "linear" and k == 1
+
+
+def live_tensors(graph: IRGraph) -> set[str]:
+    """Names that the graph's outputs and state writes depend on."""
+    live = set(graph.outputs) | set(graph.state_updates.values())
+    live |= {src for _, src, _, _ in graph.state_row_writes}
+    for nd in reversed(graph.nodes):
+        if nd.output in live:
+            live.update(nd.inputs)
+    return live
+
+
+def linear_fmt(node: IRNode, weight: TensorSpec, overrides: dict[str, str]) -> str:
+    """The weight format a linear asks for: an override for its output, then one for its
+    weight, then the node's fmt, then the weight's fmt, then bf16."""
+    override = overrides.get(node.output) or overrides.get(node.inputs[1])
+    return override or node.attrs.get("fmt") or weight.fmt or "bf16"
+
+
+def gather_bounds(graph: IRGraph, nodes: Sequence[IRNode]) -> list[tuple[str, int]]:
+    """(input, table rows) for each u32 graph input that feeds the indices of a gather.
+
+    execute() checks these inputs against the table size before running the program.
+    """
+    # u32 tensor -> the u32 inputs, consts, and states it was reshaped, sliced, or cut from.
+    sources = {
+        nm: {nm}
+        for nm, sp in graph.tensors.items()
+        if sp.dtype == "u32" and sp.role in ("input", "const", "state")
+    }
+    bounds: list[tuple[str, int]] = []
+    for nd in nodes:
+        if nd.op in ("view", "slice", "permute", "cat") and graph.tensors[nd.output].dtype == "u32":
+            sources[nd.output] = set().union(*(sources.get(i, set()) for i in nd.inputs))
+        if nd.op != "gather":
+            continue
+        table, idx = nd.inputs
+        n_rows = graph.tensors[table].shape[0]
+        for src in sorted(sources.get(idx, {idx})):
+            if src in graph.inputs and (src, n_rows) not in bounds:
+                bounds.append((src, n_rows))
+    return bounds
+
+
+def _is_float_or_bool(arr: np.ndarray) -> bool:
     return np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.bool_)
 
 
 def pack_inputs(
     graph_name: str, names: Sequence[str], specs: dict[str, TensorSpec],
-    gather_bounds: Sequence[tuple[str, int]], inputs: dict[str, np.ndarray],
+    bounds: Sequence[tuple[str, int]], inputs: dict[str, np.ndarray],
 ) -> dict[str, bytes]:
     """Check each input's presence, shape, and gather bounds, then pack it for DRAM."""
     for nm in names:
         if nm not in inputs:
             raise KeyError(f"Missing required input {nm!r} for graph {graph_name!r}")
-        want, got = specs[nm].shape, tuple(np.asarray(inputs[nm]).shape)
+        want = specs[nm].shape
+        got = tuple(np.asarray(inputs[nm]).shape)
         if got != want:
             raise ValueError(f"Input {nm!r} shape mismatch: expected {want}, got {got}")
-    for idx_nm, v_rows in gather_bounds:
+    for idx_nm, n_rows in bounds:
         arr = np.asarray(inputs[idx_nm])
-        if _float_or_bool(arr):
+        if _is_float_or_bool(arr):
             raise TypeError(f"Gather index {idx_nm!r} must be integer, got {arr.dtype}")
-        if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= v_rows):
+        if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= n_rows):
             raise IndexError(
-                f"Gather index {idx_nm!r} OOB [0, {v_rows}): min={arr.min()}, max={arr.max()}"
+                f"Gather index {idx_nm!r} OOB [0, {n_rows}): min={arr.min()}, max={arr.max()}"
             )
     packed: dict[str, bytes] = {}
     for nm in names:
-        sp, arr = specs[nm], np.asarray(inputs[nm])
-        if sp.dtype == "u32" and (_float_or_bool(arr) or (arr.size and int(arr.min()) < 0)):
+        spec = specs[nm]
+        arr = np.asarray(inputs[nm])
+        if spec.dtype == "u32" and (_is_float_or_bool(arr) or (arr.size and int(arr.min()) < 0)):
             raise ValueError(f"u32 input {nm!r} must be non-negative integers")
-        packed[nm] = pack_array(arr, sp.dtype)
+        packed[nm] = pack_array(arr, spec.dtype)
     return packed
 
 
 # --- Static bank-conflict check ---
 
+
 @dataclass(frozen=True)
 class BankProof:
+    """Result of verify_zero_bank_conflicts."""
+
     verified: bool
     conflicts: int
     oob_errors: int
@@ -75,43 +136,99 @@ class BankProof:
     detail: str = ""
 
 
+def _dma_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    sub = DmaOp(inst.subop)
+    if sub in (DmaOp.LOAD_1D, DmaOp.STORE_1D):
+        return [(inst.sram_addr, inst.size)] if inst.size > 0 else []
+    rows = (inst.size >> 12) & 0xFFF
+    nbytes = rows * (inst.size & 0xFFF)
+    if nbytes == 0:
+        return []
+    if sub == DmaOp.GATHER:
+        # The gather's index list sits in SRAM at `stride`, 4 bytes per row.
+        return [(inst.sram_addr, nbytes), (inst.stride, rows * 4)]
+    return [(inst.sram_addr, nbytes)]
+
+
+def _gemm_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    m, n, k = inst.dim0, inst.dim1, inst.dim2
+    fmt = GemmFmt(inst.subop)
+    if fmt == GemmFmt.BF16:
+        w_bytes = n * k * (4 if inst.flags & GemmFlag.SRC1_FP32 else 2)
+    else:
+        w_bytes = tensor_nbytes((n, k), fmt.name.lower())
+    out_fp32 = inst.flags & (GemmFlag.OUT_FP32 | GemmFlag.ACCUMULATE)
+    out_bytes = m * n * (4 if out_fp32 else 2)
+    return [(inst.src0, m * k * 2), (inst.src1, w_bytes), (inst.dst, out_bytes)]
+
+
+def _vec_sram_ranges(inst: Inst) -> list[tuple[int, int]]:
+    rows, cols = inst.dim0, inst.dim1
+    src0_bytes = 4 if inst.flags & VecFlag.SRC0_FP32 else 2
+    out_bytes = 4 if inst.flags & VecFlag.OUT_FP32 else 2
+    out_count = rows if inst.op == Op.REDUCE else rows * cols
+    ranges = [(inst.src0, rows * cols * src0_bytes), (inst.dst, out_count * out_bytes)]
+    if inst.op == Op.ALU and AluOp(inst.subop) not in ALU_UNARY:
+        bcast = Bcast(inst.dim2)
+        counts = {Bcast.ELEM: rows * cols, Bcast.SCALAR: 1, Bcast.ROW: rows, Bcast.COL: cols}
+        src1_bytes = 4 if inst.flags & VecFlag.SRC1_FP32 else 2
+        ranges.append((inst.src1, counts[bcast] * src1_bytes))
+    return ranges
+
+
 def _inst_sram_ranges(inst: Inst) -> tuple[str, list[tuple[int, int]]]:
-    op = inst.op
-    if op == Op.DMA:
-        sub = DmaOp(inst.subop)
-        if sub in (DmaOp.LOAD_1D, DmaOp.STORE_1D):
-            return "DMA", [(inst.sram_addr, inst.size)] if inst.size > 0 else []
-        n0, n1 = (inst.size >> 12) & 0xFFF, inst.size & 0xFFF
-        n = n0 * n1
-        return "DMA", ([(inst.sram_addr, n), (inst.stride, n0 * 4)] if sub == DmaOp.GATHER else [(inst.sram_addr, n)]) if n > 0 else []
-    if op == Op.GEMM:
-        m, n, k, fe = inst.dim0, inst.dim1, inst.dim2, GemmFmt(inst.subop)
-        wb = n * k * (4 if (inst.flags & GemmFlag.SRC1_FP32) else 2) if fe == GemmFmt.BF16 else tensor_nbytes((n, k), "mx4" if fe == GemmFmt.MX4 else "mx8")
-        return "COMP", [(inst.src0, m * k * 2), (inst.src1, wb), (inst.dst, m * n * (4 if (inst.flags & (GemmFlag.OUT_FP32 | GemmFlag.ACCUMULATE)) else 2))]
-    if op in (Op.ALU, Op.SFU, Op.REDUCE):
-        r, c = inst.dim0, inst.dim1
-        ranges = [(inst.src0, r * c * (4 if (inst.flags & VecFlag.SRC0_FP32) else 2)), (inst.dst, (r if op == Op.REDUCE else r * c) * (4 if (inst.flags & VecFlag.OUT_FP32) else 2))]
-        if op == Op.ALU and AluOp(inst.subop) not in (AluOp.NEG, AluOp.ABS, AluOp.COPY, AluOp.CAST):
-            b = Bcast(inst.dim2)
-            s1n = r * c if b == Bcast.ELEM else (1 if b == Bcast.SCALAR else (r if b == Bcast.ROW else c))
-            ranges.append((inst.src1, s1n * (4 if (inst.flags & VecFlag.SRC1_FP32) else 2)))
-        return "COMP", ranges
+    """The engine an instruction uses ("DMA", "COMP", or "CTRL") and the SRAM it touches."""
+    if inst.op == Op.DMA:
+        return "DMA", _dma_sram_ranges(inst)
+    if inst.op == Op.GEMM:
+        return "COMP", _gemm_sram_ranges(inst)
+    if inst.op in (Op.ALU, Op.SFU, Op.REDUCE):
+        return "COMP", _vec_sram_ranges(inst)
     return "CTRL", []
 
 
-def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG) -> BankProof:
+def _bank_mask(ranges: list[tuple[int, int]], cfg: TileConfig) -> tuple[int, bool]:
+    """A bit mask of the SRAM banks that `ranges` touch, and whether all of them fit."""
+    sram_bytes = cfg.sram_kb * 1024
+    bank_bytes = cfg.sram_bank_bytes
+    mask = 0
+    in_bounds = True
+    for addr, size in ranges:
+        if size <= 0:
+            continue
+        if addr < 0 or addr + size > sram_bytes:
+            in_bounds = False
+            continue
+        first = addr // bank_bytes
+        last = min(cfg.sram_banks - 1, (addr + size - 1) // bank_bytes)
+        mask |= ((1 << (last - first + 1)) - 1) << first
+    return mask, in_bounds
+
+
+def verify_zero_bank_conflicts(
+    program: Sequence[Inst] | bytes, cfg: TileConfig = RTL_EXACT_CFG
+) -> BankProof:
     """Check a program statically for SRAM bank conflicts, OOB accesses, and a missing HALT.
 
     A conflict is a DMA and a compute instruction that may use the same SRAM bank between
     WAITs. Two DMAs are not checked against each other, and LOOP bodies are walked at
     most twice.
     """
-    insts = decode_program(program) if isinstance(program, (bytes, bytearray, memoryview)) else list(program)
+    if isinstance(program, (bytes, bytearray, memoryview)):
+        insts = decode_program(program)
+    else:
+        insts = list(program)
     if not insts:
         return BankProof(False, 0, 0, 0, 0, "Empty program (missing HALT)")
-    sram_bytes, bsz, nb = cfg.sram_kb * 1024, cfg.sram_bank_bytes, cfg.sram_banks
-    active_dma, active_comp, conflicts, oob, overlap, pc, steps = [0, 0, 0, 0], 0, 0, 0, 0, 0, 0
-    first_err, loop_rem, max_steps, halted = "", {}, max(1000, len(insts) * 20), False
+    sram_bytes = cfg.sram_kb * 1024
+    dma_banks = [0, 0, 0, 0]  # per DMA slot: banks a transfer may still be using
+    comp_banks = 0  # banks that compute may still be using
+    conflicts = oob = overlap = 0
+    first_err = ""
+    loop_left: dict[int, int] = {}  # LOOP pc -> passes left
+    max_steps = max(1000, len(insts) * 20)
+    pc = steps = 0
+    halted = False
     while 0 <= pc < len(insts) and steps < max_steps:
         steps += 1
         inst = insts[pc]
@@ -120,62 +237,68 @@ def verify_zero_bank_conflicts(program: Sequence[Inst] | bytes, cfg: TileConfig 
             break
         if inst.op == Op.LOOP:
             if not (0 <= inst.dst <= pc) or inst.dim0 < 1:
-                return BankProof(False, conflicts, oob, len(insts), overlap, f"Invalid LOOP at pc={pc}: target={inst.dst}, count={inst.dim0}")
-            rem = loop_rem.get(pc, min(inst.dim0, 2)) - 1
-            if rem > 0:
-                if pc not in loop_rem and len(loop_rem) >= 4:
-                    return BankProof(False, conflicts, oob, len(insts), overlap, f"LOOP nesting depth exceeds hardware limit of 4 at pc={pc}")
-                loop_rem[pc], pc = rem, inst.dst
+                detail = f"Invalid LOOP at pc={pc}: target={inst.dst}, count={inst.dim0}"
+                return BankProof(False, conflicts, oob, len(insts), overlap, detail)
+            left = loop_left.get(pc, min(inst.dim0, 2)) - 1
+            if left > 0:
+                if pc not in loop_left and len(loop_left) >= 4:
+                    detail = f"LOOP nesting depth exceeds hardware limit of 4 at pc={pc}"
+                    return BankProof(False, conflicts, oob, len(insts), overlap, detail)
+                loop_left[pc] = left
+                pc = inst.dst
             else:
-                loop_rem.pop(pc, None)
+                loop_left.pop(pc, None)
                 pc += 1
             continue
         if inst.op == Op.WAIT:
             if inst.flags & WaitFlag.WAIT_DMA:
-                mask = inst.slot or 0xF
-                active_dma = [0 if (mask & (1 << s)) else active_dma[s] for s in range(4)]
+                slots = inst.slot or 0xF
+                dma_banks = [0 if slots & (1 << s) else dma_banks[s] for s in range(4)]
             if inst.flags & WaitFlag.WAIT_COMP:
-                active_comp = 0
+                comp_banks = 0
             pc += 1
             continue
-        kind, ranges = _inst_sram_ranges(inst)
-        m, bad = 0, False
-        for a, sz in ranges:
-            if sz > 0:
-                if a < 0 or a + sz > sram_bytes:
-                    bad = True
-                else:
-                    b0, b1 = a // bsz, min(nb - 1, (a + sz - 1) // bsz)
-                    m |= ((1 << (b1 - b0 + 1)) - 1) << b0
-        if bad:
+        engine, ranges = _inst_sram_ranges(inst)
+        banks, in_bounds = _bank_mask(ranges, cfg)
+        if not in_bounds:
             oob += 1
-            first_err = first_err or f"SRAM OOB at pc={pc} ({inst.op.name}): {ranges} / {sram_bytes}"
-        if kind == "DMA":
-            if m & active_comp:
+            msg = f"SRAM OOB at pc={pc} ({inst.op.name}): {ranges} / {sram_bytes}"
+            first_err = first_err or msg
+        if engine == "DMA":
+            if banks & comp_banks:
                 conflicts += 1
-                first_err = first_err or f"DMA/COMP conflict pc={pc}: dma=0x{m:x} comp=0x{active_comp:x}"
-            elif m and active_comp:
+                msg = f"DMA/COMP conflict pc={pc}: dma=0x{banks:x} comp=0x{comp_banks:x}"
+                first_err = first_err or msg
+            elif banks and comp_banks:
                 overlap += 1
-            active_dma[inst.slot] |= m
-        elif kind == "COMP":
-            all_dma = active_dma[0] | active_dma[1] | active_dma[2] | active_dma[3]
-            if m & all_dma:
+            dma_banks[inst.slot] |= banks
+        elif engine == "COMP":
+            all_dma = dma_banks[0] | dma_banks[1] | dma_banks[2] | dma_banks[3]
+            if banks & all_dma:
                 conflicts += 1
-                first_err = first_err or f"COMP/DMA conflict pc={pc}: comp=0x{m:x} dma=0x{all_dma:x}"
-            elif m and all_dma:
+                msg = f"COMP/DMA conflict pc={pc}: comp=0x{banks:x} dma=0x{all_dma:x}"
+                first_err = first_err or msg
+            elif banks and all_dma:
                 overlap += 1
-            active_comp |= m
+            comp_banks |= banks
         pc += 1
-    if not halted:
-        first_err = first_err or (f"Verifier step limit ({max_steps}) reached without HALT" if steps >= max_steps else "Program terminated without HALT")
+    if not halted and not first_err:
+        if steps >= max_steps:
+            first_err = f"Verifier step limit ({max_steps}) reached without HALT"
+        else:
+            first_err = "Program terminated without HALT"
     ok = halted and conflicts == 0 and oob == 0
-    return BankProof(ok, conflicts, oob, len(insts), overlap, "0 bank conflicts verified" if ok else first_err)
+    detail = "0 bank conflicts verified" if ok else first_err
+    return BankProof(ok, conflicts, oob, len(insts), overlap, detail)
 
 
-# --- Pass 1: Quantize, Prune Dead Nodes & Validate ---
+# --- Pass 1: validate, prune dead nodes, quantize ---
+
 
 @dataclass
 class QuantizedGraph:
+    """Pass 1 output: the live nodes, with every linear weight quantized and packed."""
+
     name: str
     tensors: dict[str, TensorSpec]
     nodes: list[IRNode]
@@ -192,106 +315,135 @@ class QuantizedGraph:
     gather_bounds: list[tuple[str, int]]
 
 
-def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -> QuantizedGraph:
-    """Pass 1: validate graph, prune dead nodes, clone multi-format weights, and quantize/pack."""
+def _check_graph(graph: IRGraph) -> None:
+    """Raise ValueError if a node, output, or state write names an undefined tensor."""
     defined = set(graph.inputs) | set(graph.weights) | set(graph.consts) | set(graph.states)
     for nd in graph.nodes:
         if any(inp not in defined for inp in nd.inputs):
             raise ValueError(f"Node {nd.output!r} ({nd.op}) references undefined input")
         defined.add(nd.output)
-    if any(nm not in defined for nm in graph.outputs) or any(st not in graph.states or src not in defined for st, src in graph.state_updates.items()) or any(st not in graph.states or src not in defined or st in graph.state_updates for st, src, _, _ in graph.state_row_writes):
+    bad_output = any(nm not in defined for nm in graph.outputs)
+    bad_update = any(
+        st not in graph.states or src not in defined for st, src in graph.state_updates.items()
+    )
+    bad_row_write = any(
+        st not in graph.states or src not in defined or st in graph.state_updates
+        for st, src, _, _ in graph.state_row_writes
+    )
+    if bad_output or bad_update or bad_row_write:
         raise ValueError("Invalid graph outputs, state_updates, or state_row_writes")
 
-    # Dead-node pruning backward from outputs, state_updates & state_row_writes
-    live = set(graph.outputs) | set(graph.state_updates.values()) | {src for _, src, _, _ in graph.state_row_writes}
-    for nd in reversed(graph.nodes):
-        if nd.output in live:
-            live.update(nd.inputs)
-    active_nodes, after_map, last_nv = [], [-1] * (len(graph.nodes) + 1), -1
-    for orig_i, nd in enumerate(graph.nodes):
-        after_map[orig_i] = last_nv
+
+def _live_nodes(
+    graph: IRGraph, live: set[str]
+) -> tuple[list[IRNode], list[tuple[str, str, int, int]]]:
+    """The live nodes in order, and the state row writes with their position remapped.
+
+    write_state_row records how many nodes existed when it was called. That becomes the
+    index, among the live nodes, of the last non-view node made before the call, or -1.
+    """
+    nodes: list[IRNode] = []
+    last_compute: list[int] = []  # per graph node: the last live non-view node before it
+    last = -1
+    for nd in graph.nodes:
+        last_compute.append(last)
         if nd.output in live:
             if nd.op != "view":
-                last_nv = len(active_nodes)
-            active_nodes.append(nd)
-    after_map[len(graph.nodes)] = last_nv
-    mapped_row_writes = [(st, src, ax, after_map[min(max(ai, 0), len(graph.nodes))]) for st, src, ax, ai in graph.state_row_writes]
+                last = len(nodes)
+            nodes.append(nd)
+    last_compute.append(last)
+    row_writes = []
+    for state, src, axis, n_before in graph.state_row_writes:
+        i = min(max(n_before, 0), len(graph.nodes))
+        row_writes.append((state, src, axis, last_compute[i]))
+    return nodes, row_writes
 
-    overrides, tensors = dict(fmt_overrides or {}), dict(graph.tensors)
-    static_blobs, init_state_blobs, linear_fmts = {}, {}, {}
-    streamed_weights, gather_tables, gather_bounds = set(), set(), []
-    non_lin = {inp for nd in active_nodes for k, inp in enumerate(nd.inputs) if not (nd.op == "linear" and k == 1)}
+
+def pass_quantize(graph: IRGraph, fmt_overrides: dict[str, str] | None = None) -> QuantizedGraph:
+    """Pass 1: validate the graph, prune dead nodes, and quantize and pack the weights.
+
+    A weight gets one packed copy per format its linears use. The first copy keeps the
+    weight's name unless another op reads the weight directly.
+    """
+    _check_graph(graph)
+    live = live_tensors(graph)
+    nodes, row_writes = _live_nodes(graph, live)
+    overrides = dict(fmt_overrides or {})
+    tensors = dict(graph.tensors)
+    read_directly = {
+        inp for nd in nodes for k, inp in enumerate(nd.inputs) if not _is_linear_weight(nd, k)
+    }
     alias_of = {nm: nm for nm in tensors}
-    u32_sources: dict[str, set[str]] = {nm: {nm} for nm, sp in tensors.items() if sp.dtype == "u32" and sp.role in ("input", "const", "state")}
-    new_nodes, w_clones = [], {}
-
-    for nd in active_nodes:
+    static_blobs: dict[str, bytes] = {}
+    linear_fmts: dict[str, str] = {}
+    streamed: set[str] = set()
+    gather_tables: set[str] = set()
+    packed_names: dict[tuple[str, str], str] = {}  # (weight, fmt) -> name of the packed copy
+    new_nodes: list[IRNode] = []
+    for nd in nodes:
         if nd.op == "view":
             alias_of[nd.output] = alias_of[nd.inputs[0]]
-        if nd.op in ("view", "slice", "permute", "cat") and tensors[nd.output].dtype == "u32":
-            u32_sources[nd.output] = set().union(*(u32_sources.get(i, set()) for i in nd.inputs))
         if nd.op == "linear":
             x, w = nd.inputs
             if w not in graph.weights:
                 raise ValueError(f"linear weight {w!r} must be static")
-            ws = tensors[w]
-            fmt = overrides.get(nd.output) or overrides.get(w) or nd.attrs.get("fmt") or ws.fmt or "bf16"
-            if fmt in ("mx4", "mx8") and ws.shape[1] % GROUP_SIZE != 0:
+            spec = tensors[w]
+            fmt = linear_fmt(nd, spec, overrides)
+            if fmt in ("mx4", "mx8") and spec.shape[1] % GROUP_SIZE != 0:
                 fmt = "bf16"
-            if (w, fmt) in w_clones:
-                wn = w_clones[(w, fmt)]
-            else:
-                wn = w if (w not in streamed_weights and w not in non_lin) else f"{w}__q_{fmt}_{len(w_clones)}"
-                tensors[wn] = TensorSpec(wn, ws.shape, dtype="bf16", role="weight", fmt=fmt)
-                w_clones[(w, fmt)] = wn
-            streamed_weights.add(wn)
+            if (w, fmt) not in packed_names:
+                reuse = w not in streamed and w not in read_directly
+                name = w if reuse else f"{w}__q_{fmt}_{len(packed_names)}"
+                tensors[name] = TensorSpec(name, spec.shape, dtype="bf16", role="weight", fmt=fmt)
+                packed_names[(w, fmt)] = name
+            wq = packed_names[(w, fmt)]
+            streamed.add(wq)
             linear_fmts[nd.output] = fmt
-            static_blobs.setdefault(wn, pack_blocks(quantize(graph.weights[w], fmt)))
-            new_nodes.append(IRNode("linear", (x, wn), nd.output, {"fmt": fmt}))
-        elif nd.op == "gather":
-            tbl, idx = nd.inputs
-            gather_tables.add(tbl)
-            v_rows = tensors[tbl].shape[0]
-            idx_root = alias_of.get(idx, idx)
-            if idx_root in graph.consts and graph.consts[idx_root].size and (int(graph.consts[idx_root].min()) < 0 or int(graph.consts[idx_root].max()) >= v_rows):
-                raise IndexError(f"Constant gather indices {idx!r} OOB for table {tbl!r} (V={v_rows})")
-            for src_nm in sorted(u32_sources.get(idx, {idx_root})):
-                if src_nm in graph.inputs and (src_nm, v_rows) not in gather_bounds:
-                    gather_bounds.append((src_nm, v_rows))
-            new_nodes.append(nd)
-        else:
-            new_nodes.append(nd)
+            if wq not in static_blobs:
+                static_blobs[wq] = pack_blocks(quantize(graph.weights[w], fmt))
+            new_nodes.append(IRNode("linear", (x, wq), nd.output, {"fmt": fmt}))
+            continue
+        if nd.op == "gather":
+            table, idx = nd.inputs
+            gather_tables.add(table)
+            n_rows = tensors[table].shape[0]
+            const_idx = graph.consts.get(alias_of.get(idx, idx))
+            if const_idx is not None and const_idx.size:
+                if int(const_idx.min()) < 0 or int(const_idx.max()) >= n_rows:
+                    raise IndexError(
+                        f"Constant gather indices {idx!r} OOB for table {table!r} (V={n_rows})"
+                    )
+        new_nodes.append(nd)
 
     for w, arr in graph.weights.items():
-        if w in live and (w not in streamed_weights or w in non_lin):
+        if w in live and (w not in streamed or w in read_directly):
             static_blobs[w] = pack_array(arr, tensors[w].dtype)
     for c, arr in graph.consts.items():
         if c in live:
             static_blobs[c] = pack_array(arr, tensors[c].dtype)
-    for s, arr in graph.states.items():
-        init_state_blobs[s] = pack_array(arr, tensors[s].dtype)
+    init_state_blobs = {s: pack_array(arr, tensors[s].dtype) for s, arr in graph.states.items()}
     return QuantizedGraph(
-        graph.name,
-        tensors,
-        new_nodes,
-        list(graph.inputs),
-        list(graph.outputs),
-        list(graph.states),
-        dict(graph.state_updates),
-        mapped_row_writes,
-        static_blobs,
-        init_state_blobs,
-        linear_fmts,
-        streamed_weights,
-        gather_tables,
-        gather_bounds,
+        name=graph.name, tensors=tensors, nodes=new_nodes,
+        inputs=list(graph.inputs), outputs=list(graph.outputs), states=list(graph.states),
+        state_updates=dict(graph.state_updates), state_row_writes=row_writes,
+        static_blobs=static_blobs, init_state_blobs=init_state_blobs, linear_fmts=linear_fmts,
+        streamed_weights=streamed, gather_tables=gather_tables,
+        gather_bounds=gather_bounds(graph, nodes),
     )
 
 
-# --- Pass 2: Dynamic 8-Bank SRAM Allocator + Belady MIN Spilling ---
+# --- Pass 2: DRAM layout and SRAM allocation with Belady spilling ---
+
 
 @dataclass(frozen=True, slots=True)
 class MemOp:
+    """A data move that pass 2 schedules before or after a node.
+
+    kind is "load" or "store" (between SRAM and DRAM), "dram_copy" (DRAM to DRAM), or
+    "store_row" / "dram_copy_row": write one row of a state at the position that
+    CompiledGraph.set_pos picks. A row write repeats `outer` times, `outer_stride` apart.
+    """
+
     kind: str
     tensor: str
     sram_addr: int
@@ -305,6 +457,8 @@ class MemOp:
 
 @dataclass
 class AllocationPlan:
+    """Pass 2 output: DRAM addresses, and per node the moves and operand locations."""
+
     qgraph: QuantizedGraph
     cfg: TileConfig
     dram_base: int
@@ -317,7 +471,7 @@ class AllocationPlan:
     init_ops: list[MemOp]
     node_pre: list[list[MemOp]]
     node_post: list[list[MemOp]]
-    node_locs: list[dict[str, tuple[str, int]]]
+    node_locs: list[dict[str, Loc]]
     post_ops: list[MemOp]
     weight_banks: tuple[int, ...]
     gather_bank: int | None
@@ -329,24 +483,34 @@ class AllocationPlan:
 
 
 class _FreePool:
+    """First-fit allocator over free SRAM byte ranges, in 64-byte units."""
+
     def __init__(self, segments: list[tuple[int, int]]) -> None:
-        self.free, self.used, self.peak = sorted(segments), 0, 0
+        self.free = sorted(segments)
+        self.used = 0
+        self.peak = 0
 
     def alloc(self, size: int) -> int | None:
-        need = align(max(size, _ALIGN))
+        need = align(max(size, 64))
         for i, (lo, hi) in enumerate(self.free):
-            if hi - lo >= need:
-                self.free.pop(i) if hi - lo == need else self.free.__setitem__(i, (lo + need, hi))
-                self.used += need
-                self.peak = max(self.peak, self.used)
-                return lo
+            if hi - lo < need:
+                continue
+            if hi - lo == need:
+                self.free.pop(i)
+            else:
+                self.free[i] = (lo + need, hi)
+            self.used += need
+            self.peak = max(self.peak, self.used)
+            return lo
         return None
 
     def release(self, addr: int, size: int) -> None:
-        need = align(max(size, _ALIGN))
-        lo, hi, self.used = addr, addr + need, self.used - need
+        need = align(max(size, 64))
+        lo, hi = addr, addr + need
+        self.used -= need
         idx = next((i for i, (a, _) in enumerate(self.free) if a >= lo), len(self.free))
         self.free.insert(idx, (lo, hi))
+        # Merge with the free ranges on either side.
         if idx > 0 and self.free[idx - 1][1] == lo:
             self.free[idx - 1] = (self.free[idx - 1][0], hi)
             self.free.pop(idx)
@@ -356,184 +520,375 @@ class _FreePool:
             self.free.pop(idx + 1)
 
 
-def pass_allocate_sram(qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: int = 0) -> AllocationPlan:
-    """Pass 2: bank partitioning, DRAM layout, view aliasing, and Belady MIN SRAM allocation."""
-    if dram_base < 0 or dram_base % _ALIGN != 0:
-        raise ValueError(f"dram_base must be non-negative {_ALIGN}B-aligned, got {dram_base}")
-    bsz, nb = cfg.sram_bank_bytes, cfg.sram_banks
-    w_banks: tuple[int, ...] = (4, 5) if qgraph.streamed_weights else ()
-    g_bank: int | None = 3 if qgraph.gather_tables else None
-    avail = [b for b in range(nb) if b not in set(w_banks) and b != g_bank]
-    if len(avail) < 2:
-        raise RuntimeError(f"Need >= 2 free SRAM banks, got {avail}")
-    scratch_bank, act_runs = avail[-1], []
-    for b in sorted(avail[:-1]):
-        lo, hi = b * bsz, (b + 1) * bsz
-        if act_runs and act_runs[-1][1] == lo:
-            act_runs[-1] = (act_runs[-1][0], hi)
+def _partition_banks(
+    qgraph: QuantizedGraph, cfg: TileConfig
+) -> tuple[tuple[int, ...], int | None, int, list[tuple[int, int]]]:
+    """Split the SRAM banks into weight ping-pong (4, 5), gather indices (3), scratch, and
+    activations. Returns those, with the activations as merged byte ranges."""
+    weight_banks: tuple[int, ...] = (4, 5) if qgraph.streamed_weights else ()
+    gather_bank = 3 if qgraph.gather_tables else None
+    free = [b for b in range(cfg.sram_banks) if b not in weight_banks and b != gather_bank]
+    if len(free) < 2:
+        raise RuntimeError(f"Need >= 2 free SRAM banks, got {free}")
+    bank_bytes = cfg.sram_bank_bytes
+    act_ranges: list[tuple[int, int]] = []
+    for b in sorted(free[:-1]):
+        lo, hi = b * bank_bytes, (b + 1) * bank_bytes
+        if act_ranges and act_ranges[-1][1] == lo:
+            act_ranges[-1] = (act_ranges[-1][0], hi)
         else:
-            act_runs.append((lo, hi))
-    max_res = max(hi - lo for lo, hi in act_runs) // 2
+            act_ranges.append((lo, hi))
+    return weight_banks, gather_bank, free[-1], act_ranges
 
-    alias_of = {nm: nm for nm in qgraph.tensors}
-    for nd in qgraph.nodes:
-        if nd.op == "view":
-            alias_of[nd.output] = alias_of[nd.inputs[0]]
 
-    dram_addrs, cursor = {}, dram_base
+def _use_steps(
+    qgraph: QuantizedGraph, alias_of: dict[str, str]
+) -> tuple[dict[str, list[int]], dict[int, list[tuple[str, str, int]]]]:
+    """When each tensor is read, and which state row writes run after which node.
 
-    def alloc_dram(nb_: int) -> int:
-        nonlocal cursor
-        a, cursor = cursor, cursor + align(max(nb_, _ALIGN))
-        return a
-
-    for nm, blob in qgraph.static_blobs.items():
-        dram_addrs[nm] = alloc_dram(len(blob))
-    static_end = cursor
-    for nm, blob in qgraph.init_state_blobs.items():
-        dram_addrs[nm] = alloc_dram(len(blob))
-    state_end = cursor
-    for nm in qgraph.inputs:
-        dram_addrs[nm] = alloc_dram(qgraph.tensors[nm].nbytes)
-
-    n_nodes, uses, def_step = len(qgraph.nodes), {}, {}
-    for i, nd in enumerate(qgraph.nodes):
-        if nd.op != "view":
-            def_step[nd.output] = i
-            for k, inp in enumerate(nd.inputs):
-                if not (nd.op == "linear" and k == 1):
-                    uses.setdefault(alias_of[inp], []).append(i)
-    row_triggers: dict[int, list[tuple[str, str, int]]] = {}
-    for st, src, ax, mapped_after in qgraph.state_row_writes:
-        sroot = alias_of[src]
-        trig = max(def_step.get(sroot, -1), mapped_after)
-        row_triggers.setdefault(trig, []).append((st, sroot, ax))
-        uses.setdefault(sroot, []).append(max(trig, 0))
-    for nm in (*qgraph.outputs, *qgraph.state_updates.values()):
-        uses.setdefault(alias_of[nm], []).append(n_nodes)
-
-    def next_use(root: str, step: int) -> int:
-        return next((u for u in uses.get(root, ()) if u >= step), n_nodes + 10)
-
-    def ensure_dram(root: str) -> int:
-        return dram_addrs.setdefault(root, alloc_dram(qgraph.tensors[root].nbytes)) if root not in dram_addrs else dram_addrs[root]
-
-    pool, resident = _FreePool(act_runs), {}
-    init_ops: list[MemOp] = []
-    node_pre: list[list[MemOp]] = [[] for _ in range(n_nodes)]
-    node_post: list[list[MemOp]] = [[] for _ in range(n_nodes)]
-    node_locs: list[dict[str, tuple[str, int]]] = [{} for _ in range(n_nodes)]
-    num_spills = num_reloads = spill_bytes = 0
-
-    def emit_row_writes(trig: int, dst_ops: list[MemOp]) -> None:
-        for st, sroot, ax in row_triggers.get(trig, ()):
-            sp = qgraph.tensors[st]
-            outer, dim, inner = int(math.prod(sp.shape[:ax])), sp.shape[ax], int(math.prod(sp.shape[ax + 1 :]))
-            row_b, st_da = inner * sp.elem_bytes, dram_addrs[st]
-            if st in resident:
-                pool.release(*resident.pop(st)[:2])
-            if sroot in resident:
-                dst_ops.append(MemOp("store_row", st, resident[sroot][0], st_da, row_b, 0, outer, dim * row_b, dim))
-            else:
-                dst_ops.append(MemOp("dram_copy_row", st, 0, st_da, row_b, ensure_dram(sroot), outer, dim * row_b, dim))
-
-    emit_row_writes(-1, init_ops)
-
-    def alloc_belady(size: int, step: int, pinned: set[str], pre: list[MemOp]) -> int | None:
-        nonlocal num_spills, spill_bytes
-        while (addr := pool.alloc(size)) is None:
-            cands = [r for r in resident if r not in pinned]
-            if not cands:
-                return None
-            victim = max(cands, key=lambda r: next_use(r, step))
-            v_addr, v_sz, v_dirty = resident.pop(victim)
-            if v_dirty and next_use(victim, step) <= n_nodes:
-                pre.append(MemOp("store", victim, v_addr, ensure_dram(victim), v_sz))
-                num_spills += 1
-                spill_bytes += v_sz
-            pool.release(v_addr, v_sz)
-        return addr
-
+    uses[root] lists node indices in the order found, not sorted. len(nodes) means read
+    after the last node, by an output or a state update. A row write runs after the
+    later of its source's node and its place in the graph (-1: before the first node).
+    """
+    n_nodes = len(qgraph.nodes)
+    uses: dict[str, list[int]] = {}
+    defined_at: dict[str, int] = {}
     for i, nd in enumerate(qgraph.nodes):
         if nd.op == "view":
             continue
-        pre, locs, pinned = node_pre[i], {}, set()
-        for r in [r for r in resident if next_use(r, i) > n_nodes]:
-            pool.release(*resident.pop(r)[:2])
+        defined_at[nd.output] = i
         for k, inp in enumerate(nd.inputs):
-            root, sz = alias_of[inp], qgraph.tensors[alias_of[inp]].nbytes
-            if (nd.op == "linear" and k == 1) or nd.op == "gather":
-                if root in resident and resident[root][2]:
-                    ra, rs, _ = resident[root]
-                    pre.append(MemOp("store", root, ra, ensure_dram(root), rs))
-                    resident[root] = (ra, rs, False)
-                locs[inp] = ("dram", ensure_dram(root))
+            if not _is_linear_weight(nd, k):
+                uses.setdefault(alias_of[inp], []).append(i)
+    row_triggers: dict[int, list[tuple[str, str, int]]] = {}
+    for state, src, axis, after in qgraph.state_row_writes:
+        root = alias_of[src]
+        trigger = max(defined_at.get(root, -1), after)
+        row_triggers.setdefault(trigger, []).append((state, root, axis))
+        uses.setdefault(root, []).append(max(trigger, 0))
+    for nm in (*qgraph.outputs, *qgraph.state_updates.values()):
+        uses.setdefault(alias_of[nm], []).append(n_nodes)
+    return uses, row_triggers
+
+
+class _Allocator:
+    """Pass 2 bookkeeping: a DRAM bump allocator, and which tensors are in SRAM.
+
+    Views share their source's storage, so everything is tracked by root name.
+    """
+
+    def __init__(self, qgraph: QuantizedGraph, act_ranges: list[tuple[int, int]], dram_base: int):
+        self.qg = qgraph
+        self.alias_of = {nm: nm for nm in qgraph.tensors}
+        for nd in qgraph.nodes:
+            if nd.op == "view":
+                self.alias_of[nd.output] = self.alias_of[nd.inputs[0]]
+        self.dram_addrs: dict[str, int] = {}
+        self.dram_end = dram_base
+        self.pool = _FreePool(act_ranges)
+        # Bigger tensors never enter SRAM; compute reaches them through the scratch bank.
+        self.max_resident = max(hi - lo for lo, hi in act_ranges) // 2
+        self.resident: dict[str, tuple[int, int, bool]] = {}  # root -> (addr, size, dirty)
+        self.uses, self.row_triggers = _use_steps(qgraph, self.alias_of)
+        self.num_spills = 0
+        self.num_reloads = 0
+        self.spill_bytes = 0
+
+    def alloc_dram(self, nbytes: int) -> int:
+        addr = self.dram_end
+        self.dram_end += align(max(nbytes, 64))
+        return addr
+
+    def dram_addr(self, root: str) -> int:
+        """The DRAM home of `root`, allocated on first request."""
+        if root not in self.dram_addrs:
+            self.dram_addrs[root] = self.alloc_dram(self.qg.tensors[root].nbytes)
+        return self.dram_addrs[root]
+
+    def next_use(self, root: str, step: int) -> int:
+        """The first recorded use of `root` at or after `step`, or a step past the end."""
+        return next((u for u in self.uses.get(root, ()) if u >= step), len(self.qg.nodes) + 10)
+
+    def free(self, root: str) -> None:
+        addr, size, _ = self.resident.pop(root)
+        self.pool.release(addr, size)
+
+    def clean(self, root: str, dram_addr: int, ops: list[MemOp]) -> None:
+        """If `root` is in SRAM with changes DRAM lacks, store it to `dram_addr`."""
+        if root in self.resident and self.resident[root][2]:
+            addr, size, _ = self.resident[root]
+            ops.append(MemOp("store", root, addr, dram_addr, size))
+            self.resident[root] = (addr, size, False)
+
+    def alloc_sram(self, size: int, step: int, pinned: set[str], ops: list[MemOp]) -> int | None:
+        """Find `size` bytes of SRAM, evicting the tensors whose next use is furthest away.
+
+        An evicted tensor that is dirty and still needed is stored to DRAM first. Returns
+        None if evicting every tensor not in `pinned` still leaves too little room.
+        """
+        while (addr := self.pool.alloc(size)) is None:
+            candidates = [r for r in self.resident if r not in pinned]
+            if not candidates:
+                return None
+            victim = max(candidates, key=lambda r: self.next_use(r, step))
+            v_addr, v_size, v_dirty = self.resident.pop(victim)
+            if v_dirty and self.next_use(victim, step) <= len(self.qg.nodes):
+                ops.append(MemOp("store", victim, v_addr, self.dram_addr(victim), v_size))
+                self.num_spills += 1
+                self.spill_bytes += v_size
+            self.pool.release(v_addr, v_size)
+        return addr
+
+    def place_node(self, i: int, nd: IRNode, pre: list[MemOp]) -> dict[str, Loc]:
+        """Choose SRAM or DRAM for the inputs and output of node i. Moves go into `pre`."""
+        for root in [r for r in self.resident if self.next_use(r, i) > len(self.qg.nodes)]:
+            self.free(root)
+        locs: dict[str, Loc] = {}
+        pinned: set[str] = set()
+        for k, inp in enumerate(nd.inputs):
+            root = self.alias_of[inp]
+            size = self.qg.tensors[root].nbytes
+            if _is_linear_weight(nd, k) or nd.op == "gather":
+                # DMA reads these from DRAM, so DRAM must hold the latest values.
+                addr = self.dram_addr(root)
+                self.clean(root, addr, pre)
+                locs[inp] = ("dram", addr)
                 continue
             pinned.add(root)
-            if root in resident:
-                locs[inp] = ("sram", resident[root][0])
-            elif sz <= max_res and (addr := alloc_belady(sz, i, pinned, pre)) is not None:
-                pre.append(MemOp("load", root, addr, ensure_dram(root), sz))
-                resident[root] = (addr, sz, False)
-                if root not in qgraph.inputs and root not in qgraph.static_blobs and root not in qgraph.init_state_blobs:
-                    num_reloads += 1
-                locs[inp] = ("sram", addr)
-            else:
-                locs[inp] = ("dram", ensure_dram(root))
-        out, osz = nd.output, qgraph.tensors[nd.output].nbytes
-        if osz <= max_res and (addr := alloc_belady(osz, i, pinned, pre)) is not None:
-            resident[out] = (addr, osz, True)
+            if root in self.resident:
+                locs[inp] = ("sram", self.resident[root][0])
+                continue
+            addr = self.alloc_sram(size, i, pinned, pre) if size <= self.max_resident else None
+            if addr is None:
+                locs[inp] = ("dram", self.dram_addr(root))
+                continue
+            pre.append(MemOp("load", root, addr, self.dram_addr(root), size))
+            self.resident[root] = (addr, size, False)
+            qg = self.qg
+            from_home = root in qg.inputs or root in qg.static_blobs or root in qg.init_state_blobs
+            if not from_home:
+                self.num_reloads += 1  # it was spilled earlier
+            locs[inp] = ("sram", addr)
+        out = nd.output
+        size = self.qg.tensors[out].nbytes
+        addr = self.alloc_sram(size, i, pinned, pre) if size <= self.max_resident else None
+        if addr is None:
+            locs[out] = ("dram", self.dram_addr(out))
+        else:
+            self.resident[out] = (addr, size, True)
             locs[out] = ("sram", addr)
-        else:
-            locs[out] = ("dram", ensure_dram(out))
-        node_locs[i] = locs
-        if i in row_triggers:
-            emit_row_writes(i, node_post[i])
+        return locs
 
-    post_ops, output_addrs, mutated = [], {}, set(qgraph.state_updates)
-    for out in qgraph.outputs:
-        root, sz = alias_of[out], qgraph.tensors[alias_of[out]].nbytes
-        if root in mutated:
-            da = alloc_dram(sz)
-            output_addrs[out] = da
-            post_ops.append(MemOp("store", out, resident[root][0], da, sz) if root in resident else MemOp("dram_copy", out, 0, da, sz, dram_addrs[root]))
-        else:
-            da = ensure_dram(root)
-            output_addrs[out] = da
-            if root in resident and resident[root][2]:
-                ra, rs, _ = resident[root]
-                post_ops.append(MemOp("store", root, ra, da, rs))
-                resident[root] = (ra, rs, False)
-    # Stage DRAM-resident mutated states before writebacks to eliminate WAR hazards (e.g. state swaps)
-    staged: dict[str, int] = {}
-    for st, src in qgraph.state_updates.items():
-        root = alias_of[src]
-        if root in mutated and root not in resident and dram_addrs.get(root) != dram_addrs[st] and root not in staged:
-            sz = qgraph.tensors[root].nbytes
-            tmp_da = alloc_dram(sz)
-            post_ops.append(MemOp("dram_copy", root, 0, tmp_da, sz, dram_addrs[root]))
-            staged[root] = tmp_da
-    for st, src in qgraph.state_updates.items():
-        root, st_da, sz = alias_of[src], dram_addrs[st], qgraph.tensors[st].nbytes
-        if root in resident:
-            post_ops.append(MemOp("store", st, resident[root][0], st_da, sz))
-        else:
-            src_da = staged.get(root, dram_addrs[root])
-            if src_da != st_da:
-                post_ops.append(MemOp("dram_copy", st, 0, st_da, sz, src_da))
-    return AllocationPlan(qgraph, cfg, dram_base, static_end, state_end, cursor, dram_addrs, output_addrs, alias_of, init_ops, node_pre, node_post, node_locs, post_ops, w_banks, g_bank, scratch_bank, num_spills, num_reloads, spill_bytes, pool.peak)
+    def row_writes(self, trigger: int, ops: list[MemOp]) -> None:
+        """Add the state row writes that run after node `trigger` (-1: before any node)."""
+        for state, src_root, axis in self.row_triggers.get(trigger, ()):
+            spec = self.qg.tensors[state]
+            outer = int(math.prod(spec.shape[:axis]))
+            dim = spec.shape[axis]
+            row_size = int(math.prod(spec.shape[axis + 1 :])) * spec.elem_bytes
+            state_addr = self.dram_addrs[state]
+            if state in self.resident:
+                self.free(state)
+            if src_root in self.resident:
+                kind, sram_addr, src_dram = "store_row", self.resident[src_root][0], 0
+            else:
+                kind, sram_addr, src_dram = "dram_copy_row", 0, self.dram_addr(src_root)
+            ops.append(MemOp(
+                kind, state, sram_addr, state_addr, row_size, src_dram,
+                outer=outer, outer_stride=dim * row_size, max_pos=dim,
+            ))
+
+    def final_ops(self) -> tuple[list[MemOp], dict[str, int]]:
+        """Moves after the last node: outputs to DRAM, then state updates to their homes.
+
+        Returns the moves and each output's DRAM address.
+        """
+        qg = self.qg
+        ops: list[MemOp] = []
+        output_addrs: dict[str, int] = {}
+        updated = set(qg.state_updates)
+        for out in qg.outputs:
+            root = self.alias_of[out]
+            size = qg.tensors[root].nbytes
+            if root not in updated:
+                addr = self.dram_addr(root)
+                output_addrs[out] = addr
+                self.clean(root, addr, ops)
+                continue
+            # The output is a state that gets overwritten below, so copy it out first.
+            addr = self.alloc_dram(size)
+            output_addrs[out] = addr
+            if root in self.resident:
+                ops.append(MemOp("store", out, self.resident[root][0], addr, size))
+            else:
+                ops.append(MemOp("dram_copy", out, 0, addr, size, self.dram_addrs[root]))
+        # Copy DRAM-only update sources aside first, so that writing one state cannot
+        # clobber the source of another (for example two states that swap).
+        staged: dict[str, int] = {}
+        for state, src in qg.state_updates.items():
+            root = self.alias_of[src]
+            if root not in updated or root in self.resident or root in staged:
+                continue
+            if self.dram_addrs.get(root) != self.dram_addrs[state]:
+                size = qg.tensors[root].nbytes
+                tmp = self.alloc_dram(size)
+                ops.append(MemOp("dram_copy", root, 0, tmp, size, self.dram_addrs[root]))
+                staged[root] = tmp
+        for state, src in qg.state_updates.items():
+            root = self.alias_of[src]
+            state_addr = self.dram_addrs[state]
+            size = qg.tensors[state].nbytes
+            if root in self.resident:
+                ops.append(MemOp("store", state, self.resident[root][0], state_addr, size))
+                continue
+            src_addr = staged.get(root, self.dram_addrs[root])
+            if src_addr != state_addr:
+                ops.append(MemOp("dram_copy", state, 0, state_addr, size, src_addr))
+        return ops, output_addrs
 
 
-# --- Pass 3: Lowering to 8-Opcode Velta ISA ---
+def pass_allocate_sram(
+    qgraph: QuantizedGraph, cfg: TileConfig, *, dram_base: int = 0
+) -> AllocationPlan:
+    """Pass 2: partition the banks, lay out DRAM, and place tensors in SRAM.
+
+    DRAM holds weights and consts, then states, then inputs, then other tensors as
+    they first need a DRAM home.
+    """
+    if dram_base < 0 or dram_base % 64 != 0:
+        raise ValueError(f"dram_base must be non-negative 64B-aligned, got {dram_base}")
+    weight_banks, gather_bank, scratch_bank, act_ranges = _partition_banks(qgraph, cfg)
+    al = _Allocator(qgraph, act_ranges, dram_base)
+    for nm, blob in qgraph.static_blobs.items():
+        al.dram_addrs[nm] = al.alloc_dram(len(blob))
+    static_end = al.dram_end
+    for nm, blob in qgraph.init_state_blobs.items():
+        al.dram_addrs[nm] = al.alloc_dram(len(blob))
+    state_end = al.dram_end
+    for nm in qgraph.inputs:
+        al.dram_addrs[nm] = al.alloc_dram(qgraph.tensors[nm].nbytes)
+
+    n_nodes = len(qgraph.nodes)
+    init_ops: list[MemOp] = []
+    node_pre: list[list[MemOp]] = [[] for _ in range(n_nodes)]
+    node_post: list[list[MemOp]] = [[] for _ in range(n_nodes)]
+    node_locs: list[dict[str, Loc]] = [{} for _ in range(n_nodes)]
+    al.row_writes(-1, init_ops)
+    for i, nd in enumerate(qgraph.nodes):
+        if nd.op != "view":
+            node_locs[i] = al.place_node(i, nd, node_pre[i])
+            al.row_writes(i, node_post[i])
+    post_ops, output_addrs = al.final_ops()
+    return AllocationPlan(
+        qgraph=qgraph, cfg=cfg,
+        dram_base=dram_base, static_end=static_end, state_end=state_end, dram_used=al.dram_end,
+        dram_addrs=al.dram_addrs, output_addrs=output_addrs, alias_of=al.alias_of,
+        init_ops=init_ops, node_pre=node_pre, node_post=node_post, node_locs=node_locs,
+        post_ops=post_ops,
+        weight_banks=weight_banks, gather_bank=gather_bank, scratch_bank=scratch_bank,
+        num_spills=al.num_spills, num_reloads=al.num_reloads, spill_bytes=al.spill_bytes,
+        peak_sram_bytes=al.pool.peak,
+    )
+
+
+# --- Pass 3: lowering to instructions ---
+
+
+def _flat_chunks(n: int) -> Iterator[tuple[int, int, int]]:
+    """Split n contiguous elements into (offset, rows, cols) pieces for vector instructions."""
+    off = 0
+    while off < n:
+        left = n - off
+        if left <= _DIM_MAX:
+            rows, cols = 1, left
+        else:
+            rows, cols = min(_ROWS_MAX, left // _DIM_MAX), _DIM_MAX
+        yield off, rows, cols
+        off += rows * cols
+
+
+def _tiles(total: int, tile: int) -> list[tuple[int, int]]:
+    """(start, size) pairs that cover range(total) in steps of `tile`."""
+    return [(start, min(tile, total - start)) for start in range(0, total, tile)]
+
+
+def _dot(index: Sequence[int], strides: Sequence[int]) -> int:
+    return sum(i * s for i, s in zip(index, strides))
+
+
+def _bcast_strides(dims: Sequence[int], unit: int = 1) -> list[int]:
+    """Row-major strides of `dims` in units of `unit` elements, 0 for size-1 dims."""
+    strides = []
+    acc = unit
+    for d in reversed(dims):
+        strides.append(0 if d == 1 else acc)
+        acc *= d
+    return strides[::-1]
+
+
+def _merge_broadcast_dims(
+    out_shape: tuple[int, ...], x_shape: tuple[int, ...], y_shape: tuple[int, ...]
+) -> tuple[list[int], list[int], list[int]]:
+    """Drop size-1 output dims and merge neighbors that broadcast the same way.
+
+    Returns equal-length dims for out, x, and y. Each x or y dim equals the out dim or 1.
+    """
+    ndim = len(out_shape)
+    x_pad = (1,) * (ndim - len(x_shape)) + x_shape
+    y_pad = (1,) * (ndim - len(y_shape)) + y_shape
+    m_out: list[int] = []
+    m_x: list[int] = []
+    m_y: list[int] = []
+    for do, dx, dy in zip(out_shape, x_pad, y_pad):
+        if do == 1:
+            continue
+        if m_out and (m_x[-1] > 1, m_y[-1] > 1) == (dx > 1, dy > 1):
+            m_out[-1] *= do
+            m_x[-1] *= dx
+            m_y[-1] *= dy
+        else:
+            m_out.append(do)
+            m_x.append(dx)
+            m_y.append(dy)
+    if not m_out:
+        return [1], [1], [1]
+    return m_out, m_x, m_y
+
+
+def _bcast_of(rows: int, cols: int, out_rows: int, out_cols: int) -> Bcast:
+    """How a [rows, cols] operand broadcasts over [out_rows, out_cols]."""
+    if rows == out_rows and cols == out_cols:
+        return Bcast.ELEM
+    if rows == out_rows and cols == 1:
+        return Bcast.ROW
+    if rows == 1 and cols == out_cols:
+        return Bcast.COL
+    return Bcast.SCALAR
+
 
 class _Lowerer:
+    """Pass 3: emit the instructions for an AllocationPlan.
+
+    Compute reads and writes SRAM only. Operands in DRAM go through the scratch bank,
+    which holds three buffers: a (first quarter), b (second quarter), and c (second half).
+    A WAIT is emitted only when a DMA or compute it must wait for is in flight.
+    """
+
     def __init__(self, plan: AllocationPlan) -> None:
-        self.plan, self.qg, self.cfg, self.bsz = plan, plan.qgraph, plan.cfg, plan.cfg.sram_bank_bytes
-        self.scr, self.scr_q, self.scr_h = plan.scratch_bank * self.bsz, self.bsz // 4, self.bsz // 2
-        self.scr_a, self.scr_b, self.scr_c = self.scr, self.scr + self.scr_q, self.scr + self.scr_h
+        self.plan = plan
+        self.qg = plan.qgraph
+        self.bsz = plan.cfg.sram_bank_bytes
+        self.scr = plan.scratch_bank * self.bsz
+        self.scr_q = self.bsz // 4
+        self.scr_h = self.bsz // 2
+        self.scr_a = self.scr
+        self.scr_b = self.scr + self.scr_q
+        self.scr_c = self.scr + self.scr_h
         self.insts: list[Inst] = []
+        # (inst index, base DRAM address, bytes per position, max position) for set_pos.
         self.pos_patches: list[tuple[int, int, int, int]] = []
-        self._dma_mask, self._comp = 0, False
+        self._dma_mask = 0  # DMA slots with a transfer in flight
+        self._comp = False  # whether compute is in flight
 
     def emit_dma(self, inst: Inst) -> None:
         self.insts.append(inst)
@@ -544,9 +899,10 @@ class _Lowerer:
         self._comp = True
 
     def sync_dma(self, slot_mask: int = 0) -> None:
-        if self._dma_mask & (slot_mask or 0xF):
+        mask = slot_mask or 0xF
+        if self._dma_mask & mask:
             self.insts.append(wait_dma(slot_mask))
-            self._dma_mask &= ~(slot_mask or 0xF)
+            self._dma_mask &= ~mask
 
     def sync_comp(self) -> None:
         if self._comp:
@@ -562,503 +918,735 @@ class _Lowerer:
         elif self._comp:
             self.sync_comp()
 
+    def _dma_wait(self, inst: Inst) -> None:
+        """Emit a DMA on slot 0 and wait for it."""
+        self.emit_dma(inst)
+        self.sync_dma(1)
+
     def _run_mem_op(self, op: MemOp) -> None:
         if op.kind in ("load", "store"):
             self.sync_comp()
-            self.emit_dma((dma_load if op.kind == "load" else dma_store)(op.sram_addr, op.dram_addr, op.size, slot=0))
-            self.sync_dma(1)
+            move = dma_load if op.kind == "load" else dma_store
+            self._dma_wait(move(op.sram_addr, op.dram_addr, op.size, slot=0))
         elif op.kind == "dram_copy":
             for off in range(0, op.size, self.bsz):
-                c = min(self.bsz, op.size - off)
+                n = min(self.bsz, op.size - off)
                 self.sync_all()
-                self.emit_dma(dma_load(self.scr, op.src_dram + off, c, slot=0))
-                self.sync_dma(1)
-                self.emit_dma(dma_store(self.scr, op.dram_addr + off, c, slot=0))
-                self.sync_dma(1)
+                self._dma_wait(dma_load(self.scr, op.src_dram + off, n, slot=0))
+                self._dma_wait(dma_store(self.scr, op.dram_addr + off, n, slot=0))
         elif op.kind == "store_row":
             self.sync_comp()
             for o in range(op.outer):
-                da = op.dram_addr + o * op.outer_stride
-                self.pos_patches.append((len(self.insts), da, op.size, op.max_pos))
-                self.emit_dma(dma_store(op.sram_addr + o * op.size, da, op.size, slot=0))
-                self.sync_dma(1)
+                dram_addr = op.dram_addr + o * op.outer_stride
+                self.pos_patches.append((len(self.insts), dram_addr, op.size, op.max_pos))
+                self._dma_wait(dma_store(op.sram_addr + o * op.size, dram_addr, op.size, slot=0))
         elif op.kind == "dram_copy_row":
             for o in range(op.outer):
                 for off in range(0, op.size, self.bsz):
-                    c = min(self.bsz, op.size - off)
+                    n = min(self.bsz, op.size - off)
                     self.sync_all()
-                    self.emit_dma(dma_load(self.scr, op.src_dram + o * op.size + off, c, slot=0))
-                    self.sync_dma(1)
-                    da = op.dram_addr + o * op.outer_stride + off
-                    self.pos_patches.append((len(self.insts), da, op.size, op.max_pos))
-                    self.emit_dma(dma_store(self.scr, da, c, slot=0))
-                    self.sync_dma(1)
+                    self._dma_wait(dma_load(self.scr, op.src_dram + o * op.size + off, n, slot=0))
+                    dram_addr = op.dram_addr + o * op.outer_stride + off
+                    self.pos_patches.append((len(self.insts), dram_addr, op.size, op.max_pos))
+                    self._dma_wait(dma_store(self.scr, dram_addr, n, slot=0))
 
-    def _to_sram(self, loc: tuple[str, int], off: int, nb: int, dst: int) -> int:
+    def _to_sram(self, loc: Loc, off: int, nbytes: int, staging: int) -> int:
+        """The SRAM address of `nbytes` at loc + off, loading them into `staging` if in DRAM."""
         if loc[0] == "sram":
             return loc[1] + off
         self.sync_comp()
-        self.emit_dma(dma_load(dst, loc[1] + off, nb, slot=0))
-        self.sync_dma(1)
-        return dst
+        self._dma_wait(dma_load(staging, loc[1] + off, nbytes, slot=0))
+        return staging
 
-    def _from_sram(self, loc: tuple[str, int], off: int, nb: int, src: int, wide32: bool = False) -> None:
+    def _from_sram(self, loc: Loc, off: int, nbytes: int, src: int, wide32: bool = False) -> None:
+        """Move `nbytes` from SRAM address `src` to loc + off."""
         if loc[0] == "sram":
             if loc[1] + off != src:
-                self._copy_elems_sram(loc[1] + off, src, nb // (4 if wide32 else 2), wide32)
+                self._copy_elems_sram(loc[1] + off, src, nbytes // (4 if wide32 else 2), wide32)
             return
         self.sync_comp()
-        self.emit_dma(dma_store(src, loc[1] + off, nb, slot=0))
-        self.sync_dma(1)
+        self._dma_wait(dma_store(src, loc[1] + off, nbytes, slot=0))
 
-    def _emit_flat(self, fn: Any, dst: int, src0: int, n: int, eb_in: int, eb_out: int) -> None:
-        off = 0
-        while off < n:
-            rem = n - off
-            c = rem if rem <= 4095 else 4095
-            r = 1 if rem <= 4095 else min(65535, rem // c)
-            fn(dst + off * eb_out, src0 + off * eb_in, r, c)
-            off += r * c
+    def _emit_flat(
+        self, make: Callable[[int, int, int, int], Inst], dst: int, src: int, n: int,
+        src_bytes: int, dst_bytes: int,
+    ) -> None:
+        """Apply a one-input vector op to n contiguous elements. make(dst, src, rows, cols)."""
+        for off, rows, cols in _flat_chunks(n):
+            self.emit_comp(make(dst + off * dst_bytes, src + off * src_bytes, rows, cols))
 
     def _copy_elems_sram(self, dst: int, src: int, n: int, wide32: bool) -> None:
-        if dst != src and n > 0:
-            eb, fl = (4, int(VecFlag.SRC0_FP32 | VecFlag.OUT_FP32)) if wide32 else (2, 0)
-            self._emit_flat(lambda d, s, r, c: self.emit_comp(alu(AluOp.COPY, d, s, 0, r, c, Bcast.ELEM, fl)), dst, src, n, eb, eb)
+        """Copy n elements (fp32 if wide32, else bf16) within SRAM."""
+        if dst == src or n <= 0:
+            return
+        eb = 4 if wide32 else 2
+        flags = vec_flags(src0_fp32=wide32, out_fp32=wide32)
+        for off, rows, cols in _flat_chunks(n):
+            d = dst + off * eb
+            s = src + off * eb
+            self.emit_comp(alu(AluOp.COPY, d, s, 0, rows, cols, Bcast.ELEM, flags))
 
-    def _cast_sram(self, dst: int, src: int, n: int, sf: bool, df: bool) -> None:
-        fl = int((VecFlag.SRC0_FP32 if sf else 0) | (VecFlag.OUT_FP32 if df else 0))
-        self._emit_flat(lambda d, s, r, c: self.emit_comp(alu(AluOp.CAST, d, s, 0, r, c, Bcast.ELEM, fl)), dst, src, n, 4 if sf else 2, 4 if df else 2)
+    def _cast_sram(self, dst: int, src: int, n: int, src_fp32: bool, dst_fp32: bool) -> None:
+        """Convert n elements within SRAM between fp32 and bf16."""
+        src_bytes = 4 if src_fp32 else 2
+        dst_bytes = 4 if dst_fp32 else 2
+        flags = vec_flags(src0_fp32=src_fp32, out_fp32=dst_fp32)
+        for off, rows, cols in _flat_chunks(n):
+            d = dst + off * dst_bytes
+            s = src + off * src_bytes
+            self.emit_comp(alu(AluOp.CAST, d, s, 0, rows, cols, Bcast.ELEM, flags))
 
-    def _copy_loc(self, d_loc: tuple[str, int], d_off: int, s_loc: tuple[str, int], s_off: int, nb: int, wide32: bool) -> None:
-        if nb <= 0:
+    def _copy_loc(
+        self, dst: Loc, dst_off: int, src: Loc, src_off: int, nbytes: int, wide32: bool
+    ) -> None:
+        """Copy nbytes between any two locations. DRAM to DRAM goes through scratch."""
+        if nbytes <= 0:
             return
-        if d_loc[0] == "sram" and s_loc[0] == "sram":
-            self._copy_elems_sram(d_loc[1] + d_off, s_loc[1] + s_off, nb // (4 if wide32 else 2), wide32)
-            return
-        if d_loc[0] == "sram" and s_loc[0] == "dram":
+        dst_addr = dst[1] + dst_off
+        src_addr = src[1] + src_off
+        if dst[0] == "sram" and src[0] == "sram":
+            self._copy_elems_sram(dst_addr, src_addr, nbytes // (4 if wide32 else 2), wide32)
+        elif dst[0] == "sram":
             self.sync_comp()
-            self.emit_dma(dma_load(d_loc[1] + d_off, s_loc[1] + s_off, nb, slot=0))
-            self.sync_dma(1)
-            return
-        if d_loc[0] == "dram" and s_loc[0] == "sram":
+            self._dma_wait(dma_load(dst_addr, src_addr, nbytes, slot=0))
+        elif src[0] == "sram":
             self.sync_comp()
-            self.emit_dma(dma_store(s_loc[1] + s_off, d_loc[1] + d_off, nb, slot=0))
-            self.sync_dma(1)
-            return
-        for off in range(0, nb, self.bsz):
-            c = min(self.bsz, nb - off)
-            self.sync_comp()
-            self.emit_dma(dma_load(self.scr, s_loc[1] + s_off + off, c, slot=0))
-            self.sync_dma(1)
-            self.emit_dma(dma_store(self.scr, d_loc[1] + d_off + off, c, slot=0))
-            self.sync_dma(1)
-
-    def _lower_unary(self, fn: Any, x_nm: str, out_nm: str, locs: dict[str, tuple[str, int]]) -> None:
-        sx, so, xl, yl = self.qg.tensors[x_nm], self.qg.tensors[out_nm], locs[x_nm], locs[out_nm]
-        xeb, oeb = sx.elem_bytes, so.elem_bytes
-        if xl[0] == "sram" and yl[0] == "sram":
-            self._emit_flat(fn, yl[1], xl[1], so.numel, xeb, oeb)
-            return
-        max_e = max(1, min(self.scr_q // xeb, self.scr_h // oeb))
-        for off in range(0, so.numel, max_e):
-            cnt = min(max_e, so.numel - off)
-            s = self._to_sram(xl, off * xeb, cnt * xeb, self.scr_a)
-            d = yl[1] + off * oeb if yl[0] == "sram" else self.scr_c
-            self._emit_flat(fn, d, s, cnt, xeb, oeb)
-            if yl[0] == "dram":
-                self._from_sram(yl, off * oeb, cnt * oeb, d, wide32=(oeb == 4))
+            self._dma_wait(dma_store(src_addr, dst_addr, nbytes, slot=0))
+        else:
+            for off in range(0, nbytes, self.bsz):
+                n = min(self.bsz, nbytes - off)
+                self.sync_comp()
+                self._dma_wait(dma_load(self.scr, src_addr + off, n, slot=0))
+                self._dma_wait(dma_store(self.scr, dst_addr + off, n, slot=0))
 
     def lower(self) -> list[Inst]:
-        for mop in self.plan.init_ops:
-            self._run_mem_op(mop)
+        for op in self.plan.init_ops:
+            self._run_mem_op(op)
         for i, nd in enumerate(self.qg.nodes):
-            if nd.op != "view":
-                for mop in self.plan.node_pre[i]:
-                    self._run_mem_op(mop)
-                getattr(self, f"_lower_{nd.op}")(nd, self.plan.node_locs[i])
-                for mop in self.plan.node_post[i]:
-                    self._run_mem_op(mop)
+            if nd.op == "view":
+                continue  # a view shares its source's bytes
+            for op in self.plan.node_pre[i]:
+                self._run_mem_op(op)
+            getattr(self, f"_lower_{nd.op}")(nd, self.plan.node_locs[i])
+            for op in self.plan.node_post[i]:
+                self._run_mem_op(op)
         self.sync_all()
-        for mop in self.plan.post_ops:
-            self._run_mem_op(mop)
+        for op in self.plan.post_ops:
+            self._run_mem_op(op)
         self.sync_all()
         self.insts.append(halt())
         return self.insts
 
-    def _lower_linear(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        x_nm, w_nm, out_nm = nd.inputs[0], nd.inputs[1], nd.output
-        xs, ws, os = self.qg.tensors[x_nm], self.qg.tensors[w_nm], self.qg.tensors[out_nm]
-        fmt = self.qg.linear_fmts[out_nm]
-        fmt_e, m, k, n = _FMT_MAP[fmt], xs.numel // xs.shape[-1], ws.shape[1], ws.shape[0]
-        x_loc, w_dram, y_loc = locs[x_nm], locs[w_nm][1], locs[out_nm]
-        w_rb, out_f32, x_f32, out_eb, x_eb = row_bytes(k, fmt), os.dtype == "fp32", xs.dtype == "fp32", os.elem_bytes, xs.elem_bytes
-        ping, pong = self.plan.weight_banks[0] * self.bsz, self.plan.weight_banks[1] * self.bsz
-        step_k = GROUP_SIZE if fmt in ("mx4", "mx8") else 1
-        max_k = min(k, 4095 - (4095 % step_k) if step_k > 1 else 4095)
-        while row_bytes(max_k, fmt) > self.bsz or (max_k < k and row_bytes(max_k, fmt) > 4095):
-            max_k -= step_k
-        if x_loc[0] == "dram" or x_f32 or max_k < k:
-            while max_k > step_k and max_k * max(x_eb, 2) > self.scr_q:
-                max_k -= step_k
-        k_tile = max(step_k, max_k)
-        n_tile = max(1, min(n, 4095, self.bsz // row_bytes(k_tile, fmt)))
-        k_tiles, n_tiles = [(k0, min(k_tile, k - k0)) for k0 in range(0, k, k_tile)], [(n0, min(n_tile, n - n0)) for n0 in range(0, n, n_tile)]
-        direct_y = y_loc[0] == "sram" and len(k_tiles) == 1 and (len(n_tiles) == 1 or m == 1)
-        direct_x = x_loc[0] == "sram" and not x_f32 and len(k_tiles) == 1
-        if not direct_y:
-            n_tile = min(n_tile, max(1, self.scr_h // 4))
-            n_tiles = [(n0, min(n_tile, n - n0)) for n0 in range(0, n, n_tile)]
-        m_tile = max(1, min(m, 65535, (self.scr_q // (k_tile * max(x_eb, 2))) if not direct_x else m, (self.scr_h // (n_tile * 4)) if not direct_y else m))
+    def _lower_unary(
+        self, make: Callable[[int, int, int, int], Inst], x_nm: str, out_nm: str,
+        locs: dict[str, Loc],
+    ) -> None:
+        sx = self.qg.tensors[x_nm]
+        so = self.qg.tensors[out_nm]
+        xl, yl = locs[x_nm], locs[out_nm]
+        xeb, oeb = sx.elem_bytes, so.elem_bytes
+        if xl[0] == "sram" and yl[0] == "sram":
+            self._emit_flat(make, yl[1], xl[1], so.numel, xeb, oeb)
+            return
+        chunk = max(1, min(self.scr_q // xeb, self.scr_h // oeb))
+        for off in range(0, so.numel, chunk):
+            cnt = min(chunk, so.numel - off)
+            src = self._to_sram(xl, off * xeb, cnt * xeb, self.scr_a)
+            dst = yl[1] + off * oeb if yl[0] == "sram" else self.scr_c
+            self._emit_flat(make, dst, src, cnt, xeb, oeb)
+            if yl[0] == "dram":
+                self._from_sram(yl, off * oeb, cnt * oeb, dst, wide32=(oeb == 4))
 
-        def load_w(sa: int, n0: int, nc: int, k0: int, kc: int, slot: int) -> None:
-            da = w_dram + n0 * w_rb + (row_bytes(k0, fmt) if k0 > 0 else 0)
-            self.emit_dma(dma_load(sa, da, nc * w_rb, slot=slot) if kc == k else dma_load_2d(sa, da, nc, row_bytes(kc, fmt), w_rb, slot=slot))
+    # --- linear ---
+
+    def _lower_linear(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        """y = x @ w.T, with w streamed from DRAM in tiles through the two weight banks.
+
+        While one weight tile computes, the next one loads into the other bank.
+        """
+        x_nm, w_nm = nd.inputs
+        xs = self.qg.tensors[x_nm]
+        ys = self.qg.tensors[nd.output]
+        n, k = self.qg.tensors[w_nm].shape
+        m = xs.numel // xs.shape[-1]
+        fmt = self.qg.linear_fmts[nd.output]
+        x_loc, y_loc = locs[x_nm], locs[nd.output]
+        tiling = self._linear_tiles(m, n, k, fmt, xs, x_loc, y_loc)
+        k_tiles, n_tiles, m_tile, direct_x, direct_y = tiling
+        w_dram = locs[w_nm][1]
+        w_row = row_bytes(k, fmt)
+        bufs = [b * self.bsz for b in self.plan.weight_banks[:2]]
+        gemm_fmt = GemmFmt[fmt.upper()]
+        sched = [(n0, nc, k0, kc, ki) for n0, nc in n_tiles for ki, (k0, kc) in enumerate(k_tiles)]
+
+        def load_w(buf: int, tile: tuple[int, int, int, int, int], slot: int) -> None:
+            n0, nc, k0, kc, _ = tile
+            addr = w_dram + n0 * w_row + (row_bytes(k0, fmt) if k0 > 0 else 0)
+            if kc == k:
+                self.emit_dma(dma_load(buf, addr, nc * w_row, slot=slot))
+            else:
+                self.emit_dma(dma_load_2d(buf, addr, nc, row_bytes(kc, fmt), w_row, slot=slot))
 
         for m0 in range(0, m, m_tile):
             mc = min(m_tile, m - m0)
-            sched = [(n0, nc, k0, kc, ki) for (n0, nc) in n_tiles for ki, (k0, kc) in enumerate(k_tiles)]
             self.sync_all()
-            load_w(ping, *sched[0][:4], 0)
+            load_w(bufs[0], sched[0], 0)
             for ti, (n0, nc, k0, kc, ki) in enumerate(sched):
-                cs, ns = ti & 1, (ti & 1) ^ 1
-                cw, nw = (ping, pong) if cs == 0 else (pong, ping)
+                slot = ti & 1  # tile ti is in bufs[slot], loaded on DMA slot `slot`
                 if direct_x:
                     x_sram = x_loc[1] + m0 * k * 2
                 else:
-                    self.sync_comp()
-                    x_sram = self.scr_a
-                    if x_loc[0] == "sram":
-                        for r in range(mc):
-                            (self._cast_sram(x_sram + r * kc * 2, x_loc[1] + ((m0 + r) * k + k0) * 4, kc, True, False) if x_f32 else self._copy_elems_sram(x_sram + r * kc * 2, x_loc[1] + ((m0 + r) * k + k0) * 2, kc, False))
-                    else:
-                        tx = self.scr_b if x_f32 else self.scr_a
-                        if kc == k:
-                            self.emit_dma(dma_load(tx, x_loc[1] + m0 * k * x_eb, mc * k * x_eb, slot=2))
-                        else:
-                            for r in range(mc):
-                                self.emit_dma(dma_load(tx + r * kc * x_eb, x_loc[1] + ((m0 + r) * k + k0) * x_eb, kc * x_eb, slot=2))
-                        self.sync_dma(1 << 2)
-                        if x_f32:
-                            self._cast_sram(self.scr_a, self.scr_b, mc * kc, True, False)
+                    x_sram = self._stage_linear_x(x_loc, xs, m0, mc, k, k0, kc)
                 if ti > 0:
                     self.sync_comp()
-                self.sync_dma(1 << cs)
+                self.sync_dma(1 << slot)
                 if ti + 1 < len(sched):
-                    load_w(nw, *sched[ti + 1][:4], ns)
+                    load_w(bufs[slot ^ 1], sched[ti + 1], slot ^ 1)
                 last_k = ki == len(k_tiles) - 1
-                fl = (GemmFlag.ACCUMULATE if ki > 0 else 0) | (GemmFlag.OUT_FP32 if (not last_k or out_f32 or not direct_y) else 0)
-                self.emit_comp(gemm((y_loc[1] + (m0 * n + n0) * out_eb) if direct_y else self.scr_c, x_sram, cw, mc, nc, kc, fmt_e, int(fl)))
+                out_fp32 = not last_k or ys.dtype == "fp32" or not direct_y
+                flags = gemm_flags(accumulate=ki > 0, out_fp32=out_fp32)
+                dst = y_loc[1] + (m0 * n + n0) * ys.elem_bytes if direct_y else self.scr_c
+                self.emit_comp(gemm(dst, x_sram, bufs[slot], mc, nc, kc, gemm_fmt, flags))
                 if last_k and not direct_y:
-                    src_out = self.scr_c if out_f32 else self.scr_b
-                    if not out_f32:
-                        self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
-                    if y_loc[0] == "sram":
-                        for r in range(mc):
-                            self._copy_elems_sram(y_loc[1] + ((m0 + r) * n + n0) * out_eb, src_out + r * nc * out_eb, nc, out_f32)
-                    else:
-                        self.sync_comp()
-                        if nc == n:
-                            self.emit_dma(dma_store(src_out, y_loc[1] + m0 * n * out_eb, mc * n * out_eb, slot=2))
-                        elif nc * out_eb <= 4095 and mc <= 4095:
-                            self.emit_dma(dma_store_2d(src_out, y_loc[1] + (m0 * n + n0) * out_eb, mc, nc * out_eb, n * out_eb, slot=2))
-                        else:
-                            for r in range(mc):
-                                self.emit_dma(dma_store(src_out + r * nc * out_eb, y_loc[1] + ((m0 + r) * n + n0) * out_eb, nc * out_eb, slot=2))
-                        self.sync_dma(1 << 2)
+                    self._store_linear_tile(y_loc, ys, m0, mc, n, n0, nc)
             self.sync_all()
 
-    def _lower_gemm(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        a_nm, b_nm, out_nm = nd.inputs[0], nd.inputs[1], nd.output
-        sa, sb, so, ir_tb = self.qg.tensors[a_nm], self.qg.tensors[b_nm], self.qg.tensors[out_nm], bool(nd.attrs["transpose_b"])
-        m, k, n = sa.shape[-2], sa.shape[-1], sb.shape[-2] if ir_tb else sb.shape[-1]
-        al, bl, cl = locs[a_nm], locs[b_nm], locs[out_nm]
-        af, bf, cf, aeb, beb, ceb = sa.dtype == "fp32", sb.dtype == "fp32", so.dtype == "fp32", sa.elem_bytes, sb.elem_bytes, so.elem_bytes
-        batch = so.shape[:-2]
+    def _linear_tiles(
+        self, m: int, n: int, k: int, fmt: str, xs: TensorSpec, x_loc: Loc, y_loc: Loc
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], int, bool, bool]:
+        """(k tiles, n tiles, m tile, direct x, direct y) for a linear.
 
-        def b_st(sh: tuple[int, ...], mat: int) -> list[int]:
-            st, acc = [], mat
-            for d in reversed((1,) * (len(batch) - len(sh)) + sh):
-                st.append(0 if d == 1 else acc)
-                acc *= d
-            return list(reversed(st))
+        A weight tile must fit one bank and the 12-bit fields. Direct x or y means the
+        GEMM uses it in place in SRAM, without the scratch bank.
+        """
+        x_bytes = xs.elem_bytes
+        x_fp32 = xs.dtype == "fp32"
+        k_step = GROUP_SIZE if fmt in ("mx4", "mx8") else 1  # MX tiles hold whole blocks
+        max_k = min(k, _DIM_MAX - _DIM_MAX % k_step if k_step > 1 else _DIM_MAX)
+        while row_bytes(max_k, fmt) > self.bsz or (max_k < k and row_bytes(max_k, fmt) > _DIM_MAX):
+            max_k -= k_step
+        if x_loc[0] == "dram" or x_fp32 or max_k < k:
+            # x goes through scratch a, a quarter bank.
+            while max_k > k_step and max_k * max(x_bytes, 2) > self.scr_q:
+                max_k -= k_step
+        k_tile = max(k_step, max_k)
+        n_tile = max(1, min(n, _DIM_MAX, self.bsz // row_bytes(k_tile, fmt)))
+        k_tiles = _tiles(k, k_tile)
+        n_tiles = _tiles(n, n_tile)
+        direct_y = y_loc[0] == "sram" and len(k_tiles) == 1 and (len(n_tiles) == 1 or m == 1)
+        direct_x = x_loc[0] == "sram" and not x_fp32 and len(k_tiles) == 1
+        if not direct_y:
+            # y accumulates in fp32 in scratch c, half a bank.
+            n_tile = min(n_tile, max(1, self.scr_h // 4))
+            n_tiles = _tiles(n, n_tile)
+        m_tile = min(m, _ROWS_MAX)
+        if not direct_x:
+            m_tile = min(m_tile, self.scr_q // (k_tile * max(x_bytes, 2)))
+        if not direct_y:
+            m_tile = min(m_tile, self.scr_h // (n_tile * 4))
+        return k_tiles, n_tiles, max(1, m_tile), direct_x, direct_y
 
-        sa_st, sb_st, sc_st = b_st(sa.shape[:-2], m * k), b_st(sb.shape[:-2], k * n), b_st(batch, m * n)
-        direct = al[0] == "sram" and bl[0] == "sram" and cl[0] == "sram" and not af and m <= 65535 and n <= 4095 and k <= 4095
-        base_fl = (GemmFlag.TRANSPOSE_B if not ir_tb else 0) | (GemmFlag.SRC1_FP32 if bf else 0)
-        for idx in (itertools.product(*(range(d) for d in batch)) if batch else [()]):
-            ao, bo, co = sum(i * s for i, s in zip(idx, sa_st)) * aeb, sum(i * s for i, s in zip(idx, sb_st)) * beb, sum(i * s for i, s in zip(idx, sc_st)) * ceb
-            if direct:
-                self.emit_comp(gemm(cl[1] + co, al[1] + ao, bl[1] + bo, m, n, k, GemmFmt.BF16, int(base_fl | (GemmFlag.OUT_FP32 if cf else 0))))
-                continue
-            k_t, n_t = min(k, 4095, max(1, self.scr_q // max(aeb, beb, 2))), min(n, 4095, max(1, self.scr_h // 4))
-            while (k_t > 1 or n_t > 1) and n_t * k_t * beb > self.scr_q:
-                if k_t > 1:
-                    k_t = max(1, k_t // 2)
+    def _stage_linear_x(
+        self, x_loc: Loc, xs: TensorSpec, m0: int, mc: int, k: int, k0: int, kc: int
+    ) -> int:
+        """Copy rows m0:m0+mc, columns k0:k0+kc of x into scratch a as bf16."""
+        self.sync_comp()
+        x_bytes = xs.elem_bytes
+        x_fp32 = xs.dtype == "fp32"
+        if x_loc[0] == "sram":
+            for r in range(mc):
+                dst = self.scr_a + r * kc * 2
+                src = x_loc[1] + ((m0 + r) * k + k0) * x_bytes
+                if x_fp32:
+                    self._cast_sram(dst, src, kc, True, False)
                 else:
-                    n_t = max(1, n_t // 2)
-            m_t = max(1, min(m, 65535, self.scr_q // (k_t * max(aeb, 2)), self.scr_h // (n_t * 4)))
-            for m0 in range(0, m, m_t):
-                mc = min(m_t, m - m0)
-                for n0 in range(0, n, n_t):
-                    nc = min(n_t, n - n0)
-                    for ki, k0 in enumerate(range(0, k, k_t)):
-                        kc = min(k_t, k - k0)
-                        for r in range(mc):
-                            if af:
-                                self._cast_sram(self.scr_a + r * kc * 2, self._to_sram(al, ao + ((m0 + r) * k + k0) * 4, kc * 4, self.scr_b), kc, True, False)
-                            else:
-                                self._copy_loc(("sram", self.scr_a), r * kc * 2, al, ao + ((m0 + r) * k + k0) * 2, kc * 2, False)
-                        if (ir_tb and kc == k) or (not ir_tb and nc == n):
-                            self._copy_loc(("sram", self.scr_b), 0, bl, bo + (n0 * k if ir_tb else k0 * n) * beb, nc * kc * beb, bf)
-                        else:
-                            for r in range(nc if ir_tb else kc):
-                                self._copy_loc(("sram", self.scr_b), r * (kc if ir_tb else nc) * beb, bl, bo + (((n0 + r) * k + k0) if ir_tb else ((k0 + r) * n + n0)) * beb, (kc if ir_tb else nc) * beb, bf)
-                        self.emit_comp(gemm(self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, int(base_fl | GemmFlag.OUT_FP32 | (GemmFlag.ACCUMULATE if ki > 0 else 0))))
-                    src_out = self.scr_c if cf else self.scr_b
-                    if not cf:
-                        self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
-                    for r in range(mc):
-                        self._copy_loc(cl, co + ((m0 + r) * n + n0) * ceb, ("sram", src_out), r * nc * ceb, nc * ceb, cf)
+                    self._copy_elems_sram(dst, src, kc, False)
+            return self.scr_a
+        # fp32 x from DRAM lands in scratch b, then is cast into a.
+        staging = self.scr_b if x_fp32 else self.scr_a
+        if kc == k:
+            self.emit_dma(dma_load(staging, x_loc[1] + m0 * k * x_bytes, mc * k * x_bytes, slot=2))
+        else:
+            for r in range(mc):
+                src = x_loc[1] + ((m0 + r) * k + k0) * x_bytes
+                self.emit_dma(dma_load(staging + r * kc * x_bytes, src, kc * x_bytes, slot=2))
+        self.sync_dma(1 << 2)
+        if x_fp32:
+            self._cast_sram(self.scr_a, self.scr_b, mc * kc, True, False)
+        return self.scr_a
 
-    def _lower_sfu(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        sub, sx, so = _SFU_MAP[nd.attrs["op"]], self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output]
-        fl = int((VecFlag.SRC0_FP32 if sx.dtype == "fp32" else 0) | (VecFlag.OUT_FP32 if so.dtype == "fp32" else 0))
-        self._lower_unary(lambda d, s, r, c: self.emit_comp(sfu(sub, d, s, r, c, fl)), nd.inputs[0], nd.output, locs)
-
-    def _lower_alu(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        op_s, sub, out_nm = nd.attrs["op"], _ALU_MAP[nd.attrs["op"]], nd.output
-        so = self.qg.tensors[out_nm]
-        of, oeb = so.dtype == "fp32", so.elem_bytes
-        if len(nd.inputs) == 1:
-            sx = self.qg.tensors[nd.inputs[0]]
-            fl = int((VecFlag.SRC0_FP32 if sx.dtype == "fp32" else 0) | (VecFlag.OUT_FP32 if of else 0))
-            self._lower_unary(lambda d, s, r, c: self.emit_comp(alu(sub, d, s, 0, r, c, Bcast.ELEM, fl)), nd.inputs[0], out_nm, locs)
+    def _store_linear_tile(
+        self, y_loc: Loc, ys: TensorSpec, m0: int, mc: int, n: int, n0: int, nc: int
+    ) -> None:
+        """Move a finished [mc, nc] fp32 tile from scratch c to y, as bf16 unless y is fp32."""
+        out_fp32 = ys.dtype == "fp32"
+        eb = ys.elem_bytes
+        if out_fp32:
+            src = self.scr_c
+        else:
+            self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
+            src = self.scr_b
+        if y_loc[0] == "sram":
+            for r in range(mc):
+                dst = y_loc[1] + ((m0 + r) * n + n0) * eb
+                self._copy_elems_sram(dst, src + r * nc * eb, nc, out_fp32)
             return
-        x_nm, y_nm = nd.inputs
-        sx, sy, xl, yl, ol = self.qg.tensors[x_nm], self.qg.tensors[y_nm], locs[x_nm], locs[y_nm], locs[out_nm]
-        xf, yf, xeb, yeb = sx.dtype == "fp32", sy.dtype == "fp32", sx.elem_bytes, sy.elem_bytes
-        m_out, m_x, m_y = [], [], []
-        for do, dx, dy in zip(so.shape, (1,) * (so.ndim - sx.ndim) + sx.shape, (1,) * (so.ndim - sy.ndim) + sy.shape):
-            if do == 1:
-                continue
-            if m_out and (m_x[-1] > 1, m_y[-1] > 1) == (dx > 1, dy > 1):
-                m_out[-1], m_x[-1], m_y[-1] = m_out[-1] * do, m_x[-1] * dx, m_y[-1] * dy
+        self.sync_comp()
+        if nc == n:
+            self.emit_dma(dma_store(src, y_loc[1] + m0 * n * eb, mc * n * eb, slot=2))
+        elif nc * eb <= _DIM_MAX and mc <= _DIM_MAX:
+            dst = y_loc[1] + (m0 * n + n0) * eb
+            self.emit_dma(dma_store_2d(src, dst, mc, nc * eb, n * eb, slot=2))
+        else:
+            for r in range(mc):
+                dst = y_loc[1] + ((m0 + r) * n + n0) * eb
+                self.emit_dma(dma_store(src + r * nc * eb, dst, nc * eb, slot=2))
+        self.sync_dma(1 << 2)
+
+    # --- gemm ---
+
+    def _gemm_shapes(self, nd: IRNode) -> tuple[TensorSpec, TensorSpec, TensorSpec, int, int, int]:
+        """(a, b, c specs, m, n, k). IR transpose_b means b is [n, k]."""
+        sa = self.qg.tensors[nd.inputs[0]]
+        sb = self.qg.tensors[nd.inputs[1]]
+        sc = self.qg.tensors[nd.output]
+        m, k = sa.shape[-2], sa.shape[-1]
+        n = sb.shape[-2] if nd.attrs["transpose_b"] else sb.shape[-1]
+        return sa, sb, sc, m, n, k
+
+    def _lower_gemm(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        """c = a @ b (or a @ b.T) on BF16 operands, once per index of the batch dims."""
+        sa, sb, sc, m, n, k = self._gemm_shapes(nd)
+        a_loc, b_loc, c_loc = locs[nd.inputs[0]], locs[nd.inputs[1]], locs[nd.output]
+        batch = sc.shape[:-2]
+        a_strides = _bcast_strides((1,) * (len(batch) - len(sa.shape[:-2])) + sa.shape[:-2], m * k)
+        b_strides = _bcast_strides((1,) * (len(batch) - len(sb.shape[:-2])) + sb.shape[:-2], k * n)
+        c_strides = _bcast_strides(batch, m * n)
+        all_sram = a_loc[0] == b_loc[0] == c_loc[0] == "sram"
+        direct = all_sram and sa.dtype != "fp32" and m <= _ROWS_MAX
+        direct = direct and n <= _DIM_MAX and k <= _DIM_MAX
+        # Hardware TRANSPOSE_B means b is [k, n]: the opposite of the IR flag.
+        flags = gemm_flags(
+            transpose_b=not nd.attrs["transpose_b"], src1_fp32=sb.dtype == "fp32",
+            out_fp32=sc.dtype == "fp32",
+        )
+        for idx in itertools.product(*(range(d) for d in batch)):
+            a_off = _dot(idx, a_strides) * sa.elem_bytes
+            b_off = _dot(idx, b_strides) * sb.elem_bytes
+            c_off = _dot(idx, c_strides) * sc.elem_bytes
+            if direct:
+                a, b, c = a_loc[1] + a_off, b_loc[1] + b_off, c_loc[1] + c_off
+                self.emit_comp(gemm(c, a, b, m, n, k, GemmFmt.BF16, flags))
             else:
-                m_out.append(do)
-                m_x.append(dx)
-                m_y.append(dy)
-        if not m_out:
-            m_out, m_x, m_y = [1], [1], [1]
+                self._gemm_tiled(nd, locs, a_off, b_off, c_off)
 
-        def strides(dims: list[int]) -> list[int]:
-            st, acc = [], 1
-            for d in reversed(dims):
-                st.append(0 if d == 1 else acc)
-                acc *= d
-            return list(reversed(st))
+    def _gemm_tiled(
+        self, nd: IRNode, locs: dict[str, Loc], a_off: int, b_off: int, c_off: int
+    ) -> None:
+        """One batch item of a gemm, tiled through scratch: a in a, b in b, fp32 c in c."""
+        sa, sb, sc, m, n, k = self._gemm_shapes(nd)
+        b_is_nk = bool(nd.attrs["transpose_b"])
+        a_loc, b_loc, c_loc = locs[nd.inputs[0]], locs[nd.inputs[1]], locs[nd.output]
+        aeb, beb, ceb = sa.elem_bytes, sb.elem_bytes, sc.elem_bytes
+        c_fp32 = sc.dtype == "fp32"
+        k_t = min(k, _DIM_MAX, max(1, self.scr_q // max(aeb, beb, 2)))
+        n_t = min(n, _DIM_MAX, max(1, self.scr_h // 4))
+        while (k_t > 1 or n_t > 1) and n_t * k_t * beb > self.scr_q:
+            if k_t > 1:
+                k_t = max(1, k_t // 2)
+            else:
+                n_t = max(1, n_t // 2)
+        m_t = max(1, min(m, _ROWS_MAX, self.scr_q // (k_t * max(aeb, 2)), self.scr_h // (n_t * 4)))
+        base_flags = gemm_flags(transpose_b=not b_is_nk, src1_fp32=sb.dtype == "fp32")
+        for m0, mc in _tiles(m, m_t):
+            for n0, nc in _tiles(n, n_t):
+                for ki, (k0, kc) in enumerate(_tiles(k, k_t)):
+                    self._stage_gemm_a(a_loc, sa, a_off, k, (m0, mc), (k0, kc))
+                    self._stage_gemm_b(b_loc, sb, b_off, b_is_nk, n, k, (n0, nc), (k0, kc))
+                    flags = base_flags | gemm_flags(accumulate=ki > 0, out_fp32=True)
+                    self.emit_comp(gemm(
+                        self.scr_c, self.scr_a, self.scr_b, mc, nc, kc, GemmFmt.BF16, flags
+                    ))
+                if c_fp32:
+                    src = self.scr_c
+                else:
+                    self._cast_sram(self.scr_b, self.scr_c, mc * nc, True, False)
+                    src = self.scr_b
+                for r in range(mc):
+                    dst_off = c_off + ((m0 + r) * n + n0) * ceb
+                    self._copy_loc(c_loc, dst_off, ("sram", src), r * nc * ceb, nc * ceb, c_fp32)
 
-        st_o, st_x, st_y = strides(m_out), strides(m_x), strides(m_y)
+    def _stage_gemm_a(
+        self, a_loc: Loc, sa: TensorSpec, a_off: int, k: int,
+        m_tile: tuple[int, int], k_tile: tuple[int, int],
+    ) -> None:
+        """Copy the (m, k) tile of a into scratch a as bf16."""
+        (m0, mc), (k0, kc) = m_tile, k_tile
+        for r in range(mc):
+            row = (m0 + r) * k + k0
+            dst = self.scr_a + r * kc * 2
+            if sa.dtype == "fp32":
+                src = self._to_sram(a_loc, a_off + row * 4, kc * 4, self.scr_b)
+                self._cast_sram(dst, src, kc, True, False)
+            else:
+                self._copy_loc(("sram", dst), 0, a_loc, a_off + row * 2, kc * 2, False)
 
-        def emit_2d(dl, do, s0l, s0o, s1l, s1o, rows, cols, bc, s0f, s1f) -> None:
-            fl = int((VecFlag.SRC0_FP32 if s0f else 0) | (VecFlag.SRC1_FP32 if s1f else 0) | (VecFlag.OUT_FP32 if of else 0))
-            eb0, eb1, all_s = (4 if s0f else 2), (4 if s1f else 2), (dl[0] == "sram" and s0l[0] == "sram" and s1l[0] == "sram")
-            if all_s and cols <= 4095 and rows <= 65535:
-                self.emit_comp(alu(sub, dl[1] + do, s0l[1] + s0o, s1l[1] + s1o, rows, cols, bc, fl))
-                return
-            mc = min(cols, 4095, max(1, min(self.scr_q // max(eb0, eb1), self.scr_h // oeb)))
-            mr = min(rows, 65535, max(1, min(self.scr_q // (mc * max(eb0, eb1)), self.scr_h // (mc * oeb))))
-            for r0 in range(0, rows, mr):
-                rc = min(mr, rows - r0)
-                for c0 in range(0, cols, mc):
-                    cc = min(mc, cols - c0)
-                    if all_s and cc == cols:
-                        s1a = s1l[1] + s1o + (0 if bc in (Bcast.SCALAR, Bcast.COL) else r0 * (1 if bc == Bcast.ROW else cols) * eb1)
-                        self.emit_comp(alu(sub, dl[1] + do + r0 * cols * oeb, s0l[1] + s0o + r0 * cols * eb0, s1a, rc, cc, bc, fl))
-                        continue
-                    for rr in range(rc):
-                        self._copy_loc(("sram", self.scr_a), rr * cc * eb0, s0l, s0o + ((r0 + rr) * cols + c0) * eb0, cc * eb0, s0f)
-                    if bc == Bcast.ELEM:
-                        for rr in range(rc):
-                            self._copy_loc(("sram", self.scr_b), rr * cc * eb1, s1l, s1o + ((r0 + rr) * cols + c0) * eb1, cc * eb1, s1f)
-                        s1a = self.scr_b
-                    else:
-                        off1, sz1 = (0, eb1) if bc == Bcast.SCALAR else ((c0 * eb1, cc * eb1) if bc == Bcast.COL else (r0 * eb1, rc * eb1))
-                        s1a = self._to_sram(s1l, s1o + off1, sz1, self.scr_b)
-                    self.emit_comp(alu(sub, self.scr_c, self.scr_a, s1a, rc, cc, bc, fl))
-                    for rr in range(rc):
-                        self._copy_loc(dl, do + ((r0 + rr) * cols + c0) * oeb, ("sram", self.scr_c), rr * cc * oeb, cc * oeb, of)
+    def _stage_gemm_b(
+        self, b_loc: Loc, sb: TensorSpec, b_off: int, b_is_nk: bool, n: int, k: int,
+        n_tile: tuple[int, int], k_tile: tuple[int, int],
+    ) -> None:
+        """Copy the (n, k) tile of b into scratch b, keeping b's layout ([n, k] or [k, n])."""
+        (n0, nc), (k0, kc) = n_tile, k_tile
+        beb = sb.elem_bytes
+        b_fp32 = sb.dtype == "fp32"
+        scratch = ("sram", self.scr_b)
+        if (b_is_nk and kc == k) or (not b_is_nk and nc == n):
+            start = n0 * k if b_is_nk else k0 * n
+            self._copy_loc(scratch, 0, b_loc, b_off + start * beb, nc * kc * beb, b_fp32)
+            return
+        n_rows, row_len = (nc, kc) if b_is_nk else (kc, nc)
+        for r in range(n_rows):
+            start = (n0 + r) * k + k0 if b_is_nk else (k0 + r) * n + n0
+            self._copy_loc(
+                scratch, r * row_len * beb, b_loc, b_off + start * beb, row_len * beb, b_fp32
+            )
 
-        def sub_swap(do, xo, yo, n) -> None:
-            mc = min(n, 4095, max(1, min(self.scr_q // max(yeb, 4), self.scr_h // oeb)))
-            nfl, afl = int((VecFlag.SRC0_FP32 if yf else 0) | VecFlag.OUT_FP32), int(VecFlag.SRC0_FP32 | (VecFlag.SRC1_FP32 if xf else 0) | (VecFlag.OUT_FP32 if of else 0))
-            xs_a = self._to_sram(xl, xo, xeb, self.scr_b)
-            for off in range(0, n, mc):
-                cnt = min(mc, n - off)
-                self.emit_comp(alu(AluOp.NEG, self.scr_c, self._to_sram(yl, yo + off * yeb, cnt * yeb, self.scr_a), 0, 1, cnt, Bcast.ELEM, nfl))
-                dst = ol[1] + do + off * oeb if ol[0] == "sram" else self.scr_a
-                self.emit_comp(alu(AluOp.ADD, dst, self.scr_c, xs_a, 1, cnt, Bcast.SCALAR, afl))
-                if ol[0] == "dram":
-                    self._from_sram(ol, do + off * oeb, cnt * oeb, dst, wide32=of)
+    # --- vector ops ---
+
+    def _lower_sfu(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        op = SfuOp[nd.attrs["op"].upper()]
+        x_fp32 = self.qg.tensors[nd.inputs[0]].dtype == "fp32"
+        out_fp32 = self.qg.tensors[nd.output].dtype == "fp32"
+        flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
+        self._lower_unary(
+            lambda d, s, r, c: sfu(op, d, s, r, c, flags), nd.inputs[0], nd.output, locs
+        )
+
+    def _lower_alu(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        if len(nd.inputs) == 2:
+            self._lower_binary_alu(nd, locs)
+            return
+        op = AluOp[nd.attrs["op"].upper()]
+        x_fp32 = self.qg.tensors[nd.inputs[0]].dtype == "fp32"
+        out_fp32 = self.qg.tensors[nd.output].dtype == "fp32"
+        flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
+        self._lower_unary(
+            lambda d, s, r, c: alu(op, d, s, 0, r, c, Bcast.ELEM, flags),
+            nd.inputs[0], nd.output, locs,
+        )
+
+    def _lower_binary_alu(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        """out = x <op> y with NumPy broadcasting.
+
+        Dims are merged down to [rows, cols] blocks. The hardware broadcasts only src1, so
+        a broadcast x swaps places with y (or, for sub, becomes -y + x).
+        """
+        op = AluOp[nd.attrs["op"].upper()]
+        commutative = nd.attrs["op"] in _COMMUTATIVE
+        x_nm, y_nm = nd.inputs
+        sx, sy, so = self.qg.tensors[x_nm], self.qg.tensors[y_nm], self.qg.tensors[nd.output]
+        xl, yl, ol = locs[x_nm], locs[y_nm], locs[nd.output]
+        xf, yf, of = sx.dtype == "fp32", sy.dtype == "fp32", so.dtype == "fp32"
+        xeb, yeb, oeb = sx.elem_bytes, sy.elem_bytes, so.elem_bytes
+        m_out, m_x, m_y = _merge_broadcast_dims(so.shape, sx.shape, sy.shape)
 
         if len(m_out) == 1:
             n = m_out[0]
-            if m_x[0] == m_y[0] and xl[0] == "sram" and yl[0] == "sram" and ol[0] == "sram":
-                fl = int((VecFlag.SRC0_FP32 if xf else 0) | (VecFlag.SRC1_FP32 if yf else 0) | (VecFlag.OUT_FP32 if of else 0))
-                off = 0
-                while off < n:
-                    rem = n - off
-                    c = rem if rem <= 4095 else 4095
-                    r = 1 if rem <= 4095 else min(65535, rem // c)
-                    self.emit_comp(alu(sub, ol[1] + off * oeb, xl[1] + off * xeb, yl[1] + off * yeb, r, c, Bcast.ELEM, fl))
-                    off += r * c
+            x, y, out = (xl, 0, xf), (yl, 0, yf), (ol, 0, of)
+            if m_x[0] == m_y[0] and xl[0] == yl[0] == ol[0] == "sram":
+                flags = vec_flags(xf, yf, of)
+                for off, rows, cols in _flat_chunks(n):
+                    o, a, b = ol[1] + off * oeb, xl[1] + off * xeb, yl[1] + off * yeb
+                    self.emit_comp(alu(op, o, a, b, rows, cols, Bcast.ELEM, flags))
             elif m_x[0] == m_y[0] or m_y[0] == 1:
-                emit_2d(ol, 0, xl, 0, yl, 0, 1, n, Bcast.ELEM if m_x[0] == m_y[0] else Bcast.SCALAR, xf, yf)
-            elif op_s in _COMMUTATIVE:
-                emit_2d(ol, 0, yl, 0, xl, 0, 1, n, Bcast.SCALAR, yf, xf)
+                bcast = Bcast.ELEM if m_x[0] == m_y[0] else Bcast.SCALAR
+                self._alu_2d(op, out, x, y, 1, n, bcast)
+            elif commutative:
+                self._alu_2d(op, out, y, x, 1, n, Bcast.SCALAR)
             else:
-                sub_swap(0, 0, 0, n)
+                self._sub_from_scalar(out, x, y, n)
             return
 
-        r_dim, c_dim, rx, cx, ry, cy = m_out[-2], m_out[-1], m_x[-2], m_x[-1], m_y[-2], m_y[-1]
-        for idx in (itertools.product(*(range(d) for d in m_out[:-2])) if len(m_out) > 2 else [()]):
-            oo, xo, yo = sum(i * s for i, s in zip(idx, st_o[:-2])) * oeb, sum(i * s for i, s in zip(idx, st_x[:-2])) * xeb, sum(i * s for i, s in zip(idx, st_y[:-2])) * yeb
+        r_dim, c_dim = m_out[-2], m_out[-1]
+        rx, cx = m_x[-2], m_x[-1]
+        ry, cy = m_y[-2], m_y[-1]
+        st_o, st_x, st_y = _bcast_strides(m_out), _bcast_strides(m_x), _bcast_strides(m_y)
+        for idx in itertools.product(*(range(d) for d in m_out[:-2])):
+            oo = _dot(idx, st_o) * oeb
+            xo = _dot(idx, st_x) * xeb
+            yo = _dot(idx, st_y) * yeb
+            out, x, y = (ol, oo, of), (xl, xo, xf), (yl, yo, yf)
             if rx == r_dim and cx == c_dim:
-                bc = Bcast.ELEM if (ry == r_dim and cy == c_dim) else (Bcast.ROW if (ry == r_dim and cy == 1) else (Bcast.COL if (ry == 1 and cy == c_dim) else Bcast.SCALAR))
-                emit_2d(ol, oo, xl, xo, yl, yo, r_dim, c_dim, bc, xf, yf)
+                self._alu_2d(op, out, x, y, r_dim, c_dim, _bcast_of(ry, cy, r_dim, c_dim))
             elif ry == r_dim and cy == c_dim:
-                bc = Bcast.ROW if (rx == r_dim and cx == 1) else (Bcast.COL if (rx == 1 and cx == c_dim) else Bcast.SCALAR)
-                if op_s in _COMMUTATIVE:
-                    emit_2d(ol, oo, yl, yo, xl, xo, r_dim, c_dim, bc, yf, xf)
-                else:
-                    for rr in range(r_dim):
-                        xr, yr, or_ = xo + (rr * cx if rx == r_dim else 0) * xeb, yo + rr * c_dim * yeb, oo + rr * c_dim * oeb
-                        sub_swap(or_, xr, yr, c_dim) if cx == 1 else emit_2d(ol, or_, xl, xr, yl, yr, 1, c_dim, Bcast.ELEM, xf, yf)
-            elif rx == r_dim and cx == 1 and ry == 1 and cy == c_dim:
+                if commutative:
+                    self._alu_2d(op, out, y, x, r_dim, c_dim, _bcast_of(rx, cx, r_dim, c_dim))
+                    continue
                 for rr in range(r_dim):
-                    emit_2d(ol, oo + rr * c_dim * oeb, yl, yo, xl, xo + rr * xeb, 1, c_dim, Bcast.SCALAR, yf, xf) if op_s in _COMMUTATIVE else sub_swap(oo + rr * c_dim * oeb, xo + rr * xeb, yo, c_dim)
+                    x_row = (xl, xo + (rr * cx if rx == r_dim else 0) * xeb, xf)
+                    y_row = (yl, yo + rr * c_dim * yeb, yf)
+                    out_row = (ol, oo + rr * c_dim * oeb, of)
+                    if cx == 1:
+                        self._sub_from_scalar(out_row, x_row, y_row, c_dim)
+                    else:
+                        self._alu_2d(op, out_row, x_row, y_row, 1, c_dim, Bcast.ELEM)
+            elif rx == r_dim and cx == 1 and ry == 1 and cy == c_dim:
+                # x is a column and y a row: each element of x makes one output row.
+                for rr in range(r_dim):
+                    out_row = (ol, oo + rr * c_dim * oeb, of)
+                    x_elem = (xl, xo + rr * xeb, xf)
+                    if commutative:
+                        self._alu_2d(op, out_row, y, x_elem, 1, c_dim, Bcast.SCALAR)
+                    else:
+                        self._sub_from_scalar(out_row, x_elem, y, c_dim)
             else:
                 for rr in range(r_dim):
-                    emit_2d(ol, oo + rr * c_dim * oeb, xl, xo, yl, yo + rr * yeb, 1, c_dim, Bcast.SCALAR, xf, yf)
+                    out_row = (ol, oo + rr * c_dim * oeb, of)
+                    y_elem = (yl, yo + rr * yeb, yf)
+                    self._alu_2d(op, out_row, x, y_elem, 1, c_dim, Bcast.SCALAR)
 
-    def _lower_reduce(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        sub, ax = _RED_MAP[nd.attrs["op"]], nd.attrs["axis"]
-        sx, so, xl, yl = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output], locs[nd.inputs[0]], locs[nd.output]
-        sf, of, xeb, oeb = sx.dtype == "fp32", so.dtype == "fp32", sx.elem_bytes, so.elem_bytes
-        fl = int((VecFlag.SRC0_FP32 if sf else 0) | (VecFlag.OUT_FP32 if of else 0))
-        fl_p, fl_f = int((VecFlag.SRC0_FP32 if sf else 0) | VecFlag.OUT_FP32), int(VecFlag.SRC0_FP32 | (VecFlag.OUT_FP32 if of else 0))
-        if ax == sx.ndim - 1:
-            rows, cols = sx.numel // sx.shape[-1], sx.shape[-1]
-            if xl[0] == "sram" and yl[0] == "sram" and cols <= 4095 and rows <= 65535:
-                self.emit_comp(reduce(sub, yl[1], xl[1], rows, cols, fl))
-                return
-            if cols <= 4095 and cols * xeb <= self.scr_q:
-                mr = min(rows, 65535, max(1, min(self.scr_q // (cols * xeb), self.scr_h // oeb)))
-                for r0 in range(0, rows, mr):
-                    rc = min(mr, rows - r0)
-                    d = yl[1] + r0 * oeb if yl[0] == "sram" else self.scr_c
-                    self.emit_comp(reduce(sub, d, self._to_sram(xl, r0 * cols * xeb, rc * cols * xeb, self.scr_a), rc, cols, fl))
-                    if yl[0] == "dram":
-                        self._from_sram(yl, r0 * oeb, rc * oeb, d, wide32=of)
-                return
-            mc = min(cols, 4095, max(1, self.scr_q // xeb))
-            for r in range(rows):
-                n_ch = (cols + mc - 1) // mc
-                for ci in range(n_ch):
-                    cc = min(mc, cols - ci * mc)
-                    self.emit_comp(reduce(sub, self.scr_c + ci * 4, self._to_sram(xl, (r * cols + ci * mc) * xeb, cc * xeb, self.scr_a), 1, cc, fl_p))
-                d = yl[1] + r * oeb if yl[0] == "sram" else self.scr_b
-                self.emit_comp(reduce(sub, d, self.scr_c, 1, n_ch, fl_f))
-                if yl[0] == "dram":
-                    self._from_sram(yl, r * oeb, oeb, d, wide32=of)
+    def _alu_2d(
+        self, op: AluOp, out: _Operand, src0: _Operand, src1: _Operand,
+        rows: int, cols: int, bcast: Bcast,
+    ) -> None:
+        """out = src0 <op> src1 over [rows, cols], with src1 broadcast by `bcast`.
+
+        If all three operands are in SRAM and the block fits one instruction, emit it.
+        Otherwise go a tile at a time, through scratch when an operand is in DRAM.
+        """
+        (dl, do, of), (l0, o0, f0), (l1, o1, f1) = out, src0, src1
+        eb0, eb1, oeb = (4 if f0 else 2), (4 if f1 else 2), (4 if of else 2)
+        flags = vec_flags(f0, f1, of)
+        all_sram = dl[0] == "sram" and l0[0] == "sram" and l1[0] == "sram"
+        if all_sram and cols <= _DIM_MAX and rows <= _ROWS_MAX:
+            self.emit_comp(alu(op, dl[1] + do, l0[1] + o0, l1[1] + o1, rows, cols, bcast, flags))
             return
-        outer, red_d, inner = int(math.prod(sx.shape[:ax])), sx.shape[ax], int(math.prod(sx.shape[ax + 1 :]))
-        mc = min(red_d, 4095, max(1, self.scr_q // xeb))
+        in_bytes = max(eb0, eb1)
+        mc = min(cols, _DIM_MAX, max(1, min(self.scr_q // in_bytes, self.scr_h // oeb)))
+        mr = min(self.scr_q // (mc * in_bytes), self.scr_h // (mc * oeb))
+        mr = min(rows, _ROWS_MAX, max(1, mr))
+        scr_a, scr_b, scr_c = ("sram", self.scr_a), ("sram", self.scr_b), ("sram", self.scr_c)
+        for r0, rc in _tiles(rows, mr):
+            for c0, cc in _tiles(cols, mc):
+                if all_sram and cc == cols:
+                    # Whole rows in SRAM: work in place, rc rows at a time.
+                    if bcast in (Bcast.SCALAR, Bcast.COL):
+                        src1_skip = 0
+                    else:
+                        src1_skip = r0 * (1 if bcast == Bcast.ROW else cols) * eb1
+                    o = dl[1] + do + r0 * cols * oeb
+                    a = l0[1] + o0 + r0 * cols * eb0
+                    b = l1[1] + o1 + src1_skip
+                    self.emit_comp(alu(op, o, a, b, rc, cc, bcast, flags))
+                    continue
+                for rr in range(rc):
+                    off = (r0 + rr) * cols + c0
+                    self._copy_loc(scr_a, rr * cc * eb0, l0, o0 + off * eb0, cc * eb0, f0)
+                if bcast == Bcast.ELEM:
+                    for rr in range(rc):
+                        off = (r0 + rr) * cols + c0
+                        self._copy_loc(scr_b, rr * cc * eb1, l1, o1 + off * eb1, cc * eb1, f1)
+                    src1_addr = self.scr_b
+                else:
+                    if bcast == Bcast.SCALAR:
+                        off1, n1 = 0, eb1
+                    elif bcast == Bcast.COL:
+                        off1, n1 = c0 * eb1, cc * eb1
+                    else:
+                        off1, n1 = r0 * eb1, rc * eb1
+                    src1_addr = self._to_sram(l1, o1 + off1, n1, self.scr_b)
+                self.emit_comp(alu(op, self.scr_c, self.scr_a, src1_addr, rc, cc, bcast, flags))
+                for rr in range(rc):
+                    off = (r0 + rr) * cols + c0
+                    self._copy_loc(dl, do + off * oeb, scr_c, rr * cc * oeb, cc * oeb, of)
+
+    def _sub_from_scalar(self, out: _Operand, x: _Operand, y: _Operand, n: int) -> None:
+        """out[i] = x - y[i] for one element x. Only src1 broadcasts, so this is -y + x."""
+        (ol, oo, of), (xl, xo, xf), (yl, yo, yf) = out, x, y
+        xeb, yeb, oeb = (4 if xf else 2), (4 if yf else 2), (4 if of else 2)
+        chunk = min(n, _DIM_MAX, max(1, min(self.scr_q // max(yeb, 4), self.scr_h // oeb)))
+        neg_flags = vec_flags(src0_fp32=yf, out_fp32=True)
+        add_flags = vec_flags(src0_fp32=True, src1_fp32=xf, out_fp32=of)
+        x_addr = self._to_sram(xl, xo, xeb, self.scr_b)
+        for off, cnt in _tiles(n, chunk):
+            y_addr = self._to_sram(yl, yo + off * yeb, cnt * yeb, self.scr_a)
+            self.emit_comp(alu(AluOp.NEG, self.scr_c, y_addr, 0, 1, cnt, Bcast.ELEM, neg_flags))
+            dst = ol[1] + oo + off * oeb if ol[0] == "sram" else self.scr_a
+            self.emit_comp(alu(AluOp.ADD, dst, self.scr_c, x_addr, 1, cnt, Bcast.SCALAR, add_flags))
+            if ol[0] == "dram":
+                self._from_sram(ol, oo + off * oeb, cnt * oeb, dst, wide32=of)
+
+    def _lower_reduce(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        op = ReduceOp[nd.attrs["op"].upper()]
+        sx, so = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output]
+        xl, yl = locs[nd.inputs[0]], locs[nd.output]
+        if nd.attrs["axis"] == sx.ndim - 1:
+            self._reduce_last_axis(op, sx, so, xl, yl)
+        else:
+            self._reduce_inner_axis(op, nd.attrs["axis"], sx, so, xl, yl)
+
+    def _reduce_last_axis(
+        self, op: ReduceOp, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc
+    ) -> None:
+        x_fp32, out_fp32 = sx.dtype == "fp32", so.dtype == "fp32"
+        xeb, oeb = sx.elem_bytes, so.elem_bytes
+        flags = vec_flags(src0_fp32=x_fp32, out_fp32=out_fp32)
+        rows, cols = sx.numel // sx.shape[-1], sx.shape[-1]
+        if xl[0] == "sram" and yl[0] == "sram" and cols <= _DIM_MAX and rows <= _ROWS_MAX:
+            self.emit_comp(reduce(op, yl[1], xl[1], rows, cols, flags))
+            return
+        if cols <= _DIM_MAX and cols * xeb <= self.scr_q:
+            # Whole rows fit in scratch a: reduce a block of rows at a time.
+            mr = min(rows, _ROWS_MAX, max(1, min(self.scr_q // (cols * xeb), self.scr_h // oeb)))
+            for r0, rc in _tiles(rows, mr):
+                dst = yl[1] + r0 * oeb if yl[0] == "sram" else self.scr_c
+                src = self._to_sram(xl, r0 * cols * xeb, rc * cols * xeb, self.scr_a)
+                self.emit_comp(reduce(op, dst, src, rc, cols, flags))
+                if yl[0] == "dram":
+                    self._from_sram(yl, r0 * oeb, rc * oeb, dst, wide32=out_fp32)
+            return
+        # Long rows: reduce chunks into fp32 partials in scratch c, then reduce those.
+        partial_flags = vec_flags(src0_fp32=x_fp32, out_fp32=True)
+        final_flags = vec_flags(src0_fp32=True, out_fp32=out_fp32)
+        chunks = _tiles(cols, min(cols, _DIM_MAX, max(1, self.scr_q // xeb)))
+        for r in range(rows):
+            for ci, (c0, cc) in enumerate(chunks):
+                src = self._to_sram(xl, (r * cols + c0) * xeb, cc * xeb, self.scr_a)
+                self.emit_comp(reduce(op, self.scr_c + ci * 4, src, 1, cc, partial_flags))
+            dst = yl[1] + r * oeb if yl[0] == "sram" else self.scr_b
+            self.emit_comp(reduce(op, dst, self.scr_c, 1, len(chunks), final_flags))
+            if yl[0] == "dram":
+                self._from_sram(yl, r * oeb, oeb, dst, wide32=out_fp32)
+
+    def _reduce_inner_axis(
+        self, op: ReduceOp, axis: int, sx: TensorSpec, so: TensorSpec, xl: Loc, yl: Loc
+    ) -> None:
+        """Reduce a non-last axis: gather its strided elements into scratch, then reduce."""
+        x_fp32, out_fp32 = sx.dtype == "fp32", so.dtype == "fp32"
+        xeb, oeb = sx.elem_bytes, so.elem_bytes
+        partial_flags = vec_flags(src0_fp32=x_fp32, out_fp32=True)
+        final_flags = vec_flags(src0_fp32=True, out_fp32=out_fp32)
+        outer = int(math.prod(sx.shape[:axis]))
+        red = sx.shape[axis]
+        inner = int(math.prod(sx.shape[axis + 1 :]))
+        chunks = _tiles(red, min(red, _DIM_MAX, max(1, self.scr_q // xeb)))
+        scr_a = ("sram", self.scr_a)
         for o in range(outer):
             for j in range(inner):
-                n_ch = (red_d + mc - 1) // mc
-                for ci in range(n_ch):
-                    kc = min(mc, red_d - ci * mc)
-                    for k in range(kc):
-                        self._copy_loc(("sram", self.scr_a), k * xeb, xl, ((o * red_d + ci * mc + k) * inner + j) * xeb, xeb, sf)
-                    self.emit_comp(reduce(sub, self.scr_c + ci * 4, self.scr_a, 1, kc, fl_p))
-                if n_ch == 1:
-                    if not of:
-                        self._cast_sram(self.scr_b, self.scr_c, 1, True, False)
-                    self._copy_loc(yl, (o * inner + j) * oeb, ("sram", self.scr_c if of else self.scr_b), 0, oeb, of)
+                for ci, (e0, cnt) in enumerate(chunks):
+                    for e in range(cnt):
+                        src_off = ((o * red + e0 + e) * inner + j) * xeb
+                        self._copy_loc(scr_a, e * xeb, xl, src_off, xeb, x_fp32)
+                    partial = self.scr_c + ci * 4
+                    self.emit_comp(reduce(op, partial, self.scr_a, 1, cnt, partial_flags))
+                dst_off = (o * inner + j) * oeb
+                if len(chunks) > 1:
+                    self.emit_comp(reduce(op, self.scr_b, self.scr_c, 1, len(chunks), final_flags))
+                    self._copy_loc(yl, dst_off, ("sram", self.scr_b), 0, oeb, out_fp32)
+                elif out_fp32:
+                    self._copy_loc(yl, dst_off, ("sram", self.scr_c), 0, oeb, out_fp32)
                 else:
-                    self.emit_comp(reduce(sub, self.scr_b, self.scr_c, 1, n_ch, fl_f))
-                    self._copy_loc(yl, (o * inner + j) * oeb, ("sram", self.scr_b), 0, oeb, of)
+                    self._cast_sram(self.scr_b, self.scr_c, 1, True, False)
+                    self._copy_loc(yl, dst_off, ("sram", self.scr_b), 0, oeb, out_fp32)
 
-    def _lower_gather(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        st, si = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.inputs[1]]
-        row_b = st.shape[1] * st.elem_bytes
-        if row_b > 4095:
-            raise ValueError(f"gather row_bytes={row_b} exceeds 12-bit DMA_GATHER limit (4095)")
+    # --- data movement ---
+
+    def _lower_gather(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        """out[i] = table[idx[i]]: load indices into the gather bank, then DMA_GATHER rows."""
+        table, idx = nd.inputs
+        st, si = self.qg.tensors[table], self.qg.tensors[idx]
+        row_size = st.shape[1] * st.elem_bytes
+        if row_size > _DIM_MAX:
+            raise ValueError(f"gather row_bytes={row_size} exceeds 12-bit DMA_GATHER limit (4095)")
         assert self.plan.gather_bank is not None
-        idx_sram, tbl_dram, idx_dram, ol = self.plan.gather_bank * self.bsz, locs[nd.inputs[0]][1], locs[nd.inputs[1]][1], locs[nd.output]
-        step = max(1, min(4095, (self.bsz - 64) // 4, self.bsz // row_b if ol[0] == "dram" else 4095))
-        for off in range(0, si.numel, step):
-            cnt = min(step, si.numel - off)
+        idx_sram = self.plan.gather_bank * self.bsz
+        table_dram, idx_dram, ol = locs[table][1], locs[idx][1], locs[nd.output]
+        # Indices are 4 bytes each. A DRAM output is staged in scratch, one bank at most.
+        row_limit = self.bsz // row_size if ol[0] == "dram" else _DIM_MAX
+        step = max(1, min(_DIM_MAX, (self.bsz - 64) // 4, row_limit))
+        for off, cnt in _tiles(si.numel, step):
             self.sync_all()
-            self.emit_dma(dma_load(idx_sram, idx_dram + off * 4, cnt * 4, slot=0))
-            self.sync_dma(1)
-            dst = ol[1] + off * row_b if ol[0] == "sram" else self.scr
-            self.emit_dma(dma_gather(dst, tbl_dram, cnt, row_b, idx_sram, slot=0))
-            self.sync_dma(1)
+            self._dma_wait(dma_load(idx_sram, idx_dram + off * 4, cnt * 4, slot=0))
+            dst = ol[1] + off * row_size if ol[0] == "sram" else self.scr
+            self._dma_wait(dma_gather(dst, table_dram, cnt, row_size, idx_sram, slot=0))
             if ol[0] == "dram":
-                self.emit_dma(dma_store(dst, ol[1] + off * row_b, cnt * row_b, slot=0))
-                self.sync_dma(1)
+                self._dma_wait(dma_store(dst, ol[1] + off * row_size, cnt * row_size, slot=0))
 
-    def _lower_slice(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        sx, so, xl, yl = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output], locs[nd.inputs[0]], locs[nd.output]
-        ax, start, step, eb, wide32 = nd.attrs["axis"], nd.attrs["start"], nd.attrs["step"], sx.elem_bytes, sx.elem_bytes == 4
-        outer, dim, out_dim, inner = int(math.prod(sx.shape[:ax])), sx.shape[ax], so.shape[ax], int(math.prod(sx.shape[ax + 1 :]))
+    def _lower_slice(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        sx, so = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output]
+        xl, yl = locs[nd.inputs[0]], locs[nd.output]
+        axis, start, step = nd.attrs["axis"], nd.attrs["start"], nd.attrs["step"]
+        eb = sx.elem_bytes
+        outer = int(math.prod(sx.shape[:axis]))
+        dim, out_dim = sx.shape[axis], so.shape[axis]
+        inner = int(math.prod(sx.shape[axis + 1 :]))
         if step == 1:
-            cb = out_dim * inner * eb
+            block = out_dim * inner * eb
             for o in range(outer):
-                self._copy_loc(yl, o * cb, xl, (o * dim + start) * inner * eb, cb, wide32)
-        else:
-            bb = inner * eb
-            for o in range(outer):
-                for j in range(out_dim):
-                    self._copy_loc(yl, (o * out_dim + j) * bb, xl, (o * dim + start + j * step) * bb, bb, wide32)
-
-    def _lower_permute(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        sx, so, dims, xl, yl = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output], nd.attrs["dims"], locs[nd.inputs[0]], locs[nd.output]
-        eb, wide32 = sx.elem_bytes, sx.elem_bytes == 4
-        if [d for d in dims if sx.shape[d] > 1] == sorted(d for d in dims if sx.shape[d] > 1):
-            self._copy_loc(yl, 0, xl, 0, sx.nbytes, wide32)
+                self._copy_loc(yl, o * block, xl, (o * dim + start) * inner * eb, block, eb == 4)
             return
-        in_st, out_st = [1] * sx.ndim, [1] * so.ndim
-        for i in range(sx.ndim - 2, -1, -1):
-            in_st[i], out_st[i] = in_st[i + 1] * sx.shape[i + 1], out_st[i + 1] * so.shape[i + 1]
+        block = inner * eb
+        for o in range(outer):
+            for j in range(out_dim):
+                dst_off = (o * out_dim + j) * block
+                src_off = (o * dim + start + j * step) * block
+                self._copy_loc(yl, dst_off, xl, src_off, block, eb == 4)
+
+    def _lower_permute(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        sx, so = self.qg.tensors[nd.inputs[0]], self.qg.tensors[nd.output]
+        xl, yl = locs[nd.inputs[0]], locs[nd.output]
+        dims = nd.attrs["dims"]
+        eb = sx.elem_bytes
+        moved = [d for d in dims if sx.shape[d] > 1]
+        if moved == sorted(moved):
+            # Only size-1 dims move, so the bytes keep their order.
+            self._copy_loc(yl, 0, xl, 0, sx.nbytes, eb == 4)
+            return
+        in_strides = [int(math.prod(sx.shape[i + 1 :])) for i in range(sx.ndim)]
+        out_strides = [int(math.prod(so.shape[i + 1 :])) for i in range(so.ndim)]
+        # Trailing dims that stay put form one contiguous block per copy.
         tail = 0
         while tail < sx.ndim and dims[sx.ndim - 1 - tail] == sx.ndim - 1 - tail:
             tail += 1
-        blk_b, lr = (int(math.prod(so.shape[so.ndim - tail :])) if tail > 0 else 1) * eb, so.ndim - tail
-        l_in, l_out = [in_st[dims[i]] for i in range(lr)], out_st[:lr]
-        for coord in itertools.product(*(range(d) for d in so.shape[:lr])):
-            self._copy_loc(yl, sum(c * s for c, s in zip(coord, l_out)) * eb, xl, sum(c * s for c, s in zip(coord, l_in)) * eb, blk_b, wide32)
+        lead = so.ndim - tail
+        block = int(math.prod(so.shape[lead:])) * eb
+        src_strides = [in_strides[dims[i]] for i in range(lead)]
+        for coord in itertools.product(*(range(d) for d in so.shape[:lead])):
+            dst_off = _dot(coord, out_strides[:lead]) * eb
+            self._copy_loc(yl, dst_off, xl, _dot(coord, src_strides) * eb, block, eb == 4)
 
-    def _lower_cat(self, nd: IRNode, locs: dict[str, tuple[str, int]]) -> None:
-        so, ax, yl = self.qg.tensors[nd.output], nd.attrs["axis"], locs[nd.output]
-        eb, wide32, outer, out_dim, inner, ax_off = so.elem_bytes, so.elem_bytes == 4, int(math.prod(so.shape[:ax])), so.shape[ax], int(math.prod(so.shape[ax + 1 :])), 0
+    def _lower_cat(self, nd: IRNode, locs: dict[str, Loc]) -> None:
+        so, axis, yl = self.qg.tensors[nd.output], nd.attrs["axis"], locs[nd.output]
+        eb = so.elem_bytes
+        outer = int(math.prod(so.shape[:axis]))
+        out_dim = so.shape[axis]
+        inner = int(math.prod(so.shape[axis + 1 :]))
+        start = 0
         for inp in nd.inputs:
-            d_i = self.qg.tensors[inp].shape[ax]
-            bb = d_i * inner * eb
+            dim = self.qg.tensors[inp].shape[axis]
+            block = dim * inner * eb
             for o in range(outer):
-                self._copy_loc(yl, (o * out_dim + ax_off) * inner * eb, locs[inp], o * bb, bb, wide32)
-            ax_off += d_i
+                dst_off = (o * out_dim + start) * inner * eb
+                self._copy_loc(yl, dst_off, locs[inp], o * block, block, eb == 4)
+            start += dim
 
 
-# --- CompiledGraph & Non-Overlapping Resident Tracking ---
+# --- CompiledGraph and DRAM residency ---
 
-_RESIDENT_MAP: weakref.WeakKeyDictionary[VeltaBackend, weakref.WeakKeyDictionary[CompiledGraph, tuple[int, int]]] = weakref.WeakKeyDictionary()
+# backend -> {compiled graph: (dram_base, dram_used)} for the graphs whose weights and
+# initial states are in that backend's DRAM.
+_RESIDENT_MAP: weakref.WeakKeyDictionary[
+    VeltaBackend, weakref.WeakKeyDictionary[CompiledGraph, tuple[int, int]]
+] = weakref.WeakKeyDictionary()
+# backend -> its _dram_write_seq after our own last write. Any other value means
+# someone else wrote DRAM since, so no graph can count as resident.
 _KNOWN_SEQ: weakref.WeakKeyDictionary[VeltaBackend, int] = weakref.WeakKeyDictionary()
 
 
 @dataclass(eq=False)
 class CompiledGraph:
+    """A compiled program with its DRAM layout. execute() runs it on a backend."""
+
     name: str
     cfg: TileConfig
     program: bytes
@@ -1073,14 +1661,16 @@ class CompiledGraph:
     pos: int = 0
 
     def stats(self) -> dict[str, Any]:
+        plan, proof = self.plan, self.bank_proof
         return {
             "name": self.name, "insts": len(self.insts), "program_bytes": len(self.program),
             "dram_base": self.dram_base, "dram_used": self.dram_used,
-            "static_bytes": self.static_end - self.dram_base, "state_bytes": self.state_end - self.static_end,
-            "peak_sram_bytes": self.plan.peak_sram_bytes, "spills": self.plan.num_spills,
-            "reloads": self.plan.num_reloads, "spill_bytes": self.plan.spill_bytes,
-            "bank_proof_verified": self.bank_proof.verified, "bank_conflicts_static": self.bank_proof.conflicts,
-            "overlap_pairs_static": self.bank_proof.overlap_pairs,
+            "static_bytes": self.static_end - self.dram_base,
+            "state_bytes": self.state_end - self.static_end,
+            "peak_sram_bytes": plan.peak_sram_bytes, "spills": plan.num_spills,
+            "reloads": plan.num_reloads, "spill_bytes": plan.spill_bytes,
+            "bank_proof_verified": proof.verified, "bank_conflicts_static": proof.conflicts,
+            "overlap_pairs_static": proof.overlap_pairs,
         }
 
     def _is_resident(self, backend: VeltaBackend) -> bool:
@@ -1101,6 +1691,7 @@ class CompiledGraph:
         if _KNOWN_SEQ.get(backend) != backend._dram_write_seq:
             _RESIDENT_MAP[backend] = weakref.WeakKeyDictionary()
         reg = _RESIDENT_MAP.setdefault(backend, weakref.WeakKeyDictionary())
+        # Graphs whose DRAM range overlaps ours lose their data now.
         for cg, (lo, hi) in list(reg.items()):
             if cg is not self and not (hi <= self.dram_base or lo >= self.dram_used):
                 del reg[cg]
@@ -1111,26 +1702,32 @@ class CompiledGraph:
         _KNOWN_SEQ[backend] = backend._dram_write_seq
         return True
 
+    def _read(self, backend: VeltaBackend, name: str, addr: int) -> np.ndarray:
+        spec = self.plan.qgraph.tensors[name]
+        return unpack_array(backend.read_dram(addr, spec.nbytes), spec.shape, spec.dtype)
+
     def read_states(self, backend: VeltaBackend) -> dict[str, np.ndarray]:
         qg = self.plan.qgraph
-        return {nm: unpack_array(backend.read_dram(self.plan.dram_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.states}
+        return {nm: self._read(backend, nm, self.plan.dram_addrs[nm]) for nm in qg.states}
 
     def write_states(self, backend: VeltaBackend, states: dict[str, np.ndarray]) -> None:
-        qg, was_res = self.plan.qgraph, self._is_resident(backend)
+        qg = self.plan.qgraph
+        was_resident = self._is_resident(backend)
         for nm in states:
             if nm not in qg.states:
                 raise KeyError(f"Unknown state {nm!r} for graph {self.name!r}")
         for nm, arr in states.items():
-            sp = qg.tensors[nm]
-            backend.write_dram(self.plan.dram_addrs[nm], pack_array(np.asarray(arr).reshape(sp.shape), sp.dtype))
-        if was_res:
+            spec = qg.tensors[nm]
+            raw = pack_array(np.asarray(arr).reshape(spec.shape), spec.dtype)
+            backend.write_dram(self.plan.dram_addrs[nm], raw)
+        if was_resident:
             _KNOWN_SEQ[backend] = backend._dram_write_seq
 
     def reset_states(self, backend: VeltaBackend) -> None:
-        qg, was_res = self.plan.qgraph, self._is_resident(backend)
-        for nm, blob in qg.init_state_blobs.items():
+        was_resident = self._is_resident(backend)
+        for nm, blob in self.plan.qgraph.init_state_blobs.items():
             backend.write_dram(self.plan.dram_addrs[nm], blob)
-        if was_res:
+        if was_resident:
             _KNOWN_SEQ[backend] = backend._dram_write_seq
         if self.pos_patches:
             self.set_pos(0)
@@ -1138,7 +1735,7 @@ class CompiledGraph:
             self.pos = 0
 
     def set_pos(self, pos: int) -> None:
-        """Patch dynamic row-write DMA DRAM addresses in-place for decode step `pos` (zero recompile)."""
+        """Point the state row-write DMAs at position `pos`, patching the program in place."""
         if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
             raise ValueError(f"pos must be a non-negative int, got {pos!r}")
         if not self.pos_patches or pos == self.pos:
@@ -1146,45 +1743,64 @@ class CompiledGraph:
             return
         for _, _, _, max_pos in self.pos_patches:
             if pos >= max_pos:
-                raise IndexError(f"pos={pos} out of bounds for max_pos={max_pos} in graph {self.name!r}")
+                raise IndexError(
+                    f"pos={pos} out of bounds for max_pos={max_pos} in graph {self.name!r}"
+                )
         prog = bytearray(self.program)
-        for idx, base_da, step_b, _ in self.pos_patches:
-            orig = self.insts[idx]
-            patched = dma_store(orig.sram_addr, base_da + pos * step_b, orig.size, slot=orig.slot)
-            self.insts[idx] = patched
-            prog[idx * 16 : (idx + 1) * 16] = patched.encode()
+        for idx, base_addr, pos_bytes, _ in self.pos_patches:
+            old = self.insts[idx]
+            new = dma_store(old.sram_addr, base_addr + pos * pos_bytes, old.size, slot=old.slot)
+            self.insts[idx] = new
+            prog[idx * 16 : (idx + 1) * 16] = new.encode()
         self.program = bytes(prog)
         self.pos = pos
 
     def execute(
-        self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *, dram_top: int | None = None, read_outputs: bool = True
+        self, backend: VeltaBackend, inputs: dict[str, np.ndarray], *,
+        dram_top: int | None = None, read_outputs: bool = True,
     ) -> tuple[dict[str, np.ndarray], ExecResult]:
+        """Run on `backend` and return (outputs by name, ExecResult).
+
+        dram_top raises the DRAM size passed to the backend, for programs that share it.
+        """
         qg = self.plan.qgraph
         packed = pack_inputs(self.name, qg.inputs, qg.tensors, qg.gather_bounds, inputs)
         self.load_into(backend)
-        for inp_nm, raw in packed.items():
-            backend.write_dram(self.plan.dram_addrs[inp_nm], raw)
+        for nm, raw in packed.items():
+            backend.write_dram(self.plan.dram_addrs[nm], raw)
         _KNOWN_SEQ[backend] = backend._dram_write_seq
         exec_dram = max(self.dram_used, 0 if dram_top is None else int(dram_top))
         res = backend.execute(self.program, exec_dram)
-        if (reg := _RESIDENT_MAP.get(backend)) is not None:
+        # The backend may place the program above exec_dram, over graphs resident there.
+        reg = _RESIDENT_MAP.get(backend)
+        if reg is not None:
             for cg, (_, hi) in list(reg.items()):
                 if hi > exec_dram:
                     del reg[cg]
         _KNOWN_SEQ[backend] = backend._dram_write_seq
-        outs = {nm: unpack_array(backend.read_dram(self.plan.output_addrs[nm], qg.tensors[nm].nbytes), qg.tensors[nm].shape, qg.tensors[nm].dtype) for nm in qg.outputs} if read_outputs else {}
+        outs = {}
+        if read_outputs:
+            outs = {nm: self._read(backend, nm, self.plan.output_addrs[nm]) for nm in qg.outputs}
         return outs, res
 
 
 def compile_graph(
-    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None, *, dram_base: int = 0
+    graph: IRGraph, cfg: TileConfig = RTL_EXACT_CFG, fmt_overrides: dict[str, str] | None = None,
+    *, dram_base: int = 0,
 ) -> CompiledGraph:
     """Compile an IRGraph: quantize, allocate SRAM (Belady), lower, then run the bank check."""
     qg = pass_quantize(graph, fmt_overrides=fmt_overrides)
     plan = pass_allocate_sram(qg, cfg, dram_base=dram_base)
-    low = _Lowerer(plan)
-    insts = low.lower()
+    lowerer = _Lowerer(plan)
+    insts = lowerer.lower()
     proof = verify_zero_bank_conflicts(insts, cfg)
     if not proof.verified:
-        raise RuntimeError(f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}")
-    return CompiledGraph(graph.name, cfg, encode_program(insts), insts, proof, plan, plan.dram_base, plan.static_end, plan.state_end, plan.dram_used, tuple(low.pos_patches))
+        raise RuntimeError(
+            f"Static 0-bank-conflict verification failed for {graph.name!r}: {proof.detail}"
+        )
+    return CompiledGraph(
+        name=graph.name, cfg=cfg, program=encode_program(insts), insts=insts,
+        bank_proof=proof, plan=plan, dram_base=plan.dram_base, static_end=plan.static_end,
+        state_end=plan.state_end, dram_used=plan.dram_used,
+        pos_patches=tuple(lowerer.pos_patches),
+    )
