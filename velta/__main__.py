@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import os
 import sys
+
 import numpy as np
 
 from velta import __version__
@@ -16,7 +17,6 @@ from velta.runner import load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import SafetensorsStore, resolve_model_path
-
 
 # Timing configs selectable with `velta run --cfg`. Only RTL_EXACT_CFG is calibrated to RTL.
 RUN_CFGS: dict[str, tuple[str, TileConfig]] = {

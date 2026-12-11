@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum, IntFlag
-import operator
 
 ISA_VERSION = "v0.2"
 INST_BYTES = 16

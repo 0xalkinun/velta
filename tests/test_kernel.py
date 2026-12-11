@@ -9,8 +9,8 @@ import pytest
 
 from helpers import cosine, swiglu
 from velta.compiler import verify_zero_bank_conflicts
-from velta.isa import GemmFmt, dma_load, gemm, halt
 from velta.dsl import KernelBuilder, kernel
+from velta.isa import GemmFmt, dma_load, gemm, halt
 from velta.quant import dequantize, quantize
 from velta.runtime import SimBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG

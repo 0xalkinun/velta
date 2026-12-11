@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
-from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
-from typing import Any
 import uuid
 import weakref
+from pathlib import Path
+from typing import Any
 
 from velta.runtime import ExecResult, VeltaBackend
 from velta.sim import RTL_EXACT_CFG, TileConfig, TileSim
@@ -359,10 +360,8 @@ class NativeBackend(VeltaBackend):
         self.close()
 
     def __del__(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
     def write_dram(self, addr: int, data: bytes) -> None:
         _check_u64(addr, "DRAM address")

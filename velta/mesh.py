@@ -19,8 +19,14 @@ from typing import Any
 import numpy as np
 
 from velta.compiler import (
-    BankProof, CompiledGraph, compile_graph, gather_bounds, linear_fmt, live_tensors,
-    pack_inputs, verify_zero_bank_conflicts,
+    BankProof,
+    CompiledGraph,
+    compile_graph,
+    gather_bounds,
+    linear_fmt,
+    live_tensors,
+    pack_inputs,
+    verify_zero_bank_conflicts,
 )
 from velta.helpers import align, is_int
 from velta.ir import IRGraph, IRNode, TensorSpec

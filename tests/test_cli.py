@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from helpers import SMOLLM
 import velta.__main__ as cli
+from helpers import SMOLLM
 from velta.__main__ import RUN_CFGS, _cfg_label, main
 from velta.sim import EDGE_LPDDR5X_CFG, KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path

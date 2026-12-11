@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import struct
+from pathlib import Path
 from typing import Any, BinaryIO, Literal, overload
+
 import numpy as np
 
 from velta.helpers import align

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lines per module
+    name: Lint and size
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -23,6 +23,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      # Rules and line length are in pyproject.toml.
+      - name: Ruff
+        run: |
+          pip install ruff
+          ruff check .
       # Print the size of each module so growth shows on every run.
       - name: Count lines in velta/
         run: python scripts/sz.py
