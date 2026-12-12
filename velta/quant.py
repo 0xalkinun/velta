@@ -184,19 +184,21 @@ def dequantize(qt: QuantTensor) -> np.ndarray:
     return (qt.data.view(np.int8).astype(np.float32) * scales).reshape(qt.shape)
 
 
-def gptq_mx4(w: np.ndarray, h: np.ndarray, damp: float = 0.01) -> np.ndarray:
+GPTQ_DAMP = 0.01  # added to the Hessian diagonal, as a share of its mean
+
+
+def gptq_mx4(w: np.ndarray, h: np.ndarray) -> np.ndarray:
     """MX4 values for a weight w [N, K] with a smaller output error than quantize(w, "mx4") on inputs x (GPTQ).
 
     h [K, K] is the mean of x x^T over the inputs. Each block keeps the scale quantize picks for w. GPTQ rounds
     one column at a time and spreads the rounding error over the columns not yet rounded (Frantar et al. 2022,
     arXiv:2210.17323). The result is on the MX4 grid, so dequantize(quantize(result, "mx4")) returns it exactly.
     """
-    exp = quantize(w, "mx4").scales.astype(np.int32)  # [N, K/32]
-    scale = np.repeat(np.where(exp > 0, np.ldexp(1.0, exp - E8M0_BIAS), 0.0), GROUP_SIZE, axis=-1)
+    scale = np.repeat(_e8m0_to_scale(quantize(w, "mx4").scales), GROUP_SIZE, axis=-1)  # 0 for all-zero blocks
     w = np.array(w, dtype=np.float64)
     k = w.shape[1]
     # u is the upper Cholesky factor of the damped inverse of h.
-    u = np.linalg.cholesky(np.linalg.inv(h + damp * np.mean(np.diag(h)) * np.eye(k))).T
+    u = np.linalg.cholesky(np.linalg.inv(h + GPTQ_DAMP * np.mean(np.diag(h)) * np.eye(k))).T
     q = np.zeros_like(w)
     for b in range(0, k, GROUP_SIZE):
         end = b + GROUP_SIZE

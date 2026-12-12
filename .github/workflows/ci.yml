@@ -32,8 +32,8 @@ jobs:
           clang-format --dry-run -Werror velta/csrc/*.cpp velta/csrc/*.h
       # Print the size of each module, and fail if velta/ grows past the ceiling, like tinygrad.
       # Raise the ceiling only on purpose, in the change that needs the lines.
-      - name: Count lines in velta/ (ceiling 7339)
-        run: MAX_LINE_COUNT=7339 python scripts/sz.py
+      - name: Count lines in velta/ (ceiling 7358)
+        run: MAX_LINE_COUNT=7358 python scripts/sz.py
 
   test:
     name: Python ${{ matrix.python }}, ${{ matrix.deps }}

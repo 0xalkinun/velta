@@ -16,7 +16,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
 from velta.quant import FORMATS
-from velta.runner import accuracy_stats, default_head_fmt, gptq_model, hf_hidden, load_model
+from velta.runner import GPTQ_SEQ_LEN, GPTQ_SEQS, accuracy_stats, default_head_fmt, gptq_model, hf_hidden, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import resolve_model_path
@@ -231,12 +231,14 @@ def _gptq(ns: argparse.Namespace) -> int:
         text = Path(ns.calib_text).read_text(encoding="utf-8")
     except OSError as exc:
         raise CliError(f"cannot read {ns.calib_text}: {exc.strerror}") from None
+    except UnicodeDecodeError:
+        raise CliError(f"{ns.calib_text} is not UTF-8 text") from None
     import transformers
     transformers.logging.set_verbosity_error()
     transformers.logging.disable_progress_bar()
     try:
         n = gptq_model(model_dir, text, out_dir)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:  # OSError: such as a leftover OUT_DIR.tmp
         raise CliError(str(exc)) from None
     print(f"wrote {out_dir}: {n} linear weights rounded to MX4 by GPTQ; run it with --fmt mx4")
     return 0
@@ -276,7 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     ap_acc.add_argument("--ref", metavar="MODEL", help="float32 reference model, such as the source of a gptq copy")
     ap_acc.add_argument("--check-sim", type=int, default=0, metavar="N", help="also run the first N tokens on TileSim")
     gp.add_argument("model", help="Hugging Face repo id in the local cache, or a local model directory")
-    gp.add_argument("calib_text", help="UTF-8 text file with at least 262,144 tokens (512 x 512) of calibration text")
+    n_calib = f"{GPTQ_SEQS * GPTQ_SEQ_LEN:,} tokens ({GPTQ_SEQS} x {GPTQ_SEQ_LEN})"
+    gp.add_argument("calib_text", help=f"UTF-8 text file with at least {n_calib} of calibration text")
     gp.add_argument("out_dir", help="new directory for the rounded model")
     ns = ap.parse_args(argv)
     if ns.version:
