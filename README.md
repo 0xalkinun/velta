@@ -123,8 +123,7 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8
 Tool: float32 Hugging Face `transformers` on a CPU with Velta's quantized linear weights.
 SmolLM-135M on a 7,494-token public-domain English text (`tests/accuracy_text.txt`: a
 story, a government leaflet, a play, recipes and tables, and C code; sources in
-`tests/accuracy_text_source.txt`). Top-1 binomial standard error is about 0.2 points for
-MX8 and 0.5 for MX4. It is one text, not a general accuracy claim. See
+`tests/accuracy_text_source.txt`). It is one text, not a general accuracy claim. See
 [guide section 4](docs/guide.md#check-accuracy-against-transformers) for method, `TileSim`
 cross-checks, and the token-id script.
 
@@ -157,9 +156,8 @@ fp32, 7494 tokens: perplexity 12.77
 mx4 layers, mx8 head, 5.09 bits/weight: perplexity 16.58 | top-1 match 74.4% | KL 0.2683
 ```
 
-Qwen3.5-0.8B on the same text as 7,180 Qwen token ids (`tests/accuracy_text_qwen.json`;
-top-1 standard error about 0.15 points for MX8 and 0.45 for MX4; same caveat. MX8 is 8.26
-bits because the small GatedDeltaNet gate weights stay bf16):
+Qwen3.5-0.8B on the same text as 7,180 Qwen token ids (`tests/accuracy_text_qwen.json`).
+MX8 is 8.26 bits because the small GatedDeltaNet gate weights stay bf16:
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: |

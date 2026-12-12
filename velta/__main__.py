@@ -207,6 +207,8 @@ def _accuracy(ns: argparse.Namespace) -> int:
         f"{ns.fmt} layers, {head_fmt} head, {bits:.2f} bits/weight: perplexity {st['ppl']:.2f} | "
         f"top-1 match {100 * st['top1']:.1f}% | KL {st['kl']:.4f}"
     )
+    if ns.check_sim > 1024:
+        raise CliError("--check-sim is at most 1024, the scoring window")
     n = min(ns.check_sim, len(ids))
     if n > 0:
         # Run the same weights on TileSim and compare with the transformers logits.
