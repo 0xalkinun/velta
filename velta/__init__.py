@@ -1,4 +1,7 @@
-"""Velta: 8-opcode ISA, 10-op algebraic IR, 3-pass compiler, eDSL, and runtime."""
+"""Velta: compiler and cycle-level simulator for a small AI accelerator design.
+
+Start with velta.compile (PyTorch), velta.IRGraph, @velta.kernel or velta.load_model. Docs: docs/guide.md.
+"""
 
 from typing import Any
 
