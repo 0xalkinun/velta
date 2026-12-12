@@ -13,7 +13,7 @@ from helpers import QWEN35, SMOLLM, cosine
 from velta.compiler import compile_graph
 from velta.helpers import align
 from velta.ir import IRGraph
-from velta.runner import _parse_spec, accuracy_stats, default_head_fmt, hf_logits, load_model
+from velta.runner import _parse_spec, accuracy_stats, default_head_fmt, hf_hidden, load_model
 from velta.runtime import SimBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG
 from velta.weights import resolve_model_path
@@ -398,10 +398,19 @@ def test_accuracy_files_hold_the_same_text():
     assert texts[0] == texts[1]
 
 
+def test_accuracy_stats_does_not_depend_on_rows() -> None:
+    rng = np.random.default_rng(0)
+    ids = rng.integers(0, 50, 37).tolist()
+    ref, out = ((rng.standard_normal((37, 8)), rng.standard_normal((50, 8))) for _ in range(2))
+    assert accuracy_stats(ref, out, ids, rows=5) == pytest.approx(accuracy_stats(ref, out, ids, rows=64))
+    same = accuracy_stats(ref, ref, ids, rows=5)
+    assert (same["ppl"], same["top1"], same["kl"]) == pytest.approx((same["ref_ppl"], 1.0, 0.0))
+
+
 @pytest.fixture(scope="module")
-def fp32_text_logits() -> np.ndarray:
+def fp32_text_hidden() -> tuple[np.ndarray, np.ndarray]:
     pytest.importorskip("transformers")
-    return hf_logits(resolve_model_path(SMOLLM), TEXT_IDS)[0]
+    return hf_hidden(resolve_model_path(SMOLLM), TEXT_IDS)[0]
 
 
 @pytest.mark.slow
@@ -416,12 +425,11 @@ def fp32_text_logits() -> np.ndarray:
         ("mx4", "mx4", 4.25, 1.95, 0.49, 0.70),
     ],
 )
-def test_smollm_accuracy_on_text(fp32_text_logits, fmt, head_fmt, bits, max_ppl_ratio, min_top1, max_kl) -> None:
-    ref = fp32_text_logits
-    logits, bits_per_weight = hf_logits(resolve_model_path(SMOLLM), TEXT_IDS, fmt, head_fmt)
-    stats = accuracy_stats(ref, logits, TEXT_IDS)
+def test_smollm_accuracy_on_text(fp32_text_hidden, fmt, head_fmt, bits, max_ppl_ratio, min_top1, max_kl) -> None:
+    out, bits_per_weight = hf_hidden(resolve_model_path(SMOLLM), TEXT_IDS, fmt, head_fmt)
+    stats = accuracy_stats(fp32_text_hidden, out, TEXT_IDS)
     assert bits_per_weight == pytest.approx(bits, abs=0.005)
-    assert stats["ppl"] <= max_ppl_ratio * accuracy_stats(ref, ref, TEXT_IDS)["ppl"]
+    assert stats["ppl"] <= max_ppl_ratio * stats["ref_ppl"]
     assert stats["top1"] >= min_top1
     assert stats["kl"] <= max_kl
 
@@ -434,13 +442,13 @@ def test_qwen35_mx4_accuracy_on_text() -> None:
     pytest.importorskip("transformers.models.qwen3_5", reason="this transformers version has no Qwen3.5 support")
     ids = json.loads((Path(__file__).parent / "accuracy_text_qwen.json").read_text(encoding="utf-8"))["ids"]
     model_dir = resolve_model_path(QWEN35)
-    ref, _ = hf_logits(model_dir, ids)
-    logits, bits_per_weight = hf_logits(model_dir, ids, "mx4")
-    stats = accuracy_stats(ref, logits, ids)
+    ref, _ = hf_hidden(model_dir, ids)
+    out, bits_per_weight = hf_hidden(model_dir, ids, "mx4")
+    stats = accuracy_stats(ref, out, ids)
     # 5.61, not 5.60: the GatedDeltaNet in_proj_a and in_proj_b stay bf16, as in load_model.
     assert bits_per_weight == pytest.approx(5.61, abs=0.005)
     # Bounds sit about 3 points of top-1 below the README values (ppl 11.61 vs 9.88, top-1 80.1%, KL 0.124).
-    assert stats["ppl"] <= 1.22 * accuracy_stats(ref, ref, ids)["ppl"]
+    assert stats["ppl"] <= 1.22 * stats["ref_ppl"]
     assert stats["top1"] >= 0.77
     assert stats["kl"] <= 0.15
 
@@ -454,7 +462,8 @@ def test_smollm_simulator_matches_transformers_with_the_same_weights() -> None:
     ids = TEXT_IDS[:64]
     model = load_model(SMOLLM, fmt="mx8", max_ctx=64)
     sim = np.stack([model.step(t)[0] for t in ids])
-    fast, _ = hf_logits(model.model_dir, ids, "mx8")
+    (hidden, head), _ = hf_hidden(model.model_dir, ids, "mx8")
+    fast = hidden @ head.T
     assert np.mean([cosine(a, b) for a, b in zip(sim, fast)]) >= 0.999
     assert np.mean(sim.argmax(-1) == fast.argmax(-1)) >= 0.9
 

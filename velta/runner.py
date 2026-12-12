@@ -284,15 +284,15 @@ def default_head_fmt(fmt: str, head_fmt: str | None = None) -> str:
     return head_fmt or ("mx8" if fmt == "mx4" else fmt)
 
 
-def hf_logits(
-    model_dir: Path, ids: Sequence[int], fmt: str | None = None, head_fmt: str | None = None
-) -> tuple[np.ndarray, float]:
-    """Teacher-forced logits from fp32 Hugging Face transformers, and the mean bits per linear weight.
+def hf_hidden(
+    model_dir: Path, ids: Sequence[int], fmt: str | None = None, head_fmt: str | None = None, window: int = 1024
+) -> tuple[tuple[np.ndarray, np.ndarray], float]:
+    """(final hidden states, output head weight) from fp32 Hugging Face transformers, and mean bits per linear weight.
 
+    The logits are hidden @ head.T. ids run in windows of `window` tokens with no overlap, each with an empty context.
     With fmt, each linear weight takes its value after Velta quantizes it, as in load_model: fmt in the layers and
     default_head_fmt(fmt, head_fmt) in the untied output head. The GatedDeltaNet in_proj_a and in_proj_b stay bf16,
-    as in _build_gdn_layer. Needs torch and transformers. Tested on SmolLM-135M
-    and Qwen3.5-0.8B.
+    as in _build_gdn_layer. Needs torch and transformers. Tested on SmolLM-135M and Qwen3.5-0.8B.
     """
     import torch
     from transformers import AutoModelForCausalLM
@@ -311,8 +311,11 @@ def hf_logits(
             numel += mod.weight.numel()
             bits += mod.weight.numel() * (32 if f is None else BITS_PER_ELEM[f])
             if f is not None:
-                mod.weight.copy_(torch.from_numpy(dequantize(quantize(mod.weight.detach().numpy(), f))))
-        return hf(torch.tensor([list(ids)])).logits[0].numpy(), bits / numel
+                for rows in mod.weight.detach().split(4096):  # in row blocks, to bound memory
+                    rows.copy_(torch.from_numpy(dequantize(quantize(rows.numpy(), f))))
+        starts = range(0, len(ids), window)
+        hidden = [hf.base_model(torch.tensor([list(ids[s : s + window])])).last_hidden_state[0] for s in starts]
+        return (torch.cat(hidden).numpy(), head.weight.detach().numpy()), bits / numel
 
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
@@ -321,13 +324,22 @@ def _log_softmax(logits: np.ndarray) -> np.ndarray:
     return z - np.log(np.exp(z).sum(-1, keepdims=True))
 
 
-def accuracy_stats(ref: np.ndarray, logits: np.ndarray, ids: Sequence[int]) -> dict[str, float]:
-    """Perplexity of ids under logits, then top-1 agreement and mean KL(ref || logits) over all positions."""
-    lp = _log_softmax(ref)
-    lq = _log_softmax(logits)
-    nll = -lq[np.arange(len(ids) - 1), np.asarray(ids[1:])].mean()
-    kl = (np.exp(lp) * (lp - lq)).sum(-1).mean()
-    return {"ppl": float(np.exp(nll)), "top1": float((ref.argmax(-1) == logits.argmax(-1)).mean()), "kl": float(kl)}
+def accuracy_stats(ref: tuple, out: tuple, ids: Sequence[int], rows: int = 128) -> dict[str, float]:
+    """Perplexity of ids under ref and under out, then top-1 agreement and mean KL(ref || out) over all positions.
+
+    ref and out are (hidden, head) pairs from hf_hidden. The logits are made `rows` positions at a time.
+    """
+    nll = np.zeros(2)
+    kl = top1 = 0.0
+    nxt = np.asarray(ids[1:])
+    for s in range(0, len(ids), rows):
+        lp, lq = (_log_softmax(hidden[s : s + rows] @ head.T) for hidden, head in (ref, out))
+        t = nxt[s : s + rows]
+        nll -= [lg[np.arange(len(t)), t].sum() for lg in (lp, lq)]
+        kl += (np.exp(lp) * (lp - lq)).sum()
+        top1 += (lp.argmax(-1) == lq.argmax(-1)).sum()
+    ref_ppl, ppl = np.exp(nll / (len(ids) - 1))
+    return {"ref_ppl": float(ref_ppl), "ppl": float(ppl), "top1": float(top1 / len(ids)), "kl": float(kl / len(ids))}
 
 
 def _agg_exec(results: list[ExecResult]) -> ExecResult:

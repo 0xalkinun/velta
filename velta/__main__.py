@@ -16,7 +16,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
 from velta.quant import FORMATS
-from velta.runner import accuracy_stats, default_head_fmt, hf_logits, load_model
+from velta.runner import accuracy_stats, default_head_fmt, hf_hidden, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import resolve_model_path
@@ -199,21 +199,22 @@ def _accuracy(ns: argparse.Namespace) -> int:
     transformers.logging.set_verbosity_error()
     transformers.logging.disable_progress_bar()
     head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
-    ref, _ = hf_logits(model_dir, ids)
-    logits, bits = hf_logits(model_dir, ids, ns.fmt, head_fmt)
-    st = accuracy_stats(ref, logits, ids)
-    print(f"fp32, {len(ids)} tokens: perplexity {accuracy_stats(ref, ref, ids)['ppl']:.2f}")
+    ref, _ = hf_hidden(model_dir, ids)
+    out, bits = hf_hidden(model_dir, ids, ns.fmt, head_fmt)
+    st = accuracy_stats(ref, out, ids)
+    print(f"fp32, {len(ids)} tokens: perplexity {st['ref_ppl']:.2f}")
     print(
         f"{ns.fmt} layers, {head_fmt} head, {bits:.2f} bits/weight: perplexity {st['ppl']:.2f} | "
         f"top-1 match {100 * st['top1']:.1f}% | KL {st['kl']:.4f}"
     )
     n = min(ns.check_sim, len(ids))
     if n > 0:
-        # Run the same weights on TileSim and compare with the transformers logits above.
+        # Run the same weights on TileSim and compare with the transformers logits.
         model = load_model(model_dir, fmt=ns.fmt, head_fmt=head_fmt, max_ctx=n)
         sim = np.stack([model.step(t)[0] for t in ids[:n]])
+        logits = out[0][:n] @ out[1].T
         cos = np.mean([_cos(a, b) for a, b in zip(sim, logits)])
-        same = int(np.sum(sim.argmax(-1) == logits[:n].argmax(-1)))
+        same = int(np.sum(sim.argmax(-1) == logits.argmax(-1)))
         print(f"TileSim, first {n} tokens: mean logit cosine {cos:.4f} | same top-1 at {same} of {n} positions")
     return 0
 
