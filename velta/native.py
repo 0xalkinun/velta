@@ -207,10 +207,9 @@ class NativeBackend(VeltaBackend):
         _check_u64(dram_size, "dram_size", positive=True, overflow_exc=ValueError)
         _check_u64(ctrl_size, "ctrl_size", overflow_exc=ValueError)
         _check_u64(dram_offset, "dram_offset", overflow_exc=ValueError)
-        # Whole ms, rounded up. 0 means no timeout on Verilator, but libvelta reads it as 30 s on MMIO.
-        least = 1 if kind == "mmio" else 0
-        if not (math.isfinite(timeout_ms) and least <= math.ceil(timeout_ms) <= 0xFFFFFFFF):
-            raise ValueError(f"timeout_ms must be in [{least}, 2^32-1] (got {timeout_ms})")
+        # Whole ms, rounded up. 0 means no timeout on Verilator and 30 s on MMIO.
+        if not (math.isfinite(timeout_ms) and 0 <= math.ceil(timeout_ms) <= 0xFFFFFFFF):
+            raise ValueError(f"timeout_ms must be in [0, 2^32-1] (got {timeout_ms})")
         clk_val = float(clk_mhz)
         if not math.isfinite(clk_val) or clk_val < 0.0:
             raise ValueError(f"clk_mhz must be finite and non-negative (got {clk_mhz})")
