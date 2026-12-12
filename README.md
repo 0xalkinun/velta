@@ -121,17 +121,19 @@ velta run Qwen/Qwen3.5-0.8B --token-ids 760,6511,314,9338,369 --max-tokens 8
 ### Accuracy
 
 Tool: float32 Hugging Face `transformers` on a CPU with Velta's quantized linear weights.
-SmolLM-135M on a 519-token English text (`tests/accuracy_text.json`; one genre, top-1
-standard error about 1 point for MX8 and 2 for MX4, so a regression check, not a general
-accuracy claim). See [guide section 4](docs/guide.md#check-accuracy-against-transformers)
-for method, `TileSim` cross-checks, and the token-id script.
+SmolLM-135M on a 7,494-token public-domain English text (`tests/accuracy_text.txt`: a
+story, a government leaflet, a play, recipes and tables, and C code; sources in
+`tests/accuracy_text_source.txt`). Top-1 binomial standard error is about 0.2 points for
+MX8 and 0.5 for MX4. It is one text, not a general accuracy claim. See
+[guide section 4](docs/guide.md#check-accuracy-against-transformers) for method, `TileSim`
+cross-checks, and the token-id script.
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: |
-| float32 | 32 | 9.99 | 100% | 0 |
-| MX8 | 8.25 | 10.02 | 95.6% | 0.0059 |
-| MX4 layers, MX8 head (the default for MX4) | 5.09 | 12.94 | 77.1% | 0.2275 |
-| MX4 layers, MX4 head | 4.25 | 18.44 | 52.0% | 0.6394 |
+| float32 | 32 | 12.77 | 100% | 0 |
+| MX8 | 8.25 | 12.84 | 96.0% | 0.0048 |
+| MX4 layers, MX8 head (the default for MX4) | 5.09 | 16.58 | 74.4% | 0.2683 |
+| MX4 layers, MX4 head | 4.25 | 25.16 | 58.1% | 0.7050 |
 
 MX4 costs real accuracy. With `--fmt mx4`, `velta run` and `load_model` keep the output
 head at MX8; pass `--head-fmt mx4` (`head_fmt="mx4"`) to quantize it too. `velta accuracy`
@@ -151,24 +153,24 @@ velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
 ```
 
 ```text
-fp32, 519 tokens: perplexity 9.99
-mx4 layers, mx8 head, 5.09 bits/weight: perplexity 12.94 | top-1 match 77.1% | KL 0.2275
+fp32, 7494 tokens: perplexity 12.77
+mx4 layers, mx8 head, 5.09 bits/weight: perplexity 16.58 | top-1 match 74.4% | KL 0.2683
 ```
 
-Qwen3.5-0.8B on the same text as 512 Qwen token ids (`tests/accuracy_text_qwen.json`;
-top-1 standard error about 0.6 points for MX8 and 2 for MX4; same caveats. MX8 is 8.26
+Qwen3.5-0.8B on the same text as 7,180 Qwen token ids (`tests/accuracy_text_qwen.json`;
+top-1 standard error about 0.15 points for MX8 and 0.45 for MX4; same caveat. MX8 is 8.26
 bits because the small GatedDeltaNet gate weights stay bf16):
 
 | Weights | Bits per weight | Perplexity | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: |
-| float32 | 32 | 9.88 | 100% | 0 |
-| MX8 | 8.26 | 9.94 | 98.0% | 0.0009 |
-| MX4 layers, MX8 head (the default for MX4) | 5.61 | 11.61 | 80.1% | 0.1239 |
-| MX4 layers, MX4 head | 4.26 | 11.97 | 76.2% | 0.1618 |
+| float32 | 32 | 11.63 | 100% | 0 |
+| MX8 | 8.26 | 11.64 | 98.4% | 0.0010 |
+| MX4 layers, MX8 head (the default for MX4) | 5.61 | 13.35 | 83.3% | 0.1228 |
+| MX4 layers, MX4 head | 4.26 | 13.77 | 80.1% | 0.1515 |
 
-MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but perplexity still rises 21% with MX4
-everywhere (SmolLM-135M: 85%) and 18% with the default MX8 head (SmolLM-135M: 30%). The
-top token differs from float32 at 20% to 24% of positions. Needs a `transformers` release
+MX4 costs Qwen3.5-0.8B less than SmolLM-135M, but perplexity still rises 18% with MX4
+everywhere (SmolLM-135M: 97%) and 15% with the default MX8 head (SmolLM-135M: 30%). The
+top token differs from float32 at 17% to 20% of positions. Needs a `transformers` release
 with Qwen3.5 (tested with 5.27.1). Use `--fmt mx8`, or add `--head-fmt mx4`, for the other
 rows, or drop `--check-sim 16` to skip the `TileSim` (`RTL_EXACT_CFG`) cross-check:
 
@@ -177,9 +179,9 @@ velta accuracy Qwen/Qwen3.5-0.8B tests/accuracy_text_qwen.json --fmt mx4 --check
 ```
 
 ```text
-fp32, 512 tokens: perplexity 9.88
-mx4 layers, mx8 head, 5.61 bits/weight: perplexity 11.61 | top-1 match 80.1% | KL 0.1239
-TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 positions
+fp32, 7180 tokens: perplexity 11.63
+mx4 layers, mx8 head, 5.61 bits/weight: perplexity 13.35 | top-1 match 83.3% | KL 0.1228
+TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 15 of 16 positions
 ```
 
 ## Compile a PyTorch module
@@ -289,7 +291,7 @@ Pytest skips tests whose optional pieces are missing and lists what to install. 
 | `velta/__main__.py` | `velta` command line |
 | `scripts/sz.py` | Prints the line count of each module; CI fails over a set ceiling |
 | `scripts/accuracy_ids.py` | Builds the token id files for `velta accuracy` |
-| `tests/` | pytest tests and the accuracy token id files |
+| `tests/` | pytest tests, the accuracy text, and its token id files |
 | `docs/guide.md` | Guide: IR, kernels, PyTorch, LLM runner, multi-tile, C++ runtime, tests |
 | `docs/isa.md` | ISA and memory model |
 | `.github/workflows/ci.yml` | CI: lint, line count, and tests |

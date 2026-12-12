@@ -323,9 +323,10 @@ the `hf download` command and exits with status 2.
 `velta accuracy` runs float32 Hugging Face `transformers` on a CPU twice on a JSON
 token-ID file. The first run uses the original weights. The second unties the output head
 from the embedding and sets each linear weight to Velta's quantized value, as `load_model`
-does. It prints perplexity, top-1 match (share of positions matching the float32 top
-token), and mean KL divergence from float32 in nats. It also prints bits per weight for
-the layers and output head; the embedding runs on the host in float32. Needs
+does. It scores the text in windows of 1,024 tokens with no overlap, and each window starts
+with an empty context. It prints perplexity, top-1 match (share of positions matching the
+float32 top token), and mean KL divergence from float32 in nats. It also prints bits per
+weight for the layers and output head; the embedding runs on the host in float32. Needs
 `pip install -e '.[torch,hf]'` ([README](../README.md#accuracy) shows a CPU-only torch
 install for Linux).
 
@@ -336,44 +337,42 @@ output head at MX8 by default:
 
 - **SmolLM-135M:** the output head (49,152 x 576, shared with embedding) is the most
   sensitive weight. With bf16 layers and an MX4 head (`--fmt bf16 --head-fmt mx4`),
-  perplexity is 14.02, worse than MX4 in all 30 layers with an MX8 head (12.94). The
+  perplexity is 18.78, worse than MX4 in all 30 layers with an MX8 head (16.58). The
   checkpoint is bf16, so bf16 layers lose nothing. So `load_model` and `velta run` keep the head at
   MX8 with `fmt="mx4"` (`--fmt mx4`) unless you pass `head_fmt="mx4"` (`--head-fmt mx4`).
 - **Qwen3.5-0.8B:** the output head (248,320 x 1,024, shared with embedding) holds 34% of
   linear weights. GatedDeltaNet keeps small `in_proj_a` and `in_proj_b` weights in bf16
   (as `load_model` does), so MX8 is 8.26 bits/weight, not 8.25. Here the head is not the
-  main cost: bf16 layers with an MX4 head give perplexity 10.21
-  (`--fmt bf16 --head-fmt mx4`). The MX8 head lowers perplexity from 11.97 to 11.61 and
-  raises top-1 match from 76.2% to 80.1%, for 1.35 more bits/weight.
+  main cost: bf16 layers with an MX4 head give perplexity 12.04
+  (`--fmt bf16 --head-fmt mx4`). The MX8 head lowers perplexity from 13.77 to 13.35 and
+  raises top-1 match from 80.1% to 83.3%, for 1.35 more bits/weight.
 
 The tables use `transformers` because it runs in seconds, though it skips `TileSim` and
 does not round activations to bf16. `--check-sim N` also runs the first N tokens on
 `TileSim` (`RTL_EXACT_CFG`) with the same weights and prints mean logit cosine similarity
 and top-1 agreement. On SmolLM-135M (first 64 tokens, MX8, `RTL_EXACT_CFG`), mean cosine
-is 0.9999 and top-1 matches at 64 of 64 positions (about 40 seconds on a desktop CPU):
+is 0.9999 and top-1 matches at 63 of 64 positions (about 1 minute on a desktop CPU):
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --check-sim 64
 ```
 
 ```text
-fp32, 519 tokens: perplexity 9.99
-mx8 layers, mx8 head, 8.25 bits/weight: perplexity 10.02 | top-1 match 95.6% | KL 0.0059
-TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 64 of 64 positions
+fp32, 7494 tokens: perplexity 12.77
+mx8 layers, mx8 head, 8.25 bits/weight: perplexity 12.84 | top-1 match 96.0% | KL 0.0048
+TileSim, first 64 tokens: mean logit cosine 0.9999 | same top-1 at 63 of 64 positions
 ```
 
 On Qwen3.5-0.8B (first 16 tokens, MX4 layers with MX8 head, `RTL_EXACT_CFG`), mean logit
-cosine is 1.0000 to four places and top-1 matches at 16 of 16 positions. MX8 gives the
-same. That takes about 2.5 minutes on a desktop CPU, or about 20 seconds without
+cosine is 1.0000 to four places and top-1 matches at 15 of 16 positions (MX8: 16 of 16).
+That takes about 4 minutes on a desktop CPU, or about 2.5 minutes without
 `--check-sim 16`. The command is in the [README](../README.md#accuracy).
 
 `tests/test_runner.py` checks regression bounds. On 64 SmolLM-135M MX8 tokens
 (`simulator_matches_transformers`), mean cosine must be at least 0.999 and top-1 at least
-90%. For MX8 on all 519 tokens, perplexity must be at most 1.02x float32 and top-1 at
-least 93%. These two 519-token top-1 bounds sit about 3 points below measured, which is
-1.5 to 3 standard errors on 519 tokens.
-A slow test checks Qwen3.5-0.8B (MX4 layers, MX8 head) for top-1 at least 77%, against
-80.1% measured. The bounds catch regressions. They are not a general accuracy claim.
+90%. For MX8 on the whole text, perplexity must be at most 1.02x float32 and top-1 at
+least 94%, about 2 points below measured. A slow test checks Qwen3.5-0.8B (MX4 layers,
+MX8 head) for top-1 at least 81%, against 83.3% measured. The bounds catch regressions. They are not a general accuracy claim.
 
 ```bash
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
@@ -381,11 +380,11 @@ pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
 
 The token-id files come from `scripts/accuracy_ids.py` (needs `tokenizers` and
 `pip install -e .`). The first command checks that it rebuilds `tests/accuracy_text.json`
-byte for byte; the second writes the Qwen file:
+from `tests/accuracy_text.txt` byte for byte; the second writes the Qwen file:
 
 ```bash
-python scripts/accuracy_ids.py tests/accuracy_text.json HuggingFaceTB/SmolLM-135M | cmp - tests/accuracy_text.json
-python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
+python scripts/accuracy_ids.py tests/accuracy_text.txt HuggingFaceTB/SmolLM-135M | cmp - tests/accuracy_text.json
+python scripts/accuracy_ids.py tests/accuracy_text.txt Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
 ```
 
 ## 5. Multiple tiles (`velta.compile_mesh`)
