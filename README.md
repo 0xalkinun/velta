@@ -187,7 +187,8 @@ TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 15 of 16 posi
 `velta gptq MODEL CALIB_TEXT OUT_DIR` writes a copy of a model whose layer weights are
 MX4 values chosen by GPTQ on a calibration text, instead of rounded to nearest. Run the
 copy with `--fmt mx4`; the format is plain MX4. Same text and tool as above, MX4 layers
-with the default MX8 head, against the original float32 model. Gap closed is the share of the MX4-to-MX8 perplexity gap that GPTQ removes:
+with the default MX8 head, against the original float32 model. Gap closed is the share of
+the MX4-to-MX8 perplexity gap that GPTQ removes:
 
 | Model | MX8 | MX4 | MX4, GPTQ | Gap closed | Top-1 match | KL (nats) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
