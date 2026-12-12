@@ -9,6 +9,7 @@ one that holds the position, so attention cost follows the position, not max_ctx
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from collections.abc import Sequence
@@ -340,6 +341,79 @@ def accuracy_stats(ref: tuple, out: tuple, ids: Sequence[int], rows: int = 128) 
         top1 += (lp.argmax(-1) == lq.argmax(-1)).sum()
     ref_ppl, ppl = np.exp(nll / (len(ids) - 1))
     return {"ref_ppl": float(ref_ppl), "ppl": float(ppl), "top1": float(top1 / len(ids)), "kl": float(kl / len(ids))}
+
+
+class _StopForward(Exception):
+    pass
+
+
+def gptq_model(model_dir: Path, text: str, out_dir: Path, n_seq: int = 512, seq_len: int = 512) -> int:
+    """Copy model_dir to out_dir with each layer's linear weights rounded to MX4 by gptq_mx4. Returns their count.
+
+    The inputs are the first n_seq * seq_len tokens of text, in fp32 Hugging Face transformers (on CUDA if there
+    is a GPU). Layers are rounded in order, each on the inputs that the rounded layers before it produce.
+    The embeddings, the output head and the bf16 GatedDeltaNet in_proj_a and in_proj_b keep their weights. With
+    fmt="mx4", load_model and hf_hidden read the rounded weights unchanged. Tested on SmolLM-135M and Qwen3.5-0.8B.
+    """
+    import shutil
+
+    import torch
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from velta.quant import gptq_mx4
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    ids = AutoTokenizer.from_pretrained(str(model_dir))(text)["input_ids"]
+    if len(ids) < n_seq * seq_len:
+        raise ValueError(f"the calibration text is {len(ids)} tokens, and GPTQ needs {n_seq * seq_len}")
+    calib = torch.tensor(ids[: n_seq * seq_len], device=dev).view(n_seq, seq_len)
+    hf = AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=torch.float32, local_files_only=True).to(dev)
+    keep = ("linear_attn.in_proj_a", "linear_attn.in_proj_b")  # bf16, as in _build_gdn_layer
+    rounded: dict[str, torch.Tensor] = {}
+
+    def stop(*_: object) -> None:
+        raise _StopForward
+
+    for i, layer in enumerate(hf.base_model.layers):
+        lins = [(n, m) for n, m in layer.named_modules() if isinstance(m, torch.nn.Linear) and not n.endswith(keep)]
+        hs = {m: torch.zeros(m.in_features, m.in_features, device=dev) for _, m in lins}
+
+        def acc(m: torch.nn.Module, inp: tuple, hs: dict = hs) -> None:
+            x = inp[0].reshape(-1, m.in_features)
+            hs[m] += x.T @ x
+
+        hooks = [m.register_forward_pre_hook(acc) for _, m in lins] + [layer.register_forward_hook(stop)]
+        with torch.no_grad():
+            for batch in calib.split(16):
+                with contextlib.suppress(_StopForward):
+                    hf(batch)  # runs up to the end of this layer
+        for hook in hooks:
+            hook.remove()
+        for name, m in lins:
+            h = (hs.pop(m) / calib.numel()).double().cpu().numpy()
+            q = torch.from_numpy(gptq_mx4(m.weight.detach().cpu().numpy(), h))
+            m.weight.data.copy_(q)
+            rounded[f"layers.{i}.{name}.weight"] = q
+    del hf
+    lm = "model.language_model."  # the weight prefix, as in _parse_spec
+    prefix = lm if lm + "embed_tokens.weight" in SafetensorsStore.open(model_dir) else "model."
+    todo = {prefix + k: v for k, v in rounded.items()}
+    out_dir.mkdir(parents=True)
+    for f in sorted(p for p in model_dir.iterdir() if p.is_file()):
+        if f.suffix != ".safetensors":
+            shutil.copy(f, out_dir / f.name)
+            continue
+        tensors = load_file(f)
+        for key in tensors.keys() & todo.keys():
+            q = todo.pop(key).to(tensors[key].dtype)
+            if not torch.equal(q.float(), rounded[key.removeprefix(prefix)]):
+                raise ValueError(f"{key}: {q.dtype} cannot hold the MX4 values")
+            tensors[key] = q
+        save_file(tensors, str(out_dir / f.name), metadata={"format": "pt"})
+    if todo:
+        raise ValueError(f"no tensor {next(iter(todo))} in {model_dir}")
+    return len(rounded)
 
 
 def _agg_exec(results: list[ExecResult]) -> ExecResult:

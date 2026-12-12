@@ -182,6 +182,25 @@ mx4 layers, mx8 head, 5.61 bits/weight: perplexity 13.35 | top-1 match 83.3% | K
 TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 15 of 16 positions
 ```
 
+#### GPTQ
+
+`velta gptq MODEL CALIB_TEXT OUT_DIR` writes a copy of a model whose layer weights are
+MX4 values chosen by GPTQ on a calibration text, instead of rounded to nearest. Run the
+copy with `--fmt mx4`; the format and block scales are the same as plain MX4. Same text
+and tool as above, MX4 layers with the default MX8 head, against the original float32
+model. Gap closed is the share of the MX4-to-MX8 perplexity gap that GPTQ removes:
+
+| Model | MX8 | MX4 | MX4, GPTQ | Gap closed | Top-1 match | KL (nats) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SmolLM-135M | 12.84 | 16.58 | 14.67 | 51% | 74.4% to 81.0% | 0.2683 to 0.1510 |
+| Qwen3.5-0.8B | 11.64 | 13.35 | 12.46 | 52% | 83.3% to 87.4% | 0.1228 to 0.0652 |
+
+With an MX4 head, GPTQ closes less of the gap, because it leaves the head alone:
+perplexity 25.16 to 22.05 on SmolLM-135M (25%) and 13.77 to 12.91 on Qwen3.5-0.8B (40%).
+The calibration text was 262,144 tokens of WikiText-2, CNN/DailyMail and UltraChat. It is
+not in this repo. A smaller calibration text closed 45% and 46%. See
+[guide section 4](docs/guide.md#round-mx4-weights-with-gptq) for the recipe and commands.
+
 ## Compile a PyTorch module
 
 Needs `pip install -e '.[torch]'` (torch 2.9 or newer; for CPU-only torch, see
@@ -240,7 +259,8 @@ board ([isa.md section 4](docs/isa.md#4-timing-configs)).
 
 - **Simulated only.** No chip exists. The FPGA and Verilator paths need commercial files.
 - **MX4 costs accuracy.** Velta rounds each weight to the nearest FP4 value at its block's
-  scale, with no GPTQ or other calibration ([Accuracy](#accuracy)).
+  scale. The offline `velta gptq` closes about half of the gap to MX8 on the two tested
+  models ([GPTQ](#gptq)).
 - **Bit-exact to the RTL only with `numerics="rtl"`.** You cannot verify that with this
   repo alone. `numerics="rtl"` models the non-IEEE-754 RTL math and takes more host CPU
   time than NumPy float32 (`numerics="fast"`, used by `KINTEX7_480T_CFG`). See

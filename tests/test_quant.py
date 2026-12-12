@@ -8,7 +8,8 @@ import pytest
 from helpers import SMOLLM, cosine
 from velta.quant import (
     BITS_PER_ELEM, BLOCK_BYTES, FORMATS, FP4_E2M1_LUT, GROUP_SIZE, bf16_bytes_to_f32, bf16_round, bf16_u16_to_f32,
-    dequantize, f32_to_bf16_bytes, f32_to_bf16_u16, pack_blocks, quantize, row_bytes, tensor_nbytes, unpack_blocks,
+    dequantize, f32_to_bf16_bytes, f32_to_bf16_u16, gptq_mx4, pack_blocks, quantize, row_bytes, tensor_nbytes,
+    unpack_blocks,
 )
 from velta.weights import SafetensorsStore, resolve_model_path
 
@@ -121,3 +122,15 @@ def test_real_smollm_weights_quantize_accurately(fmt: str, min_cos: float) -> No
     dq = dequantize(quantize(real_w, fmt))
     assert cosine(real_w, dq) > min_cos
     assert cosine(ref, bf16_round(x) @ dq.T) > min_cos
+
+
+def test_gptq_mx4_beats_round_to_nearest_on_the_mx4_grid() -> None:
+    rng = np.random.default_rng(7)
+    w = rng.standard_normal((16, 64)).astype(np.float32)
+    x = rng.standard_normal((256, 64)) @ rng.standard_normal((64, 64))  # correlated inputs
+    h = x.T @ x / len(x)
+    q, rtn = gptq_mx4(w, h), dequantize(quantize(w, "mx4"))
+    err = [float(np.sum(((w - v) @ x.T) ** 2)) for v in (q, rtn)]
+    assert err[0] <= 0.8 * err[1]
+    assert np.array_equal(dequantize(quantize(q, "mx4")), q)
+    assert np.array_equal(gptq_mx4(w, np.eye(64)), rtn)  # uncorrelated inputs: GPTQ is round-to-nearest

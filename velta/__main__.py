@@ -16,7 +16,7 @@ from velta.compiler import compile_graph
 from velta.ir import IRGraph
 from velta.isa import ISA_VERSION
 from velta.quant import FORMATS
-from velta.runner import accuracy_stats, default_head_fmt, hf_hidden, load_model
+from velta.runner import accuracy_stats, default_head_fmt, gptq_model, hf_hidden, load_model
 from velta.runtime import FPGAMmioBackend, SimBackend, VeltaBackend, VerilatorAXIBackend
 from velta.sim import KINTEX7_480T_CFG, RTL_EXACT_CFG, TileConfig
 from velta.weights import resolve_model_path
@@ -199,7 +199,7 @@ def _accuracy(ns: argparse.Namespace) -> int:
     transformers.logging.set_verbosity_error()
     transformers.logging.disable_progress_bar()
     head_fmt = default_head_fmt(ns.fmt, ns.head_fmt)
-    ref, _ = hf_hidden(model_dir, ids)
+    ref, _ = hf_hidden(_model_dir(ns.ref) if ns.ref else model_dir, ids)
     out, bits = hf_hidden(model_dir, ids, ns.fmt, head_fmt)
     st = accuracy_stats(ref, out, ids)
     print(f"fp32, {len(ids)} tokens: perplexity {st['ref_ppl']:.2f}")
@@ -221,14 +221,36 @@ def _accuracy(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _gptq(ns: argparse.Namespace) -> int:
+    if not (_has_mod("torch") and _has_mod("transformers")):
+        raise CliError("gptq needs torch and transformers: pip install -e '.[torch,hf]'")
+    model_dir, out_dir = _model_dir(ns.model), Path(ns.out_dir)
+    if out_dir.exists():
+        raise CliError(f"{out_dir} already exists")
+    try:
+        text = Path(ns.calib_text).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliError(f"cannot read {ns.calib_text}: {exc.strerror}") from None
+    import transformers
+    transformers.logging.set_verbosity_error()
+    transformers.logging.disable_progress_bar()
+    try:
+        n = gptq_model(model_dir, text, out_dir)
+    except ValueError as exc:
+        raise CliError(str(exc)) from None
+    print(f"wrote {out_dir}: {n} linear weights rounded to MX4 by GPTQ; run it with --fmt mx4")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
     ap.add_argument("--version", action="store_true", help="print the Velta and ISA versions")
     sub = ap.add_subparsers(dest="cmd")
-    _, rp, ap_acc = (sub.add_parser(name, help=text, description=text) for name, text in (
+    _, rp, ap_acc, gp = (sub.add_parser(name, help=text, description=text) for name, text in (
         ("verify", "compile a small MLP, run it on TileSim, and check it against NumPy"),
         ("run", "generate tokens with a model from the Hugging Face cache or a local directory"),
         ("accuracy", "compare a weight format to fp32, in Hugging Face transformers"),
+        ("gptq", "write a copy of a model with its layer weights rounded to MX4 by GPTQ"),
     ))
     rp.epilog = "example: velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314"
     for p in (rp, ap_acc):
@@ -251,7 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--ctrl-path", help="FPGA register device (needed for fpga)")
     rp.add_argument("--dram-path", help="FPGA DRAM device (needed for fpga)")
     ap_acc.add_argument("tokens", help="JSON file with the token ids under 'ids', such as tests/accuracy_text.json")
+    ap_acc.add_argument("--ref", metavar="MODEL", help="float32 reference model, such as the source of a gptq copy")
     ap_acc.add_argument("--check-sim", type=int, default=0, metavar="N", help="also run the first N tokens on TileSim")
+    gp.add_argument("model", help="Hugging Face repo id in the local cache, or a local model directory")
+    gp.add_argument("calib_text", help="UTF-8 text file with at least 262,144 tokens (512 x 512) of calibration text")
+    gp.add_argument("out_dir", help="new directory for the rounded model")
     ns = ap.parse_args(argv)
     if ns.version:
         print(f"velta {__version__} (ISA {ISA_VERSION})")
@@ -274,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             what = f"{vbin} is not an executable file" if vbin else "--backend verilator needs the Verilator binary"
             rp.error(f"{what}: pass --verilator-bin or set VELTA_VERILATOR_BIN")
     try:
-        return _run_model(ns) if ns.cmd == "run" else _accuracy(ns)
+        return {"run": _run_model, "accuracy": _accuracy, "gptq": _gptq}[ns.cmd](ns)
     except CliError as exc:
         print(f"velta: {exc}", file=sys.stderr)
         return 2
