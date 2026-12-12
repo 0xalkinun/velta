@@ -394,27 +394,33 @@ already MX4 values. Instead of rounding each weight to the nearest FP4 value, it
 ([Frantar et al. 2022](https://arxiv.org/abs/2210.17323)): it rounds one input column at
 a time and moves the rounding error onto the columns not yet rounded, weighted by how the
 layer's inputs on the calibration text correlate. Run the copy with `--fmt mx4` as usual.
-`load_model` and `velta accuracy` read it unchanged. Each 32-weight block keeps the scale
-that plain MX4 picks, and quantizing the copy returns the same values bit for bit.
+`load_model` and `velta accuracy` read it unchanged. Each 32-weight block is rounded at the
+scale plain MX4 picks, and quantizing the copy returns the same values bit for bit. For
+0.39% of Qwen3.5-0.8B blocks it picks a smaller scale, because GPTQ lowered the block's
+largest weight.
 
 - **Recipe (fixed):** the first 262,144 tokens of `CALIB_TEXT` as 512 sequences of 512
-  tokens, in float32 `transformers`, on CUDA if there is a GPU. Layers go in order, each
-  calibrated on the inputs that the already rounded layers produce. Damping is 1% of the
-  mean Hessian diagonal; columns go in their natural order.
+  tokens, in float32 `transformers` (measured with 5.27.1), on CUDA if there is a GPU.
+  Layers go in order, each calibrated on the inputs that the already rounded layers
+  produce. Damping is 1% of the mean Hessian diagonal; columns go in their natural order.
 - **Left alone:** the embedding, the output head, and the bf16 GatedDeltaNet `in_proj_a`
-  and `in_proj_b`. `OUT_DIR` gets every file of the model, and safetensors files keep their
-  names and dtypes. If a dtype cannot hold the MX4 values exactly (float16, for small
-  scales), the command fails.
-- **Time:** about 5 minutes for SmolLM-135M and 8 for Qwen3.5-0.8B with an RTX 3090.
+  and `in_proj_b`. `OUT_DIR` gets the top-level files of the model directory, not its
+  subdirectories. Safetensors files keep their file names, tensor names and dtypes, and their
+  metadata becomes `{"format": "pt"}`. If a dtype cannot hold the MX4 values exactly
+  (float16, for small scales), the command fails. It writes `OUT_DIR.tmp` and renames it
+  when complete; a failed run removes it.
+- **Time:** 129 to 150 s for SmolLM-135M and 396 s for Qwen3.5-0.8B with an RTX 3090.
   Without a GPU it takes much longer, because the model reruns up to each layer.
 
 The README table used 262,144 tokens of WikiText-2 test, CNN/DailyMail validation and
 UltraChat test_sft (not in this repo; no 8-word overlap with `tests/accuracy_text.txt`).
-A smaller calibration text (98,304 tokens of the same three sources) closed 45% of the gap
-on SmolLM-135M and 46% on Qwen3.5-0.8B, against 51% and 52% with the larger one. The
-measured runs used a GPU. A CPU run gives slightly different Hessians, so a few weights may
-round differently. Score the copy against the original float32 model with `--ref`, or the
-top-1 match and KL compare it with itself:
+In an earlier run of the same algorithm (a float32 PyTorch script before this command), a
+smaller calibration text (98,304 tokens of the same three sources) closed 45% of the gap
+on SmolLM-135M and 46% on Qwen3.5-0.8B. The measured runs used an RTX 3090 and
+`transformers` 5.27.1. Another device or `transformers` version gives slightly different
+Hessians, so a few weights may round differently (SmolLM-135M with 5.1.0: 14.69, not
+14.67). Score the copy against the original float32 model with `--ref`, or the top-1
+match and KL compare it with itself:
 
 ```bash
 velta gptq HuggingFaceTB/SmolLM-135M calib.txt smollm-gptq
