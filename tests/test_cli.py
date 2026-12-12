@@ -183,6 +183,7 @@ def test_run_parse_errors(
 @pytest.mark.parametrize(
     ("args", "message"),
     [
+        (["./nope", "--token-ids", "1"], "./nope: no such directory"),
         ([".", "--token-ids", "1,2,3", "--max-ctx", "2"], "the prompt has 3 tokens, more than --max-ctx 2"),
     ],
 )

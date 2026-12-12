@@ -41,6 +41,8 @@ def resolve_model_path(path_or_repo: str | Path, *, missing_ok: bool = False) ->
     snap = _cached_snapshot(hub_root / slug)
     if snap is not None or missing_ok:
         return snap
+    if raw.startswith((".", "/", "~")):
+        raise FileNotFoundError(f"{raw}: no such directory")
     fix = f'hf download {raw} --include "*.json" --include "*.safetensors"'
     raise FileNotFoundError(f"{raw} is not a local path or in the Hugging Face cache. Run: {fix}")
 
