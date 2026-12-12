@@ -13,7 +13,9 @@ from tokenizers import Tokenizer
 
 from velta.weights import resolve_model_path
 
-src, model = sys.argv[1], sys.argv[2]
+if len(sys.argv) != 3:
+    sys.exit("usage: python scripts/accuracy_ids.py TEXT_JSON MODEL > OUT_JSON")
+src, model = sys.argv[1:]
 text = json.loads(Path(src).read_text(encoding="utf-8"))["text"]
 tokenizer = Tokenizer.from_file(str(resolve_model_path(model) / "tokenizer.json"))
 ids = tokenizer.encode(text, add_special_tokens=False).ids

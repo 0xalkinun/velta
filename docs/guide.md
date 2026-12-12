@@ -326,13 +326,8 @@ from the embedding and sets each linear weight to Velta's quantized value, as `l
 does. It prints perplexity, top-1 match (share of positions matching the float32 top
 token), and mean KL divergence from float32 in nats. It also prints bits per weight for
 the layers and output head; the embedding runs on the host in float32. Needs
-`pip install -e '.[torch,hf]'`. On Linux, the default torch wheel includes CUDA and is
-several GB. Optional, on Linux, for CPU-only torch:
-
-```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e '.[torch,hf]'
-```
+`pip install -e '.[torch,hf]'` ([README](../README.md#accuracy) shows a CPU-only torch
+install for Linux).
 
 Tested: SmolLM-135M (`tests/accuracy_text.json`) and Qwen3.5-0.8B
 (`tests/accuracy_text_qwen.json`; needs `transformers` with Qwen3.5, tested with 5.27.1).
@@ -384,10 +379,12 @@ A slow test checks Qwen3.5-0.8B (MX4 layers, MX8 head) for top-1 at least 77%, a
 pytest tests/test_runner.py -k "accuracy or simulator_matches_transformers"
 ```
 
-Token-id file script (needs `tokenizers` and `pip install -e .`; given
-`HuggingFaceTB/SmolLM-135M`, rebuilds `tests/accuracy_text.json` byte for byte):
+The token-id files come from `scripts/accuracy_ids.py` (needs `tokenizers` and
+`pip install -e .`). The first command checks that it rebuilds `tests/accuracy_text.json`
+byte for byte; the second writes the Qwen file:
 
 ```bash
+python scripts/accuracy_ids.py tests/accuracy_text.json HuggingFaceTB/SmolLM-135M | cmp - tests/accuracy_text.json
 python scripts/accuracy_ids.py tests/accuracy_text.json Qwen/Qwen3.5-0.8B > tests/accuracy_text_qwen.json
 ```
 
@@ -478,7 +475,7 @@ But the host builds those contents with NumPy, and BLAS sets the reference summa
 
 Install with `pip install -e '.[dev]'` and run `pytest` (commands in
 [README](../README.md#tests)). With torch and both models, `pytest` takes about 5 minutes
-on a 20-core desktop and `pytest -m "not slow"` about 50 seconds. Pytest skips tests
+on a 20-core desktop and `pytest -m "not slow"` under a minute. Pytest skips tests
 missing optional pieces (never passes them) and lists the reason and install command:
 
 | Marker | Needs | How to get it |

@@ -135,8 +135,16 @@ for method, `TileSim` cross-checks, and the token-id script.
 
 MX4 costs real accuracy. With `--fmt mx4`, `velta run` and `load_model` keep the output
 head at MX8; pass `--head-fmt mx4` (`head_fmt="mx4"`) to quantize it too. `velta accuracy`
-needs `pip install -e '.[torch,hf]'`. This command prints float32 and MX4 (use `--fmt mx8`
-or add `--head-fmt mx4` for the other rows):
+needs torch and transformers. On Linux, the first line gets a CPU-only torch; without it,
+pip pulls the CUDA build, which is several GB:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e '.[torch,hf]'
+```
+
+This command prints float32 and MX4 (use `--fmt mx8` or add `--head-fmt mx4` for the other
+rows):
 
 ```bash
 velta accuracy HuggingFaceTB/SmolLM-135M tests/accuracy_text.json --fmt mx4
@@ -176,8 +184,8 @@ TileSim, first 16 tokens: mean logit cosine 1.0000 | same top-1 at 16 of 16 posi
 
 ## Compile a PyTorch module
 
-Needs `pip install -e '.[torch]'` (torch 2.9 or newer). CPU-only torch install steps are in
-[guide section 4](docs/guide.md#check-accuracy-against-transformers).
+Needs `pip install -e '.[torch]'` (torch 2.9 or newer; for CPU-only torch, see
+[Accuracy](#accuracy)).
 
 ```python
 import torch
