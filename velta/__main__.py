@@ -39,6 +39,12 @@ def _cfg_label(cfg: TileConfig) -> str:
     return f"{name} {cfg.clock_ghz * 1000:g} MHz {cfg.dram_bw_gbs:g} GB/s"
 
 
+def _pos_int(s: str) -> int:
+    if not s.isdigit() or int(s) < 1:
+        raise argparse.ArgumentTypeError(f"needs a positive integer, got {s}")
+    return int(s)
+
+
 def _has_mod(name: str) -> bool:
     try:
         return importlib.util.find_spec(name) is not None
@@ -129,6 +135,8 @@ def _run_model(ns: argparse.Namespace) -> int:
         prompt = DEFAULT_PROMPT if ns.prompt is None else ns.prompt
         enc, dec = tokenizer
         pids = enc(prompt)
+    if len(pids) > ns.max_ctx:
+        raise CliError(f"the prompt has {len(pids)} tokens, more than --max-ctx {ns.max_ctx}")
     be: VeltaBackend | None = None
     dram_mb = ns.dram_mb or 256
     try:
@@ -145,13 +153,15 @@ def _run_model(ns: argparse.Namespace) -> int:
                 ns.model, fmt=ns.fmt, backend=be, cfg=cfg, max_ctx=ns.max_ctx, n_layers=ns.layers,
                 dram_mb=ns.dram_mb, head_fmt=ns.head_fmt,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             raise CliError(str(exc)) from None
         gen_ids, results = model.generate(pids, max_new_tokens=ns.max_tokens)
         if ns.token_ids is not None:
             print(f"tokens: {pids} -> {gen_ids}")
         else:
             print(f"{prompt}{dec(gen_ids)}")
+        if len(gen_ids) < ns.max_tokens and gen_ids[-1] not in model.eos_token_ids:
+            print(f"velta: --max-ctx {ns.max_ctx} stopped generation after {len(gen_ids)} tokens", file=sys.stderr)
         tot_cyc = sum(r.cycles for r in results)
         cyc_tok = tot_cyc / max(1, len(results))
         tok_s = (model.cfg.clock_ghz * 1e9) / cyc_tok if cyc_tok > 0 else 0.0
@@ -212,9 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="velta", description="Velta compiler and simulator CLI")
     ap.add_argument("--version", action="store_true", help="print the Velta and ISA versions")
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("verify", help="compile a small MLP, run it on TileSim, and check it against NumPy")
-    rp = sub.add_parser("run", help="generate tokens with a model from the Hugging Face cache or a local directory")
-    ap_acc = sub.add_parser("accuracy", help="compare a weight format to fp32, in Hugging Face transformers")
+    _, rp, ap_acc = (sub.add_parser(name, help=text, description=text) for name, text in (
+        ("verify", "compile a small MLP, run it on TileSim, and check it against NumPy"),
+        ("run", "generate tokens with a model from the Hugging Face cache or a local directory"),
+        ("accuracy", "compare a weight format to fp32, in Hugging Face transformers"),
+    ))
+    rp.epilog = "example: velta run HuggingFaceTB/SmolLM-135M --token-ids 504,3575,282,4649,314"
     for p in (rp, ap_acc):
         p.add_argument("model", help="Hugging Face repo id in the local cache, or a local model directory")
         p.add_argument("--fmt", choices=FORMATS, default="mx8", help="linear weight format (default: mx8)")
@@ -222,14 +235,14 @@ def main(argv: list[str] | None = None) -> int:
     prompt = rp.add_mutually_exclusive_group()
     prompt.add_argument("--prompt", help=f"text prompt, needs tokenizers (default: {DEFAULT_PROMPT!r})")
     prompt.add_argument("--token-ids", help="comma-separated prompt token ids")
-    rp.add_argument("--max-tokens", type=int, default=8, help="number of tokens to generate (default: 8)")
+    rp.add_argument("--max-tokens", type=_pos_int, default=8, help="number of tokens to generate (default: 8)")
     rp.add_argument(
         "--backend", choices=("sim", "verilator", "fpga"), default="sim",
         help="where to run (default: sim); verilator and fpga need commercial files",
     )
-    rp.add_argument("--max-ctx", type=int, default=128, help="maximum sequence length in tokens (default: 128)")
+    rp.add_argument("--max-ctx", type=_pos_int, default=128, help="maximum sequence length in tokens (default: 128)")
     rp.add_argument("--cfg", choices=tuple(RUN_CFGS), help="timing config for --backend sim (default: rtl)")
-    rp.add_argument("--layers", type=int, help="run only the first N layers")
+    rp.add_argument("--layers", type=_pos_int, help="run only the first N layers")
     rp.add_argument("--verilator-bin", help="Verilator AXI model binary (default: $VELTA_VERILATOR_BIN)")
     rp.add_argument("--dram-mb", type=int, help="device DRAM in MB (default: what the model needs on sim, else 256)")
     rp.add_argument("--ctrl-path", help="FPGA register device (needed for fpga)")
@@ -252,13 +265,11 @@ def main(argv: list[str] | None = None) -> int:
             rp.error("--backend fpga needs --ctrl-path and --dram-path")
         missing = [p for p in (ns.ctrl_path, ns.dram_path) if ns.backend == "fpga" and not os.path.exists(p)]
         if missing:
-            rp.error(f"--backend fpga: no such device or file: {missing[0]!r}")
+            rp.error(f"--backend fpga: no such device or file: {missing[0]}")
         vbin = ns.verilator_bin or os.environ.get("VELTA_VERILATOR_BIN")
         if ns.backend == "verilator" and not (vbin and os.path.isfile(vbin) and os.access(vbin, os.X_OK)):
-            rp.error(
-                f"--backend verilator needs the commercial Verilator binary (an executable file), got {vbin!r}: "
-                "pass --verilator-bin or set VELTA_VERILATOR_BIN"
-            )
+            what = f"{vbin} is not an executable file" if vbin else "--backend verilator needs the Verilator binary"
+            rp.error(f"{what}: pass --verilator-bin or set VELTA_VERILATOR_BIN")
     try:
         return _run_model(ns) if ns.cmd == "run" else _accuracy(ns)
     except CliError as exc:

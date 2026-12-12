@@ -73,7 +73,7 @@ def _parse_spec(model_dir: Path, st: SafetensorsStore, n_layers: int | None) -> 
     n_total = int(cfg["num_hidden_layers"])
     n_used = n_total if n_layers is None else int(n_layers)
     if not (1 <= n_used <= n_total):
-        raise ValueError(f"n_layers must be in 1..{n_total}, got {n_used}")
+        raise ValueError(f"n_layers is {n_used}, but the model has {n_total} layers")
     n_heads = int(cfg["num_attention_heads"])
     head_dim = int(cfg.get("head_dim", hidden // n_heads))
     rope = cfg.get("rope_parameters") if isinstance(cfg.get("rope_parameters"), dict) else {}

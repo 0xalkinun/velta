@@ -161,6 +161,38 @@ def test_run_name_without_slash_lists_tested_models(
     assert cli.TESTED_MODELS in err and "hf download" not in err
 
 
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--layers", "0"], "argument --layers: needs a positive integer, got 0"),
+        (["--max-tokens", "0"], "argument --max-tokens: needs a positive integer, got 0"),
+        (["--max-ctx", "x"], "argument --max-ctx: needs a positive integer, got x"),
+        (["--backend", "verilator"], "--backend verilator needs the Verilator binary: pass --verilator-bin"),
+    ],
+)
+def test_run_parse_errors(
+    args: list[str], message: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("VELTA_VERILATOR_BIN", raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["run", "x", "--token-ids", "1", *args])
+    assert exc_info.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ([".", "--token-ids", "1,2,3", "--max-ctx", "2"], "the prompt has 3 tokens, more than --max-ctx 2"),
+    ],
+)
+def test_run_errors(
+    args: list[str], message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert message in _one_line_error(capsys, ["run", *args])
+
+
 def test_run_verilator_without_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
