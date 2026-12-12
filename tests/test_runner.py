@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -384,18 +385,17 @@ def test_smollm_mx8_generate_starts_with_paris(smollm_mx8) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Accuracy on a 519-token text (tests/accuracy_text.json), against fp32 transformers
+# Accuracy on tests/accuracy_text.txt, against fp32 transformers
 # ---------------------------------------------------------------------------
 
-TEXT_IDS = json.loads((Path(__file__).parent / "accuracy_text.json").read_text(encoding="utf-8"))["ids"]
+TESTS = Path(__file__).parent
+TEXT_IDS = json.loads((TESTS / "accuracy_text.json").read_text(encoding="utf-8"))["ids"]
 
 
-def test_accuracy_files_hold_the_same_text():
-    texts = [
-        json.loads((Path(__file__).parent / f).read_text(encoding="utf-8"))["text"]
-        for f in ("accuracy_text.json", "accuracy_text_qwen.json")
-    ]
-    assert texts[0] == texts[1]
+def test_accuracy_ids_match_the_text() -> None:
+    sha256 = hashlib.sha256((TESTS / "accuracy_text.txt").read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    for f in ("accuracy_text.json", "accuracy_text_qwen.json"):
+        assert json.loads((TESTS / f).read_text(encoding="utf-8"))["text_sha256"] == sha256
 
 
 def test_accuracy_stats_does_not_depend_on_rows() -> None:
@@ -419,10 +419,10 @@ def fp32_text_hidden() -> tuple[np.ndarray, np.ndarray]:
 @pytest.mark.parametrize(
     ("fmt", "head_fmt", "bits", "max_ppl_ratio", "min_top1", "max_kl"),
     [
-        # Top-1 bounds sit about 3 points below the values in the README, 1.5 to 3 standard errors on 519 tokens.
-        ("mx8", None, 8.25, 1.02, 0.93, 0.01),
-        ("mx4", None, 5.09, 1.35, 0.74, 0.26),
-        ("mx4", "mx4", 4.25, 1.95, 0.49, 0.70),
+        # Top-1 bounds sit about 2 points below the README values. One standard error is 0.2 to 0.6 points.
+        ("mx8", None, 8.25, 1.02, 0.94, 0.01),
+        ("mx4", None, 5.09, 1.35, 0.72, 0.30),
+        ("mx4", "mx4", 4.25, 2.05, 0.56, 0.78),
     ],
 )
 def test_smollm_accuracy_on_text(fp32_text_hidden, fmt, head_fmt, bits, max_ppl_ratio, min_top1, max_kl) -> None:
@@ -440,16 +440,16 @@ def test_smollm_accuracy_on_text(fp32_text_hidden, fmt, head_fmt, bits, max_ppl_
 def test_qwen35_mx4_accuracy_on_text() -> None:
     """The same text in Qwen3.5 token ids (tests/accuracy_text_qwen.json), with MX4 layers and an MX8 head."""
     pytest.importorskip("transformers.models.qwen3_5", reason="this transformers version has no Qwen3.5 support")
-    ids = json.loads((Path(__file__).parent / "accuracy_text_qwen.json").read_text(encoding="utf-8"))["ids"]
+    ids = json.loads((TESTS / "accuracy_text_qwen.json").read_text(encoding="utf-8"))["ids"]
     model_dir = resolve_model_path(QWEN35)
     ref, _ = hf_hidden(model_dir, ids)
     out, bits_per_weight = hf_hidden(model_dir, ids, "mx4")
     stats = accuracy_stats(ref, out, ids)
     # 5.61, not 5.60: the GatedDeltaNet in_proj_a and in_proj_b stay bf16, as in load_model.
     assert bits_per_weight == pytest.approx(5.61, abs=0.005)
-    # Bounds sit about 3 points of top-1 below the README values (ppl 11.61 vs 9.88, top-1 80.1%, KL 0.124).
-    assert stats["ppl"] <= 1.22 * stats["ref_ppl"]
-    assert stats["top1"] >= 0.77
+    # Bounds sit about 2 points of top-1 below the README values (ppl 13.35 vs 11.63, top-1 83.3%, KL 0.123).
+    assert stats["ppl"] <= 1.20 * stats["ref_ppl"]
+    assert stats["top1"] >= 0.81
     assert stats["kl"] <= 0.15
 
 

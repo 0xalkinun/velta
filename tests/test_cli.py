@@ -312,7 +312,7 @@ def test_accuracy_mx4_keeps_an_mx8_head(capsys: pytest.CaptureFixture[str]) -> N
     pytest.importorskip("transformers")
     assert main(["accuracy", SMOLLM, TEXT, "--fmt", "mx4"]) == 0
     first, second = capsys.readouterr().out.splitlines()
-    assert first.startswith("fp32, 519 tokens: perplexity ")
+    assert first.startswith("fp32, 7494 tokens: perplexity ")
     assert second.startswith("mx4 layers, mx8 head, 5.09 bits/weight: perplexity ")
 
 
