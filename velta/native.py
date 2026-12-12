@@ -196,6 +196,8 @@ class NativeBackend(VeltaBackend):
 
         if kind not in _KIND_MAP:
             raise ValueError(f"Unknown NativeBackend kind {kind!r} (expected 'sim', 'verilator', or 'mmio')")
+        if kind == "mmio" and (ctrl_path is None or dram_path is None):
+            raise ValueError("NativeBackend(kind='mmio') needs ctrl_path and dram_path")
         if not isinstance(dram_mode, str) or dram_mode not in _VALID_DRAM_MODES:
             raise ValueError(f"Unknown dram_mode {dram_mode!r} (expected one of {_VALID_DRAM_MODES})")
         if dram_size is None:

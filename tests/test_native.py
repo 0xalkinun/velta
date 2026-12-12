@@ -20,6 +20,11 @@ def test_libvelta_builds() -> None:
     assert ensure_libvelta().is_file()
 
 
+def test_mmio_needs_paths() -> None:
+    with pytest.raises(ValueError, match="needs ctrl_path and dram_path"):
+        NativeBackend(kind="mmio")
+
+
 def test_native_sim_backend_matches_python_backend() -> None:
     rng = np.random.default_rng(99)
     a = rng.standard_normal((4, 64)).astype(np.float32) * 0.5
